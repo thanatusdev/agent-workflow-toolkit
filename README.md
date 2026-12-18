@@ -36,6 +36,9 @@ W="python3 /path/to/agent-workflow-toolkit/scripts/workflow.py"   # adjust to wh
 | `$W new-task PATH TASK-ID [--apply]` | only with `--apply` | Create `docs/agent/tasks/<ID>/TASK.md` and `HANDOFF.md` |
 | `$W check-project PATH` | never | Check imports, links, managed blocks, duplicate loading, expected docs and placeholders |
 | `$W prompt ROLE TASK-ID` | never | Print the planner / implementer / reviewer / takeover launch prompt for a task |
+| `$W start TASK-ID AGENT "request"` | runs one `orca worktree create` | New Orca worktree on branch `task/<ID>` with the agent working on the request |
+| `$W switch TASK-ID AGENT` | runs one `orca agent launch` | Hand the task's worktree to another agent with the takeover prompt |
+| `$W review TASK-ID AGENT` | runs one `orca agent launch` | Launch an independent reviewer in the task's worktree |
 
 Exit codes: `0` = clean or done, `1` = findings or pending changes, `2` = refused.
 
@@ -47,6 +50,7 @@ Useful flags:
 - `--follow-symlinks`
 - `--force-modified`
 - bootstrap only: `--adapters claude` (default) `|claude,gemini|none`, `--with-multi-agent`, `--allow-non-git`
+- start, switch, review: `--dry-run` (print the `orca` command only), `--model ID --effort LEVEL`; start also `--base REF` (default: the repo's base ref in Orca), `--branch`, `--repo`; switch and review also `--worktree SELECTOR` (default `name:<ID>`)
 
 ## Daily use
 Most days you run no toolkit command at all. The global rules and skills load on their own in every Claude, Codex and Antigravity session. When you ask for a code change, the agent sizes it with the `task-sizing` skill and tells you the lane in one line: small tasks it just does; normal ones get a `TASK.md`; risky ones get a `TASK.md` with a plan and a **proposed** planner or reviewer, with the exact command, which runs only if you say yes. The table below is what the skill follows, and what you do by hand when you want to steer. Below, `aw` is an alias for `python3 /path/to/agent-workflow-toolkit/scripts/workflow.py`.
@@ -57,17 +61,26 @@ Most days you run no toolkit command at all. The global rules and skills load on
 3. Fill in the repo's `TODO(agent-workflow)` items, validation commands first, because every agent uses them to check its work.
 4. Commit, then run `aw check-project .` until it's clean.
 
-**Pick a lane by task size:**
-| Lane | When | What you do |
-|---|---|---|
-| Small | Fix, rename, docs, small obvious feature (most tasks) | One agent: `orca agent launch --agent antigravity --prompt "Fix …"`. No task file, no handoff. |
-| Normal | Spans sessions or may change hands | `orca worktree create --name T-42 --agent claude --prompt "$(aw prompt planner T-42)"`. Review and fix `TASK.md` (this matters most), then launch `aw prompt implementer T-42` in the same worktree. For simple-but-real tasks, write `TASK.md` yourself and skip the planner. |
-| Risky | Security, data, concurrency, architecture | As Normal, plus an independent review, ideally from another provider: `orca agent launch --agent codex --worktree name:T-42 --prompt "$(aw prompt reviewer T-42)"`. |
+**With Orca, three commands cover the day.** Run them from anywhere inside the repo:
+```sh
+aw start  T-42 codex "login fails when the session expires"   # new worktree task/T-42 + agent
+aw switch T-42 claude                                          # hand the task to another agent
+aw review T-42 antigravity                                     # independent review, same worktree
+```
+- `start` opens one Orca worktree on branch `task/<ID>` and gives the agent your request. The agent's `task-sizing` skill picks the lane: small tasks are just done; normal and risky ones get `docs/agent/tasks/<ID>/TASK.md`.
+- Before `switch`, ask the current agent to "write the handoff" (the `task-handoff` skill), let it finish and close it. The new agent reads `TASK.md` and `HANDOFF.md`, not the old chat.
+- Use `review` for risky tasks, or whenever the agent proposes one. A different provider from the implementer is best.
+- Add `--dry-run` to see the `orca` command without running it. Each command is one documented `orca worktree create` or `orca agent launch`; the toolkit launches nothing on its own.
+- One-time per repo: point Orca's base ref at your integration branch, so tasks start from it: `orca repo set-base-ref --repo path:<repo> --ref <branch>`. Or pass `--base` to `start`.
 
-**Switching agents or stopping for the day:**
-- Have the current agent write `docs/agent/tasks/<ID>/HANDOFF.md` ("write the handoff" triggers the `task-handoff` skill).
-- The next agent, or you tomorrow, starts from `aw prompt takeover <ID>`. It reads the task file and handoff, not the old chat.
-- Start a fresh session for each unrelated task.
+**What the skill does in each lane** (also what you do by hand without Orca):
+| Lane | When | What happens |
+|---|---|---|
+| Small | Fix, rename, docs, small obvious feature (most tasks) | One agent does it and runs the checks. No task file, no handoff. |
+| Normal | Spans sessions or may change hands | `TASK.md` and `HANDOFF.md` in `docs/agent/tasks/<ID>/`. Check the objective, scope and acceptance criteria the agent shows you: they matter most. |
+| Risky | Security, data, concurrency, architecture | As Normal, plus a plan before code and a **proposed** planner or reviewer; it starts only if you say yes (`aw review <ID> <agent>`). |
+
+Start a fresh session for each unrelated task.
 
 **At milestones or weekly:**
 - When something meaningful lands, update `docs/agent/PROJECT_STATE.md`.
@@ -214,28 +227,24 @@ Every prompt points to `docs/agent/tasks/<ID>/TASK.md` and reports in the one HA
 ### Using it from Orca (Antigravity included)
 Orca already knows Antigravity: `orca agent installed` lists it with the ID `antigravity`, next to `claude` and `codex`. Nothing in Orca needs configuring. The global rules reach every agent Orca starts on this machine because each CLI loads its user-level file, and the project rules travel with each worktree.
 
-- **In the app:** open a worktree, start a new agent tab and pick Antigravity. Then paste a launch prompt, e.g. the output of `$W prompt implementer T-42`.
-- **From a terminal:** one command creates the worktree, starts Antigravity and gives it the task:
+- **From a terminal:** `aw start`, `aw switch` and `aw review` (see [Daily use](#daily-use)). They build these calls:
   ```sh
-  orca worktree create --name T-42 --agent antigravity --prompt "$($W prompt planner T-42)"
+  orca worktree create --repo path:<repo> --name T-42 --branch task/T-42 --agent antigravity --prompt "Task T-42: <request> …"
+  orca agent launch --worktree name:T-42 --agent claude --prompt "$($W prompt takeover T-42)"
+  orca agent launch --worktree name:T-42 --agent codex  --prompt "$($W prompt reviewer T-42)"
   ```
-  The planner creates `docs/agent/tasks/T-42/TASK.md` from the template if it is missing.
-- **Hand the next step to another agent in the same worktree:**
-  ```sh
-  orca agent launch --agent claude --worktree name:T-42 --prompt "$($W prompt implementer T-42)"
-  orca agent launch --agent codex  --worktree name:T-42 --prompt "$($W prompt reviewer T-42)"
-  ```
-- **Small tasks:** a plain `orca agent launch --agent antigravity --prompt "<what you want>"` is enough. The global rules still apply.
+  The role prompts come from the repo's `docs/agent/MULTI_AGENT.md` when it defines them, otherwise from `templates/MULTI_AGENT.md`.
+- **In the app:** open a worktree, start a new agent tab, pick the agent and type the request in plain words. The skills do the rest. To hand over, type "Take over task T-42"; to review, paste `$W prompt reviewer T-42`.
 
-The `orca` flags above come from `orca worktree create --help` and `orca agent launch --help` (Orca 1.4.312). They were not run while building this toolkit, because they create real worktrees. To make Antigravity your default agent, use Orca's settings: the CLI shows Claude as the default but has no command to change it. In fish, `$(…)` needs fish 3.4 or later; otherwise use `(…)`.
+The `orca` flags come from `orca worktree create --help` and `orca agent launch --help` (Orca 1.4.312). The tests run `start`, `switch` and `review` against a fake `orca`; no real worktree or agent was launched while building them. To make Antigravity your default agent, use Orca's settings: the CLI shows Claude as the default but has no command to change it. In fish, `$(…)` needs fish 3.4 or later; otherwise use `(…)`.
 
 Without Orca, use plain `git worktree add` with the same prompts. Either way: one worktree and branch per task, and a `HANDOFF.md` before switching provider. Global rules exist only on hosts where you installed them.
 
-Nothing here calls a model, a paid API, MCP or Orca. Without Orca the workflow is the same, with `git worktree add` and your terminals.
+The toolkit calls no model, paid API or MCP. Only `start`, `switch` and `review` call Orca, one command each, when you run them. Without Orca the workflow is the same, with `git worktree add` and your terminals.
 
 ## Tests and demo
 ```sh
-python3 -m unittest discover -s tests -v   # 57 tests, temp dirs + fake HOME, never your real config
+python3 -m unittest discover -s tests -v   # 62 tests, temp dirs + fake HOME, never your real config
 sh examples/run_demo.sh                    # every command on throwaway fixtures
 ```
 

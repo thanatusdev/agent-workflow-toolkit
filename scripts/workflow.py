@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1391,23 +1392,123 @@ def cmd_check_project(args, env: dict, home: Path) -> int:
 
 # --------------------------------------------------------------------------- launch prompts
 
-def launch_prompts() -> dict[str, str]:
-    """Role -> prompt, parsed from templates/MULTI_AGENT.md (the single source)."""
-    text = (TEMPLATES / "MULTI_AGENT.md").read_text(encoding="utf-8")
+TASK_ID_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+
+
+def _parse_prompts(text: str) -> dict[str, str]:
     found = re.findall(r"^\*\*(\w+)\*\*\n```\n(.*?)\n```", text, re.M | re.S)
     return {role.lower(): body for role, body in found}
 
 
+def launch_prompts(root: Path | None = None) -> dict[str, str]:
+    """Role -> prompt. The repo's docs/agent/MULTI_AGENT.md wins for the roles it defines;
+    templates/MULTI_AGENT.md supplies the rest."""
+    prompts = _parse_prompts((TEMPLATES / "MULTI_AGENT.md").read_text(encoding="utf-8"))
+    repo_doc = root / "docs/agent/MULTI_AGENT.md" if root else None
+    if repo_doc and repo_doc.is_file() and not repo_doc.is_symlink():
+        prompts.update(_parse_prompts(repo_doc.read_text(encoding="utf-8", errors="replace")))
+    return prompts
+
+
+def check_task_id(task_id: str) -> None:
+    if not re.fullmatch(TASK_ID_RE, task_id):
+        raise Refused("task id must be 1-64 characters: letters, digits, '.', '_' or '-', "
+                      "starting with a letter or digit")
+
+
 def cmd_prompt(args, env: dict, home: Path) -> int:
-    prompts = launch_prompts()
+    root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel") or ".")
+    prompts = launch_prompts(root)
     if args.role not in prompts:
         print(f"Refused: unknown role '{args.role}'; choose from {', '.join(prompts)}")
         return REFUSED
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", args.task_id):
-        print("Refused: task id must be 1-64 characters: letters, digits, '.', '_' or '-'")
-        return REFUSED
+    check_task_id(args.task_id)
     print(prompts[args.role].replace("<ID>", args.task_id))
     return OK
+
+
+# --------------------------------------------------------------------------- orca shortcuts
+# Thin wrappers: each builds one documented `orca` command, prints it and runs it (or only
+# prints it with --dry-run). The task-sizing and task-handoff skills do the workflow itself.
+
+START_PROMPT = """Task {id}: {request}
+Use the task-sizing skill to choose the lane before changing code; a Normal or Risky task uses the task ID {id}. Without that skill, follow docs/agent/MULTI_AGENT.md if the repo has it.
+Follow AGENTS.md. You are on branch {branch}. Don't push or merge."""
+
+SWITCH_NOTE = "\nUse the task-handoff skill (Taking over) if you have it."
+REVIEW_NOTE = ("\n<base> is the Base line in TASK.md; for a task without TASK.md, use "
+               "`git merge-base HEAD <the branch it started from>`.")
+
+
+def _run_orca(cmd: list[str], env: dict, dry_run: bool) -> int:
+    print("$ " + " ".join(shlex.quote(c) for c in cmd))
+    if dry_run:
+        print("Dry run: nothing launched.")
+        return OK
+    exe = shutil.which("orca", path=env.get("PATH", ""))
+    if not exe:
+        raise Refused("'orca' is not on PATH; run the command above from a shell where it is, "
+                      "or use --dry-run")
+    rc = subprocess.run([exe, *cmd[1:]], env=env).returncode
+    if rc != 0:
+        print(f"orca exited with status {rc}")
+        return REFUSED
+    return OK
+
+
+def _launch_opts(args) -> list[str]:
+    opts = []
+    if args.model:
+        opts += ["--model", args.model]
+    if args.effort:
+        if not args.model:
+            raise Refused("--effort needs --model (orca requires both)")
+        opts += ["--effort", args.effort]
+    return opts
+
+
+def cmd_start(args, env: dict, home: Path) -> int:
+    check_task_id(args.task_id)
+    here = Path(args.repo).expanduser().resolve()
+    common = git(here, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if not common:
+        raise Refused(f"{here} is not inside a git repository")
+    repo = Path(common).parent  # the main checkout, also when run from a linked worktree
+    branch = args.branch or f"task/{args.task_id}"
+    request = " ".join(args.request).strip()
+    if not request:
+        raise Refused("say what the task is, e.g. aw start fix-login codex \"login fails on ...\"")
+    cmd = ["orca", "worktree", "create", "--repo", f"path:{repo}", "--name", args.task_id,
+           "--branch", branch]
+    if args.base:
+        cmd += ["--base-branch", args.base]
+    cmd += ["--agent", args.agent, *_launch_opts(args), "--prompt",
+            START_PROMPT.format(id=args.task_id, request=request, branch=branch)]
+    rc = _run_orca(cmd, env, args.dry_run)
+    if rc == OK:
+        print(f"Next: aw switch {args.task_id} <agent> to hand it over, "
+              f"aw review {args.task_id} <agent> for an independent review.")
+    return rc
+
+
+def _relaunch(args, env: dict, role: str, note: str) -> int:
+    check_task_id(args.task_id)
+    root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel") or ".")
+    prompt = launch_prompts(root)[role].replace("<ID>", args.task_id) + note
+    selector = args.worktree or f"name:{args.task_id}"
+    cmd = ["orca", "agent", "launch", "--worktree", selector, "--agent", args.agent,
+           *_launch_opts(args), "--prompt", prompt]
+    return _run_orca(cmd, env, args.dry_run)
+
+
+def cmd_switch(args, env: dict, home: Path) -> int:
+    print("Before switching: the current agent has written HANDOFF.md (task-handoff skill) "
+          "and has stopped, so two agents never edit the same worktree.")
+    return _relaunch(args, env, "takeover", SWITCH_NOTE)
+
+
+def cmd_review(args, env: dict, home: Path) -> int:
+    return _relaunch(args, env, "reviewer", REVIEW_NOTE)
 
 
 # --------------------------------------------------------------------------- CLI
@@ -1468,6 +1569,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("role")
     p.add_argument("task_id")
     p.add_argument("--home", help=argparse.SUPPRESS)
+
+    def launch_args(p):
+        p.add_argument("task_id")
+        p.add_argument("agent", help="an id from 'orca agent installed', e.g. claude, codex, "
+                                     "antigravity")
+        p.add_argument("--model", help="provider model id (see 'orca agent models')")
+        p.add_argument("--effort", help="reasoning effort for --model")
+        p.add_argument("--dry-run", action="store_true", help="print the orca command only")
+        p.add_argument("--home", help=argparse.SUPPRESS)
+        return p
+    p = launch_args(sub.add_parser("start", help="new Orca worktree task/<ID> with an agent "
+                                                 "working on the request"))
+    p.add_argument("request", nargs="+", help="what the task is, in plain words")
+    p.add_argument("--repo", default=".", help="the repository (default: current directory)")
+    p.add_argument("--base", help="base branch or ref (default: the repo's base ref in Orca)")
+    p.add_argument("--branch", help="branch name (default: task/<ID>)")
+    for name, hlp in (("switch", "hand the task's worktree to another agent (takeover)"),
+                      ("review", "launch an independent reviewer in the task's worktree")):
+        p = launch_args(sub.add_parser(name, help=hlp))
+        p.add_argument("--worktree", help="orca worktree selector (default: name:<ID>)")
     return ap
 
 
@@ -1485,7 +1606,8 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         handler = {"check-global": cmd_check_global, "backups": cmd_backups,
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt}[args.cmd]
+                   "prompt": cmd_prompt, "start": cmd_start, "switch": cmd_switch,
+                   "review": cmd_review}[args.cmd]
         return handler(args, env, home)
     except Refused as exc:
         print(f"Refused: {exc}")

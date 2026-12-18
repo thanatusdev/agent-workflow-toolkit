@@ -820,6 +820,87 @@ class SkillInstallTests(Base):
         self.assertEqual(code, wf.REFUSED)
 
 
+class OrcaShortcutTests(Base):
+    """aw start / switch / review only build and run one orca command."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = self.tmp / "orca.log"
+        orca = self.bin / "orca"
+        orca.write_text('#!/bin/sh\nfor a in "$@"; do printf \'%s\\n--\\n\' "$a"; done '
+                        '> "$ORCA_LOG"\nexit "${ORCA_EXIT:-0}"\n')
+        orca.chmod(0o755)
+        self.env["ORCA_LOG"] = str(self.log)
+        self.root = self.tmp / "repo"
+        self.root.mkdir()
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+            "commit", "-q", "--allow-empty", "-m", "init")
+        cwd = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, cwd)
+
+    def orca_args(self):
+        return self.log.read_text().split("\n--\n")[:-1]
+
+    def test_start_dry_run_launches_nothing(self):
+        code, out = self.cli("start", "fix-1", "codex", "make", "the", "test", "pass",
+                             "--dry-run")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("orca worktree create", out)
+        self.assertFalse(self.log.exists())
+
+    def test_start_builds_one_worktree_create(self):
+        code, out = self.cli("start", "fix-1", "codex", "make the test pass", "--base", "dev")
+        self.assertEqual(code, wf.OK, out)
+        args = self.orca_args()
+        self.assertEqual(args[:2], ["worktree", "create"])
+        opt = lambda name: args[args.index(name) + 1]  # noqa: E731
+        self.assertEqual(opt("--repo"), f"path:{self.root}")
+        self.assertEqual(opt("--name"), "fix-1")
+        self.assertEqual(opt("--branch"), "task/fix-1")
+        self.assertEqual(opt("--base-branch"), "dev")
+        self.assertEqual(opt("--agent"), "codex")
+        self.assertIn("Task fix-1: make the test pass", opt("--prompt"))
+        self.assertIn("task-sizing", opt("--prompt"))
+
+    def test_start_from_a_linked_worktree_targets_the_main_checkout(self):
+        wt = self.tmp / "wt"
+        git(self.root, "worktree", "add", "-q", "-b", "other", str(wt))
+        os.chdir(wt)
+        self.assertEqual(self.cli("start", "t2", "claude", "x")[0], wf.OK)
+        args = self.orca_args()
+        self.assertEqual(args[args.index("--repo") + 1], f"path:{self.root}")
+        self.assertNotIn("--base-branch", args)
+
+    def test_switch_and_review_use_the_repo_prompts(self):
+        doc = self.root / "docs/agent/MULTI_AGENT.md"
+        doc.parent.mkdir(parents=True)
+        doc.write_text("**Takeover**\n```\nCustom takeover <ID>.\n```\n")
+        self.assertEqual(self.cli("switch", "t3", "claude")[0], wf.OK)
+        args = self.orca_args()
+        self.assertEqual(args[:2], ["agent", "launch"])
+        self.assertEqual(args[args.index("--worktree") + 1], "name:t3")
+        self.assertTrue(args[args.index("--prompt") + 1].startswith("Custom takeover t3."))
+        # The repo doc has no reviewer prompt, so the toolkit's is used.
+        self.assertEqual(self.cli("review", "t3", "codex", "--worktree", "branch:task/t3")[0],
+                         wf.OK)
+        args = self.orca_args()
+        self.assertEqual(args[args.index("--worktree") + 1], "branch:task/t3")
+        self.assertIn("Review task t3.", args[args.index("--prompt") + 1])
+
+    def test_refusals(self):
+        self.assertEqual(self.cli("start", "bad id", "codex", "x")[0], wf.REFUSED)
+        self.assertEqual(self.cli("switch", "../x", "codex")[0], wf.REFUSED)
+        self.assertEqual(self.cli("start", "t", "codex", "x", "--effort", "high")[0],
+                         wf.REFUSED)
+        self.assertFalse(self.log.exists())
+        no_orca = dict(self.env, PATH=str(self.tmp / "empty"))
+        self.assertEqual(self.cli("start", "t", "codex", "x", env=no_orca)[0], wf.REFUSED)
+        failing = dict(self.env, ORCA_EXIT="3")
+        self.assertEqual(self.cli("review", "t", "codex", env=failing)[0], wf.REFUSED)
+
+
 class SafetyTests(unittest.TestCase):
     def test_global_rules_are_generic_and_bounded(self):
         lines = RULES.splitlines()
