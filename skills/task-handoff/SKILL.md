@@ -8,7 +8,9 @@ description: Write or read a task's HANDOFF.md under docs/agent/tasks/. Use when
 The next agent reads `TASK.md` and `HANDOFF.md`, never the old chat. Make those two files enough.
 
 ## Writing a handoff
-1. Find the task: `docs/agent/tasks/<ID>/` for the current branch. If there is none (a small task), give a three-line summary in chat instead and write no file.
+1. Find the task: `docs/agent/tasks/<ID>/` for the current branch. If there is none (a small task):
+   - If the task is finished, give a three-line summary in chat and write no file.
+   - If another session must continue it (for example, the context is full), the chat won't reach that session. Promote the task to Normal: do the task-sizing skill's Normal steps 2–5, with Base set to `git merge-base HEAD <the branch it started from>` rather than HEAD. Then continue below. If the repo has no `docs/agent/templates/`, give the summary in chat and tell the user to paste it into the next session.
 2. Gather facts from commands, not memory:
    - `git branch --show-current` and `git rev-parse --short HEAD`
    - `git status --short`

@@ -48,7 +48,7 @@ These rules apply to every repository. System, organization and repository instr
 
 ## Session hygiene
 - Start a fresh session for an unrelated task.
-- When context grows, compact it. Before clearing or switching, write the handoff and keep the active constraints.
+- Stay in the smart zone, about the first 120k tokens of context. Near it, or when the next step won't fit, stop at a clean point: compact if you stay on the same task, or write the handoff so a fresh session continues. Before clearing or switching, write the handoff and keep the active constraints.
 
 ## Output economy
 - Make each tool call count: read a file once, batch independent calls, and wait on events rather than polling.

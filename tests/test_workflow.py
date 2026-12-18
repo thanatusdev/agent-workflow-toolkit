@@ -670,6 +670,15 @@ class SkillContentTests(unittest.TestCase):
         for role, body in found.items():
             self.assertEqual(body, prompts[role.lower()], role)
 
+    def test_full_context_hands_off_to_a_fresh_session(self):
+        hygiene = RULES.split("## Session hygiene")[1].split("##")[0]
+        self.assertIn("smart zone", hygiene)
+        self.assertIn("write the handoff so a fresh session continues", hygiene)
+        self.assertNotIn("When context grows, compact it", hygiene)
+        handoff = (wf.SKILLS_DIR / "task-handoff" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("Promote the task to Normal", handoff)
+        self.assertIn("git merge-base HEAD", handoff)
+
 
 class SkillInstallTests(Base):
     def setUp(self):
