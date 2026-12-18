@@ -1,0 +1,1208 @@
+#!/usr/bin/env python3
+"""agent-workflow: shared agent rules for Claude Code, Codex CLI, Antigravity and Gemini CLI.
+
+Installs one managed block of global rules into each CLI's user-level instruction
+file, and bootstraps small per-project agent docs. Python 3.9+ standard library only.
+
+Every command that writes is a dry run unless --apply is given. See README.md.
+Exit codes: 0 = clean / done, 1 = findings or pending changes, 2 = refused / unsafe.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import difflib
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from urllib.parse import unquote
+
+TOOLKIT_VERSION = "1.0.0"
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
+RULES_FILE = TOOLKIT_ROOT / "global" / "AGENT_RULES.md"
+TEMPLATES = TOOLKIT_ROOT / "templates"
+
+OK, CHANGES, REFUSED = 0, 1, 2
+# target -> executable. Antigravity and Gemini CLI share ~/.gemini/GEMINI.md (managed once).
+CLIS = {"claude": "claude", "codex": "codex", "antigravity": "agy", "gemini": "gemini"}
+CODEX_MAX_BYTES = 32 * 1024  # Codex default project_doc_max_bytes
+ANTIGRAVITY_MAX_BYTES = 24_000  # Antigravity per-rule-file limit
+MAX_IMPORT_HOPS = 4  # Claude Code import depth limit
+
+
+class Refused(Exception):
+    """The operation would be unsafe, or the target is ambiguous."""
+
+
+# --------------------------------------------------------------------------- managed blocks
+
+MARKER_LINE = re.compile(r"^\ufeff?\s*<!-- (BEGIN|END) agent-workflow:([a-z-]+)")
+BEGIN_RE = re.compile(
+    r"^\ufeff?\s*<!-- BEGIN agent-workflow:(?P<id>[a-z-]+) v=(?P<ver>[0-9A-Za-z.+-]+) "
+    r"sha256=(?P<sha>[0-9a-f]{12})\b.*-->\s*$"
+)
+END_FMT = "<!-- END agent-workflow:{} -->"
+BLOCK_NOTES = {
+    "global": "managed by agent-workflow; edit global/AGENT_RULES.md in the toolkit and reinstall",
+    "project": "managed by agent-workflow; links to the project's agent docs",
+    "claude-adapter": "managed by agent-workflow; Claude Code entry point",
+    "gemini-adapter": "managed by agent-workflow; Gemini CLI entry point",
+}
+
+
+def normalize(body: str) -> str:
+    return body.replace("\r\n", "\n").strip("\n")
+
+
+def body_hash(body: str) -> str:
+    return hashlib.sha256(normalize(body).encode("utf-8")).hexdigest()[:12]
+
+
+def render_block(block_id: str, body: str, nl: str = "\n") -> str:
+    body = normalize(body)
+    head = (f"<!-- BEGIN agent-workflow:{block_id} v={TOOLKIT_VERSION} "
+            f"sha256={body_hash(body)} ({BLOCK_NOTES[block_id]}) -->")
+    return nl.join([head, *body.split("\n"), END_FMT.format(block_id)]) + nl
+
+
+def find_blocks(lines: list[str]) -> dict:
+    """Return {block_id: (start, end, version, recorded_sha)}; raise Refused on bad markers."""
+    blocks, open_ = {}, None
+    for i, line in enumerate(lines):
+        m = MARKER_LINE.match(line)
+        if not m:
+            continue
+        kind, bid = m.groups()
+        if kind == "BEGIN":
+            if open_:
+                raise Refused(f"nested BEGIN marker '{bid}' at line {i + 1} inside "
+                              f"'{open_[0]}' opened at line {open_[1] + 1}")
+            if bid in blocks:
+                raise Refused(f"duplicate managed block '{bid}' at line {i + 1}")
+            b = BEGIN_RE.match(line.rstrip("\r\n"))
+            if not b:
+                raise Refused(f"malformed BEGIN marker '{bid}' at line {i + 1}")
+            open_ = (bid, i, b.group("ver"), b.group("sha"))
+        else:
+            if not open_ or open_[0] != bid:
+                raise Refused(f"END marker '{bid}' at line {i + 1} has no matching BEGIN")
+            if line.strip().lstrip("\ufeff") != END_FMT.format(bid):
+                raise Refused(f"malformed END marker '{bid}' at line {i + 1}")
+            blocks[bid] = (open_[1], i, open_[2], open_[3])
+            open_ = None
+    if open_:
+        raise Refused(f"BEGIN marker '{open_[0]}' at line {open_[1] + 1} has no END marker")
+    return blocks
+
+
+def block_status(text: str, block_id: str, body: str | None = None) -> str:
+    """absent | current | stale | modified (hand-edited inside the markers)."""
+    lines = text.splitlines(keepends=True)
+    blocks = find_blocks(lines)
+    if block_id not in blocks:
+        return "absent"
+    start, end, _ver, sha = blocks[block_id]
+    if body_hash("".join(lines[start + 1:end])) != sha:
+        return "modified"
+    if body is not None and sha != body_hash(body):
+        return "stale"
+    return "current"
+
+
+def upsert_block(text: str, block_id: str, body: str, force: bool = False) -> tuple[str, str]:
+    """Add or update one managed block; text outside the markers is kept byte for byte."""
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines(keepends=True)
+    blocks = find_blocks(lines)
+    block = render_block(block_id, body, nl)
+    if block_id not in blocks:
+        if text == "":
+            return block, "add"
+        sep = nl if text.endswith("\n") else nl + nl  # one blank line; removed again on uninstall
+        return text + sep + block, "append"
+    status = block_status(text, block_id, body)
+    if status == "modified" and not force:
+        raise Refused(f"managed block '{block_id}' was edited by hand; move your edits outside "
+                      "the markers, or rerun with --force-modified to replace them")
+    start, end, _ver, _sha = blocks[block_id]
+    if status == "current":
+        return text, "noop"
+    return "".join(lines[:start]) + block + "".join(lines[end + 1:]), "update"
+
+
+def remove_block(text: str, block_id: str, force: bool = False) -> tuple[str, bool]:
+    lines = text.splitlines(keepends=True)
+    blocks = find_blocks(lines)
+    if block_id not in blocks:
+        return text, False
+    if block_status(text, block_id) == "modified" and not force:
+        raise Refused(f"managed block '{block_id}' was edited by hand; rerun with "
+                      "--force-modified to remove it anyway (a backup is kept)")
+    start, end, _ver, _sha = blocks[block_id]
+    if start > 0 and lines[start - 1].strip() == "":
+        start -= 1  # the blank separator line added on append
+    return "".join(lines[:start] + lines[end + 1:]), True
+
+
+# --------------------------------------------------------------------------- safe file I/O
+
+def sha256_bytes(data: bytes | None) -> str | None:
+    return None if data is None else hashlib.sha256(data).hexdigest()
+
+
+def current_umask() -> int:
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
+
+
+def atomic_write(path: Path, data: bytes, mode: int | None = None) -> None:
+    """Write via a temp file in the same directory and os.replace; keep or default the mode."""
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode if mode is not None else 0o666 & ~current_umask())
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def read_target(path: Path, follow_symlinks: bool = False) -> tuple[Path, str | None, int | None]:
+    """Return (real path, text or None if missing, mode). Refuse anything unusual."""
+    real = path
+    if path.is_symlink():
+        resolved = Path(os.path.realpath(path))
+        if not follow_symlinks:
+            raise Refused(f"{path} is a symlink to {resolved}; rerun with --follow-symlinks "
+                          "to edit the file it points to (the link itself is kept)")
+        if not resolved.exists():
+            raise Refused(f"{path} is a dangling symlink to {resolved}")
+        real = resolved
+    if not real.exists():
+        if not real.parent.is_dir():
+            raise Refused(f"directory {real.parent} does not exist; is the CLI installed and "
+                          "configured on this host? Create the directory yourself or skip this target")
+        return real, None, None
+    st = real.stat()
+    if not stat.S_ISREG(st.st_mode):
+        raise Refused(f"{real} is not a regular file")
+    if st.st_nlink > 1:
+        raise Refused(f"{real} has {st.st_nlink} hard links; an atomic replace would break them")
+    try:
+        text = real.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refused(f"{real} is not valid UTF-8") from None
+    return real, text, stat.S_IMODE(st.st_mode)
+
+
+# --------------------------------------------------------------------------- global targets
+
+def strip_json_comments(text: str) -> str:
+    """Remove // and /* */ comments outside strings (Gemini settings may contain them)."""
+    out, i, n, in_str = [], 0, len(text), False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 1
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+            out.append(ch)
+        elif text.startswith("//", i):
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def gemini_context_names(settings: Path) -> list[str] | None:
+    """Configured Gemini context file names, or None when unset. Reads only that key."""
+    if not settings.is_file():
+        return None
+    try:
+        data = json.loads(strip_json_comments(settings.read_text(encoding="utf-8")))
+    except (ValueError, UnicodeDecodeError):
+        raise Refused(f"cannot parse {settings} to check the context file name") from None
+    value = None
+    if isinstance(data, dict):
+        ctx = data.get("context")
+        value = ctx.get("fileName") if isinstance(ctx, dict) else None
+        if value is None:
+            value = data.get("contextFileName")  # legacy top-level key
+    if value is None:
+        return None
+    return [value] if isinstance(value, str) else [str(v) for v in value]
+
+
+def resolve_target(name: str, home: Path, env: dict, gemini_file: str | None = None) -> dict:
+    t = {"name": name, "path": None, "error": None, "warnings": []}
+    if not shutil.which(CLIS[name], path=env.get("PATH", "")):
+        t["warnings"].append(f"'{CLIS[name]}' not found on PATH; loading behavior is not "
+                             "verified on this host")
+    if name == "claude":
+        cfg = env.get("CLAUDE_CONFIG_DIR")
+        base = Path(cfg).expanduser() if cfg else home / ".claude"
+        t["path"] = base / "CLAUDE.md"
+        default = home / ".claude" / "CLAUDE.md"
+        if cfg and default.exists() and default.resolve() != t["path"].resolve():
+            t["warnings"].append(f"CLAUDE_CONFIG_DIR is set and {default} also exists; recent "
+                                 "Claude Code versions may stop loading it (add "
+                                 "'@~/.claude/CLAUDE.md' to the configured file if you rely on it)")
+        for policy in (Path("/Library/Application Support/ClaudeCode/CLAUDE.md"),
+                       Path("/etc/claude-code/CLAUDE.md")):
+            if policy.exists():
+                t["warnings"].append(f"managed policy file {policy} exists and is loaded too")
+    elif name == "codex":
+        ch = env.get("CODEX_HOME")
+        base = Path(ch).expanduser() if ch else home / ".codex"
+        t["path"] = base / "AGENTS.md"
+        override = base / "AGENTS.override.md"
+        if override.is_file() and override.read_bytes().strip():
+            t["error"] = (f"{override} is non-empty, so Codex uses it instead of AGENTS.md; a block "
+                          "in AGENTS.md would be ignored. Merge or remove the override yourself, "
+                          "or exclude codex with --targets")
+    elif name == "antigravity":
+        t["path"] = Path(gemini_file).expanduser() if gemini_file else home / ".gemini" / "GEMINI.md"
+        if (home / ".gemini" / "AGENTS.md").exists():
+            t["warnings"].append(f"{home / '.gemini' / 'AGENTS.md'} also exists; Antigravity "
+                                 "loads both files as always-on global rules")
+    elif name == "gemini":
+        if gemini_file:
+            t["path"] = Path(gemini_file).expanduser()
+            t["warnings"].append("using the explicit --gemini-file path")
+            return t
+        if env.get("GEMINI_CLI_HOME"):
+            t["error"] = ("GEMINI_CLI_HOME is set; its effect on the global context path is not "
+                          "verified. Pass --gemini-file with the file Gemini CLI actually loads")
+            return t
+        base = home / ".gemini"
+        t["path"] = base / "GEMINI.md"
+        try:
+            names = gemini_context_names(base / "settings.json")
+        except Refused as exc:
+            t["error"] = f"{exc}; pass --gemini-file to choose the file explicitly"
+            return t
+        if names is not None and "GEMINI.md" not in names:
+            t["error"] = (f"Gemini context.fileName is {names}, which excludes GEMINI.md; pass "
+                          "--gemini-file with the global file you want managed")
+        elif names and len(names) > 1:
+            t["warnings"].append(f"Gemini also loads {[n for n in names if n != 'GEMINI.md']}")
+    return t
+
+
+def select_targets(spec: str | None, env: dict) -> tuple[list[str], list[str]]:
+    if spec:
+        names = [n.strip() for n in spec.split(",") if n.strip()]
+        bad = [n for n in names if n not in CLIS]
+        if bad:
+            raise Refused(f"unknown target(s) {bad}; choose from {sorted(CLIS)}")
+        return names, []
+    found = [n for n in CLIS if shutil.which(CLIS[n], path=env.get("PATH", ""))]
+    notes = [f"{n}: skipped ('{CLIS[n]}' not on PATH; add it with --targets)"
+             for n in CLIS if n not in found]
+    if not found:
+        raise Refused("no supported CLI found on PATH; name targets with --targets")
+    return found, notes
+
+
+def state_dir(home: Path, env: dict) -> Path:
+    if env.get("AGENT_WORKFLOW_STATE_DIR"):
+        return Path(env["AGENT_WORKFLOW_STATE_DIR"]).expanduser()
+    base = Path(env["XDG_STATE_HOME"]).expanduser() if env.get("XDG_STATE_HOME") \
+        else home / ".local" / "state"
+    return base / "agent-workflow"
+
+
+def new_backup_dir(home: Path, env: dict) -> Path:
+    root = state_dir(home, env) / "backups"
+    root.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for n in range(1000):
+        candidate = root / (stamp if n == 0 else f"{stamp}-{n}")
+        try:
+            candidate.mkdir(mode=0o700)
+            return candidate
+        except FileExistsError:
+            continue
+    raise Refused("could not create a unique backup directory")
+
+
+def write_with_backup(changes: list[dict], home: Path, env: dict, command: str) -> Path:
+    """changes: {name, path, old (bytes|None), new (bytes|None = delete), mode}."""
+    for c in changes:
+        if not os.access(c["path"].parent, os.W_OK) or (
+                c["path"].exists() and not os.access(c["path"], os.W_OK)):
+            raise Refused(f"{c['path']} is not writable; nothing was changed")
+    bdir = new_backup_dir(home, env)
+    entries = []
+    for c in changes:
+        backup = None
+        if c["old"] is not None:
+            backup = f"{c['name']}-{c['path'].name}"
+            (bdir / backup).write_bytes(c["old"])
+        entries.append({"target": c["name"], "path": str(c["path"]), "existed": c["old"] is not None,
+                        "backup": backup, "mode": c["mode"], "sha256_before": sha256_bytes(c["old"]),
+                        "sha256_after": sha256_bytes(c["new"])})
+    manifest = {"toolkit_version": TOOLKIT_VERSION, "command": command,
+                "created_at": dt.datetime.now(dt.timezone.utc).isoformat(), "entries": entries}
+    done = []
+    try:
+        for c in changes:
+            if c["new"] is None:
+                c["path"].unlink()
+            else:
+                atomic_write(c["path"], c["new"], c["mode"])
+            done.append(c)
+    except OSError as exc:
+        try:  # roll back the files already written, then drop the unused backup
+            for c in done:
+                if c["old"] is None:
+                    c["path"].unlink()
+                else:
+                    atomic_write(c["path"], c["old"], c["mode"])
+        except OSError:
+            manifest["incomplete"] = f"write failed ({exc}) and rollback failed"
+            (bdir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", "utf-8")
+            raise Refused(f"write to {c['path']} failed ({exc}) and rollback failed; the "
+                          f"original files are in {bdir}") from None
+        shutil.rmtree(bdir, ignore_errors=True)
+        raise Refused(f"write to {c['path']} failed ({exc}); rolled back, nothing changed") \
+            from None
+    (bdir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return bdir
+
+
+def plan_global(args, env: dict, home: Path, mode: str) -> tuple[list[dict], list[str]]:
+    names, notes = select_targets(args.targets, env)
+    rules = RULES_FILE.read_text(encoding="utf-8")
+    plans, seen = [], {}
+    for name in names:
+        t = resolve_target(name, home, env, getattr(args, "gemini_file", None))
+        if t["path"] is not None and t["path"] in seen:
+            notes.append(f"{name}: same file as {seen[t['path']]}, handled once")
+            continue
+        if t["path"] is not None:
+            seen[t["path"]] = name
+        p = {**t, "real": None, "old": None, "new": None, "mode": None, "action": None}
+        if not t["error"]:
+            try:
+                real, old, fmode = read_target(t["path"], args.follow_symlinks)
+                p.update(real=real, old=old, mode=fmode)
+                if mode == "install":
+                    new, action = upsert_block(old or "", "global", rules, args.force_modified)
+                    p.update(new=new, action="create" if old is None else action)
+                elif old is None:
+                    p["action"] = "noop"
+                else:
+                    new, removed = remove_block(old, "global", args.force_modified)
+                    if not removed:
+                        p["action"] = "noop"
+                    elif new.strip() or t["path"].is_symlink():
+                        p.update(new=new, action="remove-block")
+                    else:
+                        p.update(new=None, action="delete-file")
+            except Refused as exc:
+                p["error"] = str(exc)
+        plans.append(p)
+    return plans, notes
+
+
+def print_plan(plans: list[dict], notes: list[str]) -> None:
+    for p in plans:
+        print(f"[{p['name']}] {p['path']}")
+        if p["real"] and p["real"] != p["path"]:
+            print(f"  resolves to: {p['real']}")
+        for w in p["warnings"]:
+            print(f"  warning: {w}")
+        if p["error"]:
+            print(f"  REFUSED: {p['error']}")
+            continue
+        old, new, action = p["old"], p["new"], p["action"]
+        n_block = len(render_block("global", RULES_FILE.read_text(encoding="utf-8")).splitlines())
+        desc = {
+            "noop": "no change (already current)" if old is not None else "no change",
+            "create": f"create file containing the managed block ({n_block} lines)",
+            "add": f"add managed block ({n_block} lines) to the empty file",
+            "append": f"append managed block ({n_block} lines); existing text is left untouched",
+            "update": "update managed block in place; text outside the markers is left untouched",
+            "remove-block": "remove managed block; other text is left untouched",
+            "delete-file": "delete file (it contains only the managed block)",
+        }[action]
+        print(f"  action: {desc}")
+        if action == "update":
+            diff = difflib.unified_diff(old.splitlines(), new.splitlines(), "current", "new",
+                                        n=0, lineterm="")
+            for line in list(diff)[2:]:
+                print(f"    {line}")
+    for n in notes:
+        print(f"note: {n}")
+
+
+def cmd_global_change(args, env: dict, home: Path, mode: str) -> int:
+    plans, notes = plan_global(args, env, home, mode)
+    print_plan(plans, notes)
+    if any(p["error"] for p in plans):
+        print("\nRefused: fix or exclude (--targets) the targets above; nothing was written.")
+        return REFUSED
+    pending = [p for p in plans if p["action"] != "noop"]
+    if not pending:
+        print("\nNothing to do.")
+        return OK
+    if not args.apply:
+        print(f"\nDry run: nothing written. Rerun with --apply to {mode} "
+              f"({len(pending)} file(s)).")
+        return CHANGES
+    changes = [{"name": p["name"], "path": p["real"], "mode": p["mode"],
+                "old": None if p["old"] is None else p["old"].encode("utf-8"),
+                "new": None if p["new"] is None else p["new"].encode("utf-8")} for p in pending]
+    bdir = write_with_backup(changes, home, env, f"{mode}-global")
+    print(f"\nApplied to {len(changes)} file(s). Backup id: {bdir.name}")
+    print(f"Undo with: python3 {Path(__file__)} restore {bdir.name} --apply")
+    return OK
+
+
+def cmd_check_global(args, env: dict, home: Path) -> int:
+    names, notes = select_targets(args.targets, env)
+    rules = RULES_FILE.read_text(encoding="utf-8")
+    problems, seen = 0, {}
+    for name in names:
+        t = resolve_target(name, home, env, args.gemini_file)
+        if t["path"] is not None and t["path"] in seen:
+            notes.append(f"{name}: same file as {seen[t['path']]}, checked once")
+            continue
+        if t["path"] is not None:
+            seen[t["path"]] = name
+        status = "error"
+        try:
+            if t["error"]:
+                raise Refused(t["error"])
+            path = t["path"]
+            if path.is_symlink():
+                path = Path(os.path.realpath(path))
+            if not path.exists():
+                status = "missing (file does not exist)"
+            else:
+                status = block_status(path.read_text(encoding="utf-8"), "global", rules)
+                status = {"absent": "missing (no managed block)",
+                          "stale": "stale (older rules; run install-global)",
+                          "modified": "modified (edited inside the markers)"}.get(status, status)
+        except (Refused, UnicodeDecodeError, OSError) as exc:
+            status = f"error: {exc}"
+        print(f"[{name}] {t['path']}: {status}")
+        for w in t["warnings"]:
+            print(f"  warning: {w}")
+        problems += status != "current"
+    for n in notes:
+        print(f"note: {n}")
+    return OK if problems == 0 else CHANGES
+
+
+def cmd_backups(args, env: dict, home: Path) -> int:
+    root = state_dir(home, env) / "backups"
+    ids = sorted(p.name for p in root.iterdir() if (p / "manifest.json").is_file()) \
+        if root.is_dir() else []
+    if not ids:
+        print(f"No backups under {root}")
+    for bid in ids:
+        m = json.loads((root / bid / "manifest.json").read_text(encoding="utf-8"))
+        print(f"{bid}  {m['command']}  " + ", ".join(e["path"] for e in m["entries"]))
+    return OK
+
+
+def cmd_restore(args, env: dict, home: Path) -> int:
+    bdir = state_dir(home, env) / "backups" / args.backup_id
+    mpath = bdir / "manifest.json"
+    if not mpath.is_file():
+        print(f"Refused: no backup manifest at {mpath}")
+        return REFUSED
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    changes, conflicts = [], []
+    for e in manifest["entries"]:
+        path = Path(e["path"])
+        if path.is_symlink():
+            conflicts.append(f"{path} is now a symlink; restore it by hand from {bdir}")
+            continue
+        if path.is_file() and path.stat().st_nlink > 1:
+            conflicts.append(f"{path} now has hard links; restore it by hand from {bdir}")
+            continue
+        cur = path.read_bytes() if path.is_file() else None
+        if sha256_bytes(cur) != e["sha256_after"] and not args.force:
+            conflicts.append(f"{path} changed after backup {args.backup_id} was taken")
+            continue
+        target = (bdir / e["backup"]).read_bytes() if e["existed"] else None
+        if target == cur:
+            continue
+        action = "restore previous content" if e["existed"] else "delete (created by the toolkit)"
+        print(f"{path}: {action}")
+        changes.append({"name": e["target"], "path": path, "old": cur, "new": target,
+                        "mode": e["mode"] if cur is None else stat.S_IMODE(path.stat().st_mode)})
+    for c in conflicts:
+        print(f"REFUSED: {c} (inspect it, then use --force to restore anyway)")
+    if conflicts:
+        return REFUSED
+    if not changes:
+        print("Nothing to restore.")
+        return OK
+    if not args.apply:
+        print("\nDry run: nothing written. Rerun with --apply.")
+        return CHANGES
+    new_bdir = write_with_backup(changes, home, env, f"restore {args.backup_id}")
+    print(f"\nRestored. The state before this restore is saved as backup {new_bdir.name}.")
+    return OK
+
+
+# --------------------------------------------------------------------------- project docs
+
+INSTRUCTION_FILES = ["AGENTS.md", "AGENTS.override.md", "CLAUDE.md", ".claude/CLAUDE.md",
+                     "CLAUDE.local.md", "GEMINI.md"]
+OTHER_AGENT_FILES = [".github/copilot-instructions.md", ".cursorrules", ".cursor/rules",
+                     ".windsurfrules"]
+ARCH_CANDIDATES = ["ARCHITECTURE.md", "docs/ARCHITECTURE.md", "docs/architecture.md",
+                   "docs/architecture/README.md", "docs/architecture/index.md",
+                   "docs/agent/ARCHITECTURE.md"]
+ADR_DIRS = ["docs/adr", "docs/adrs", "docs/decisions", "adr", "doc/adr"]
+CI_FILES = [".gitlab-ci.yml", "Jenkinsfile", ".circleci/config.yml", "azure-pipelines.yml",
+            "bitbucket-pipelines.yml"]
+BUILD_FILES = ["pubspec.yaml", "pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle",
+               "settings.gradle.kts", "pyproject.toml", "requirements.txt", "setup.py", "go.mod",
+               "package.json", "pnpm-workspace.yaml", "turbo.json", "nx.json", "Cargo.toml",
+               "Makefile", "justfile", "Taskfile.yml", "docker-compose.yml", "compose.yaml"]
+LOCKFILES = {"pnpm-lock.yaml": "pnpm", "yarn.lock": "yarn", "bun.lockb": "bun",
+             "bun.lock": "bun", "package-lock.json": "npm"}
+CLAUDE_IMPORT = {"CLAUDE.md": "@AGENTS.md", ".claude/CLAUDE.md": "@../AGENTS.md"}
+
+
+def git(cwd: Path, *argv: str) -> str | None:
+    try:
+        r = subprocess.run(["git", "-C", str(cwd), *argv], capture_output=True, text=True,
+                           timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def project_root(path: str, allow_non_git: bool) -> Path:
+    p = Path(path).expanduser().resolve()
+    if not p.is_dir():
+        raise Refused(f"{p} is not a directory")
+    top = git(p, "rev-parse", "--show-toplevel")
+    if top:
+        return Path(top).resolve()
+    if allow_non_git:
+        return p
+    raise Refused(f"{p} is not inside a git repository; run 'git init' first, or pass "
+                  "--allow-non-git")
+
+
+def adapter_body(kind: str, import_line: str) -> str:
+    cli = "Claude Code" if kind == "claude" else "Gemini CLI"
+    return (f"{cli} entry point. Shared project instructions live in AGENTS.md; keep "
+            f"{cli}-only notes outside this block.\n{import_line}")
+
+
+def project_block_body(arch: str, holder: str = "AGENTS.md") -> str:
+    """Links are written relative to the file that holds the block (e.g. .claude/CLAUDE.md)."""
+    up = "../" * holder.count("/")
+    link = lambda rel: f"[{rel}]({up}{rel})"  # noqa: E731
+    return ("## Agent workflow\n"
+            "- Task specs and handoffs: `docs/agent/tasks/<TASK-ID>/TASK.md` and `HANDOFF.md`, "
+            "committed on the task branch. Blank forms are in `docs/agent/templates/`.\n"
+            f"- Project state (milestones only): {link('docs/agent/PROJECT_STATE.md')}\n"
+            f"- Architecture overview: {link(arch)}\n"
+            f"- Reviews: {link('docs/agent/REVIEW_CHECKLIST.md')}")
+
+
+def makefile_targets(path: Path) -> list[str]:
+    out = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = re.match(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)\s*:(?!=)", line)
+        if m and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
+def inspect_project(root: Path) -> dict:
+    exists = lambda rel: (root / rel).exists() or (root / rel).is_symlink()  # noqa: E731
+    info = {
+        "instructions": [f for f in INSTRUCTION_FILES if exists(f)],
+        "other_agent_files": [f for f in OTHER_AGENT_FILES if exists(f)],
+        "arch": next((f for f in ARCH_CANDIDATES if (root / f).is_file()), None),
+        "adr": next((d for d in ADR_DIRS if (root / d).is_dir()), None),
+        "ci": [f for f in CI_FILES if exists(f)],
+        "build": [f for f in BUILD_FILES if exists(f)],
+        "make_targets": [], "scripts": [], "pm": None,
+    }
+    wf = root / ".github" / "workflows"
+    if wf.is_dir():
+        info["ci"] += sorted(f".github/workflows/{p.name}" for p in wf.iterdir()
+                             if p.suffix in (".yml", ".yaml"))
+    if (root / "Makefile").is_file():
+        info["make_targets"] = makefile_targets(root / "Makefile")
+    if (root / "package.json").is_file():
+        try:
+            info["scripts"] = list(json.loads((root / "package.json").read_text("utf-8"))
+                                   .get("scripts", {}))
+        except (ValueError, AttributeError):
+            pass
+        info["pm"] = next((pm for lock, pm in LOCKFILES.items() if (root / lock).exists()), None)
+    return info
+
+
+def detected_section(info: dict) -> str:
+    lines = []
+    if info["make_targets"]:
+        lines.append("  - Makefile targets: " + ", ".join(f"`make {t}`" for t in info["make_targets"][:15]))
+    if info["scripts"]:
+        runner = f"{info['pm']} run" if info["pm"] else "<package manager> run"
+        lines.append(f"  - package.json scripts (`{runner} <name>`): "
+                     + ", ".join(f"`{s}`" for s in info["scripts"][:15]))
+    if info["build"]:
+        lines.append("  - Build files at the repo root: " + ", ".join(info["build"]))
+    if info["ci"]:
+        lines.append("  - CI config (its commands are the best source): " + ", ".join(info["ci"]))
+    if not lines:
+        return ""
+    return ("- TODO(agent-workflow): detected by bootstrap, nothing run or verified. Confirm the "
+            "real commands above, then delete this list:\n" + "\n".join(lines) + "\n")
+
+
+def render(template: str, values: dict) -> str:
+    text = (TEMPLATES / template).read_text(encoding="utf-8")
+    for key, val in values.items():
+        text = text.replace("{{" + key + "}}", val)
+    return text
+
+
+def link_target(path: Path) -> Path | None:
+    """For a symlinked instruction file, its resolved path; else None."""
+    return Path(os.path.realpath(path)) if path.is_symlink() else None
+
+
+def plan_bootstrap(root: Path, adapters: list[str], with_multi_agent: bool,
+                   home: Path) -> tuple[list[dict], list[str], dict]:
+    info = inspect_project(root)
+    have = set(info["instructions"])
+    actions, notes = [], []
+    today = dt.date.today().isoformat()
+    arch = info["arch"] or "docs/agent/ARCHITECTURE.md"
+    agents = root / "AGENTS.md"
+    claude_files = [f for f in ("CLAUDE.md", ".claude/CLAUDE.md") if f in have]
+
+    def create(rel: str, text: str, why: str) -> None:
+        if (root / rel).exists() or (root / rel).is_symlink():
+            notes.append(f"{rel}: exists, left unchanged")
+        else:
+            actions.append({"rel": rel, "kind": "create", "text": text, "why": why})
+
+    def append_block(rel: str, block_id: str, body: str, why: str) -> None:
+        path = root / rel
+        if path.is_symlink():
+            notes.append(f"{rel}: is a symlink to {link_target(path)}; left unchanged")
+            return
+        _real, old, _mode = read_target(path)
+        new, action = upsert_block(old or "", block_id, body)  # refuses on bad or edited markers
+        if action != "noop":
+            actions.append({"rel": rel, "kind": f"{action} block", "text": new, "why": why})
+
+    # 1. Canonical instructions.
+    canonical = None
+    if "AGENTS.md" in have:
+        canonical = "AGENTS.md"
+        text = "" if agents.is_symlink() or not agents.is_file() else read_target(agents)[1] or ""
+        if "docs/agent/tasks" in text and "agent-workflow:project" not in text:
+            notes.append("AGENTS.md: already points to docs/agent/, left unchanged")
+        else:
+            append_block("AGENTS.md", "project", project_block_body(arch),
+                         "link the agent docs from the canonical instructions")
+    elif claude_files:
+        canonical = claude_files[0]
+        notes.append(
+            f"{canonical} holds the project instructions and there is no AGENTS.md, so Codex "
+            "will not see them. No second canonical file was created. To share the rules with "
+            f"every CLI: move the shared content of {canonical} into AGENTS.md, then leave "
+            f"'{CLAUDE_IMPORT[canonical]}' plus any Claude-only notes in {canonical}.")
+        append_block(canonical, "project", project_block_body(arch, canonical),
+                     "link the agent docs from the canonical instructions")
+    else:
+        canonical = "AGENTS.md"
+        detected = detected_section(info)
+        actions.append({"rel": "AGENTS.md", "kind": "create", "why": "canonical instructions",
+                        "text": render("AGENTS.md", {
+                            "PROJECT_NAME": root.name, "DETECTED": detected,
+                            "ARCHITECTURE_DOC": f"[{arch}]({arch})"})})
+    if "AGENTS.override.md" in have:
+        notes.append("AGENTS.override.md exists at the repo root: Codex reads it instead of "
+                     "AGENTS.md. Make sure that is intended.")
+    for f in info["other_agent_files"]:
+        notes.append(f"{f}: another tool's instruction file; not touched or imported")
+
+    # 2. Thin adapters, only when AGENTS.md is (or will be) canonical.
+    if canonical == "AGENTS.md":
+        if "claude" in adapters:
+            targets = claude_files or ["CLAUDE.md"]
+            if any(_imports_agents(root, f) for f in targets):
+                notes.append("Claude Code: already imports AGENTS.md")
+            elif not claude_files:
+                actions.append({"rel": "CLAUDE.md", "kind": "create",
+                                "why": "Claude Code adapter that imports AGENTS.md",
+                                "text": render_block("claude-adapter",
+                                                     adapter_body("claude", "@AGENTS.md"))})
+            else:
+                rel = targets[0]
+                append_block(rel, "claude-adapter", adapter_body("claude", CLAUDE_IMPORT[rel]),
+                             "import AGENTS.md; review the file for rules now duplicated")
+        if "gemini" in adapters:
+            if _imports_agents(root, "GEMINI.md"):
+                notes.append("Gemini CLI: GEMINI.md already imports AGENTS.md")
+            elif "AGENTS.md" in _gemini_names(root, home, notes):
+                notes.append("Gemini CLI: context.fileName already includes AGENTS.md; no "
+                             "GEMINI.md adapter needed")
+            elif "GEMINI.md" in have:
+                append_block("GEMINI.md", "gemini-adapter", adapter_body("gemini", "@./AGENTS.md"),
+                             "import AGENTS.md; review the file for rules now duplicated")
+            else:
+                actions.append({"rel": "GEMINI.md", "kind": "create",
+                                "why": "Gemini CLI adapter that imports AGENTS.md",
+                                "text": render_block("gemini-adapter",
+                                                     adapter_body("gemini", "@./AGENTS.md"))})
+    elif adapters:
+        notes.append("Adapters skipped: they import AGENTS.md, which does not exist yet")
+
+    # 3. Agent docs (never overwritten).
+    create("docs/agent/PROJECT_STATE.md", render("PROJECT_STATE.md", {"DATE": today}),
+           "milestone-level state")
+    if info["arch"]:
+        notes.append(f"Architecture: reusing {info['arch']}")
+    else:
+        create("docs/agent/ARCHITECTURE.md", render("ARCHITECTURE.md", {}), "architecture overview")
+    if info["adr"]:
+        notes.append(f"Decisions: {info['adr']}/ exists; link ADRs from the architecture doc")
+    create("docs/agent/REVIEW_CHECKLIST.md", render("REVIEW_CHECKLIST.md", {}), "review checklist")
+    for name in ("TASK.md", "HANDOFF.md"):
+        create(f"docs/agent/templates/{name}", (TEMPLATES / name).read_text(encoding="utf-8"),
+               "blank task form, usable without the toolkit")
+    if with_multi_agent:
+        create("docs/agent/MULTI_AGENT.md", render("MULTI_AGENT.md", {}),
+               "routing policy and launch prompts")
+    return actions, notes, info
+
+
+def _imports_agents(root: Path, rel: str) -> bool:
+    path = root / rel
+    if not path.is_file():
+        return False
+    target = (root / "AGENTS.md").resolve()
+    if path.resolve() == target:
+        return True  # CLAUDE.md -> AGENTS.md or AGENTS.md -> CLAUDE.md: one file, loaded once
+    return any(_resolve_import(imp, path.parent, Path.home()) == target
+               for imp in imports_of(path.read_text(encoding="utf-8", errors="replace")))
+
+
+def _gemini_names(root: Path, home: Path, problems: list | None = None) -> list[str]:
+    names = []
+    for settings in (home / ".gemini" / "settings.json", root / ".gemini" / "settings.json"):
+        try:
+            names += gemini_context_names(settings) or []
+        except Refused as exc:
+            if problems is not None:
+                problems.append(f"{exc}; duplicate-load checks for Gemini are incomplete")
+    return names
+
+
+def cmd_bootstrap(args, env: dict, home: Path) -> int:
+    try:
+        root = project_root(args.path, args.allow_non_git)
+        adapters = [] if args.adapters == "none" else [a.strip() for a in args.adapters.split(",")]
+        if set(adapters) - {"claude", "gemini"}:
+            raise Refused("--adapters accepts claude, gemini or none")
+        actions, notes, info = plan_bootstrap(root, adapters, args.with_multi_agent, home)
+    except Refused as exc:
+        print(f"Refused: {exc}")
+        return REFUSED
+    print(f"Project root: {root}")
+    print(f"  instruction files: {', '.join(info['instructions']) or 'none'}")
+    print(f"  architecture doc: {info['arch'] or 'none'}; ADR dir: {info['adr'] or 'none'}")
+    print(f"  build files: {', '.join(info['build']) or 'none'}")
+    print(f"  CI: {', '.join(info['ci']) or 'none'}")
+    print("\nPlanned changes:" if actions else "\nPlanned changes: none")
+    for a in actions:
+        print(f"  {a['kind']:<14} {a['rel']}  ({a['why']})")
+    for n in notes:
+        print(f"note: {n}")
+    if not actions:
+        return OK
+    if not args.apply:
+        print("\nDry run: nothing written. Rerun with --apply to write these files.")
+        return CHANGES
+    for a in actions:
+        path = root / a["rel"]
+        mode = None
+        if path.exists():
+            mode = stat.S_IMODE(path.stat().st_mode)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(path, a["text"].encode("utf-8"), mode)
+    print(f"\nWrote {len(actions)} file(s). Review with 'git status' and 'git diff', fill in "
+          "the TODO(agent-workflow) items, then run check-project.")
+    return OK
+
+
+def cmd_new_task(args, env: dict, home: Path) -> int:
+    try:
+        root = project_root(args.path, args.allow_non_git)
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", args.task_id):
+            raise Refused("task id must be 1-64 characters: letters, digits, '.', '_' or '-'")
+        tdir = root / "docs" / "agent" / "tasks" / args.task_id
+        if tdir.exists():
+            raise Refused(f"{tdir} already exists")
+    except Refused as exc:
+        print(f"Refused: {exc}")
+        return REFUSED
+    values = {"TASK_ID": args.task_id, "DATE": dt.date.today().isoformat(),
+              "BASE": git(root, "rev-parse", "--short", "HEAD")
+              or "TODO(agent-workflow): base commit (no commits yet)",
+              "BRANCH": git(root, "branch", "--show-current")
+              or "TODO(agent-workflow): branch"}
+    files = {}
+    for name in ("TASK.md", "HANDOFF.md"):
+        local = root / "docs" / "agent" / "templates" / name
+        text = local.read_text(encoding="utf-8") if local.is_file() else \
+            (TEMPLATES / name).read_text(encoding="utf-8")
+        for k, v in values.items():
+            text = text.replace("{{" + k + "}}", v)
+        files[tdir / name] = text
+    for path in files:
+        print(f"  create {path.relative_to(root)}")
+    print(f"  base {values['BASE']}, branch {values['BRANCH']}")
+    if not args.apply:
+        print("\nDry run: nothing written. Rerun with --apply.")
+        return CHANGES
+    tdir.mkdir(parents=True)
+    for path, text in files.items():
+        atomic_write(path, text.encode("utf-8"))
+    print("\nCreated. Commit these files on the task's branch.")
+    return OK
+
+
+# --------------------------------------------------------------------------- check-project
+
+FENCE_RE = re.compile(r"^\s*(```|~~~)")
+IMPORT_RE = re.compile(r"(?:^|\s)@((?:~|\.{1,2})?/?[A-Za-z0-9_][\w./-]*)")
+LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
+DOC_EXT = re.compile(r"\.(md|markdown|txt)$", re.I)
+PLACEHOLDER_RE = re.compile(r"\{\{[A-Z_]+\}\}")
+
+
+def _outside_fences(text: str):
+    fenced = False
+    for line in text.splitlines():
+        if FENCE_RE.match(line):
+            fenced = not fenced
+            continue
+        if not fenced:
+            yield re.sub(r"`[^`]*`", "", line)
+
+
+def imports_of(text: str) -> list[str]:
+    out = []
+    for line in _outside_fences(text):
+        for m in IMPORT_RE.finditer(line):
+            p = m.group(1).rstrip(".,;:)")
+            if p.startswith(("./", "../", "~/", "/")) or re.search(r"\.[A-Za-z0-9]+$", p):
+                out.append(p)
+    return out
+
+
+def _resolve_import(imp: str, base: Path, home: Path) -> Path:
+    if imp.startswith("~/"):
+        p = home / imp[2:]
+    elif imp.startswith("/"):
+        p = Path(imp)
+    else:
+        p = base / imp
+    return Path(os.path.realpath(p))
+
+
+def check_project(root: Path, home: Path) -> list[tuple[str, str]]:
+    findings: list[tuple[str, str]] = []
+    add = lambda level, msg: findings.append((level, msg))  # noqa: E731
+    rel = lambda p: os.path.relpath(p, root)  # noqa: E731
+    info = inspect_project(root)
+    have = set()
+    for f in info["instructions"]:
+        if (root / f).exists():
+            have.add(f)
+        else:
+            add("error", f"{f} is a dangling symlink to {os.path.realpath(root / f)}")
+    gemini_problems: list[str] = []
+
+    # Import graph for every CLI entry point.
+    def walk(start: Path) -> list[Path]:
+        loaded: list[Path] = []
+
+        def visit(f: Path, chain: list[Path]) -> None:
+            for imp in imports_of(f.read_text(encoding="utf-8", errors="replace")):
+                tgt = _resolve_import(imp, f.parent, home)
+                where = f"{rel(f)}: @{imp}"
+                if not tgt.is_file():
+                    add("error" if DOC_EXT.search(imp) else "warning",
+                        f"{where} does not resolve to a file")
+                    continue
+                if tgt in chain:
+                    add("error", f"{where} creates an import cycle")
+                    continue
+                if len(chain) > MAX_IMPORT_HOPS:
+                    add("warning", f"{where} is more than {MAX_IMPORT_HOPS} import hops deep; "
+                                   "Claude Code stops there")
+                    continue
+                if root not in tgt.parents:
+                    add("warning", f"{where} points outside the repository and won't travel "
+                                   "with git worktrees")
+                loaded.append(tgt)
+                visit(tgt, chain + [tgt])
+
+        real = Path(os.path.realpath(start))
+        visit(real, [real])
+        return loaded
+
+    claude_entry = [f for f in ("CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md") if f in have]
+    seen: dict[Path, list[str]] = {}
+    for f in claude_entry + (["GEMINI.md"] if "GEMINI.md" in have else []):
+        loaded = walk(root / f)
+        dupes = {p for p in loaded if loaded.count(p) > 1}
+        for p in dupes:
+            add("warning", f"{f} loads {rel(p)} more than once")
+        if f != "GEMINI.md":
+            for p in set(loaded):
+                seen.setdefault(p, []).append(f)
+    for p, files in seen.items():
+        if len(files) > 1:
+            add("warning", f"Claude Code loads {rel(p)} via both {' and '.join(files)}")
+
+    agents = (root / "AGENTS.md").resolve()
+    canonical = "AGENTS.md" if "AGENTS.md" in have else next(
+        (f for f in ("CLAUDE.md", ".claude/CLAUDE.md") if f in have), None)
+    if canonical is None:
+        add("error", "no AGENTS.md or CLAUDE.md: the project has no agent instructions")
+    if "AGENTS.md" in have:
+        if imports_of(agents.read_text(encoding="utf-8", errors="replace")):
+            add("warning", "AGENTS.md contains @imports; Codex reads them as plain text")
+        claude_main = [f for f in ("CLAUDE.md", ".claude/CLAUDE.md") if f in have]
+        if not claude_main:
+            add("info", "no CLAUDE.md: Claude Code reads AGENTS.md only as a fallback (recent "
+                        "versions); bootstrap-project can add a CLAUDE.md adapter")
+        elif not any(_imports_agents(root, f) for f in claude_main):
+            add("warning", f"{claude_main[0]} exists but does not import AGENTS.md, so Claude "
+                           "Code will not load AGENTS.md")
+        gnames = _gemini_names(root, home, gemini_problems)
+        if "GEMINI.md" in have and _imports_agents(root, "GEMINI.md") and "AGENTS.md" in gnames:
+            add("warning", "GEMINI.md imports AGENTS.md and Gemini context.fileName also lists "
+                           "AGENTS.md: it is loaded twice")
+        if "GEMINI.md" in have and _imports_agents(root, "GEMINI.md"):
+            add("info", "Antigravity reads AGENTS.md itself and GEMINI.md too; the GEMINI.md "
+                        "adapter is only needed for Gemini CLI")
+        if gnames and "GEMINI.md" not in gnames:
+            add("info", f"Gemini context.fileName is {gnames}; GEMINI.md is not loaded")
+        size = agents.stat().st_size
+        if size > ANTIGRAVITY_MAX_BYTES:
+            add("warning", f"AGENTS.md is {size} bytes; Antigravity truncates rule files at "
+                           f"{ANTIGRAVITY_MAX_BYTES} bytes and Codex stops at {CODEX_MAX_BYTES}")
+        nlines = agents.read_text(encoding="utf-8", errors="replace").count("\n")
+        if nlines > 200:
+            add("warning", f"AGENTS.md has {nlines} lines; move detail into linked docs")
+    overrides = git(root, "ls-files", "--cached", "--others", "--exclude-standard",
+                    "--", "AGENTS.override.md", "*/AGENTS.override.md")
+    for o in (overrides or "").splitlines() or (["AGENTS.override.md"]
+                                                if "AGENTS.override.md" in have else []):
+        add("warning", f"{o}: Codex reads it instead of the AGENTS.md beside it")
+
+    # Expected docs.
+    for doc in ("docs/agent/PROJECT_STATE.md", "docs/agent/REVIEW_CHECKLIST.md"):
+        if not (root / doc).is_file():
+            add("warning", f"missing {doc} (bootstrap-project creates it)")
+    if not info["arch"]:
+        add("warning", "no architecture overview found (bootstrap-project creates "
+                       "docs/agent/ARCHITECTURE.md)")
+
+    # Managed blocks, links and placeholders in the instruction files and agent docs.
+    docs = [root / f for f in ("AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md", "CLAUDE.local.md",
+                               "GEMINI.md") if (root / f).is_file()]
+    agent_dir = root / "docs" / "agent"
+    if agent_dir.is_dir():
+        docs += sorted(p for p in agent_dir.rglob("*.md")
+                       if agent_dir / "templates" not in p.parents)
+    arch = info["arch"] or "docs/agent/ARCHITECTURE.md"
+    for path in docs:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            blocks = find_blocks(text.splitlines(keepends=True))
+        except Refused as exc:
+            add("error", f"{rel(path)}: {exc}")
+            blocks = {}
+        for bid in blocks:
+            if bid == "global":
+                add("warning", f"{rel(path)}: contains the global rules block; it belongs in "
+                               "user-level files only")
+            expected = project_block_body(arch, rel(path)) if bid == "project" else None
+            status = block_status(text, bid, expected)
+            if status != "current":
+                add("warning", f"{rel(path)}: managed block '{bid}' is {status}")
+        prose = list(_outside_fences(text))
+        for line in prose:
+            for target in LINK_RE.findall(line):
+                if re.match(r"^[a-z][a-z0-9+.-]*:|^#", target, re.I) or "<" in target:
+                    continue
+                local = unquote(target.split("#")[0].split("?")[0])
+                base = root if local.startswith("/") else path.parent
+                if not (base / local.lstrip("/")).exists():
+                    add("error", f"{rel(path)}: link to {target} does not resolve")
+        todos = text.count("TODO(agent-workflow)")
+        if todos:
+            add("warning", f"{rel(path)}: {todos} TODO(agent-workflow) placeholder(s) to fill in")
+        for ph in sorted(set(PLACEHOLDER_RE.findall("\n".join(prose)))):
+            add("error", f"{rel(path)}: unrendered template placeholder {ph}")
+    for msg in gemini_problems:
+        add("warning", msg)
+    return list(dict.fromkeys(findings))  # drop duplicates, keep order
+
+
+def cmd_check_project(args, env: dict, home: Path) -> int:
+    try:
+        root = project_root(args.path, True)
+    except Refused as exc:
+        print(f"Refused: {exc}")
+        return REFUSED
+    findings = check_project(root, home)
+    print(f"Project root: {root}")
+    order = {"error": 0, "warning": 1, "info": 2}
+    for level, msg in sorted(findings, key=lambda f: order[f[0]]):
+        print(f"  {level:<7} {msg}")
+    counts = {lvl: sum(1 for f in findings if f[0] == lvl) for lvl in order}
+    print(f"{counts['error']} error(s), {counts['warning']} warning(s), {counts['info']} info")
+    return OK if counts["error"] == counts["warning"] == 0 else CHANGES
+
+
+# --------------------------------------------------------------------------- launch prompts
+
+def launch_prompts() -> dict[str, str]:
+    """Role -> prompt, parsed from templates/MULTI_AGENT.md (the single source)."""
+    text = (TEMPLATES / "MULTI_AGENT.md").read_text(encoding="utf-8")
+    found = re.findall(r"^\*\*(\w+)\*\*\n```\n(.*?)\n```", text, re.M | re.S)
+    return {role.lower(): body for role, body in found}
+
+
+def cmd_prompt(args, env: dict, home: Path) -> int:
+    prompts = launch_prompts()
+    if args.role not in prompts:
+        print(f"Refused: unknown role '{args.role}'; choose from {', '.join(prompts)}")
+        return REFUSED
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", args.task_id):
+        print("Refused: task id must be 1-64 characters: letters, digits, '.', '_' or '-'")
+        return REFUSED
+    print(prompts[args.role].replace("<ID>", args.task_id))
+    return OK
+
+
+# --------------------------------------------------------------------------- CLI
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="workflow.py", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--version", action="version", version=TOOLKIT_VERSION)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def common(p, targets=True):
+        p.add_argument("--home", help="home directory to use (default: $HOME)")
+        if targets:
+            p.add_argument("--targets", help="comma list of claude,codex,antigravity,gemini "
+                                             "(default: CLIs found on PATH)")
+            p.add_argument("--gemini-file", help="explicit global file for antigravity/gemini "
+                                                 "(default ~/.gemini/GEMINI.md)")
+        return p
+
+    for name, hlp in (("plan-global", "preview install-global (never writes)"),
+                      ("install-global", "add or update the global rules block"),
+                      ("uninstall-global", "remove only the global rules block")):
+        p = common(sub.add_parser(name, help=hlp))
+        p.add_argument("--follow-symlinks", action="store_true",
+                       help="edit the file a symlinked target points to")
+        p.add_argument("--force-modified", action="store_true",
+                       help="replace or remove a block that was edited by hand")
+        if name != "plan-global":
+            p.add_argument("--apply", action="store_true", help="write changes (default: dry run)")
+    common(sub.add_parser("check-global", help="report status of the global block per target"))
+    common(sub.add_parser("backups", help="list backups"), targets=False)
+    p = common(sub.add_parser("restore", help="restore files from a backup"), targets=False)
+    p.add_argument("backup_id")
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--force", action="store_true", help="restore even if files changed since")
+
+    p = common(sub.add_parser("bootstrap-project", help="propose project agent docs"), False)
+    p.add_argument("path")
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--adapters", default="claude",
+                   help="adapters importing AGENTS.md: claude (default), gemini (for Gemini CLI; "
+                        "Codex and Antigravity read AGENTS.md directly), claude,gemini, none")
+    p.add_argument("--with-multi-agent", action="store_true",
+                   help="also add docs/agent/MULTI_AGENT.md")
+    p.add_argument("--allow-non-git", action="store_true")
+    p = common(sub.add_parser("new-task", help="create docs/agent/tasks/<ID>/"), False)
+    p.add_argument("path")
+    p.add_argument("task_id")
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--allow-non-git", action="store_true")
+    p = common(sub.add_parser("check-project", help="validate project agent docs"), False)
+    p.add_argument("path")
+    p = sub.add_parser("prompt", help="print a launch prompt (planner, implementer, reviewer, "
+                                      "takeover) for a task")
+    p.add_argument("role")
+    p.add_argument("task_id")
+    p.add_argument("--home", help=argparse.SUPPRESS)
+    return ap
+
+
+def main(argv: list[str] | None = None, env: dict | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    env = dict(os.environ) if env is None else env
+    home = Path(args.home).expanduser() if args.home else Path(env.get("HOME") or Path.home())
+    if args.cmd == "plan-global":
+        args.apply = False
+    try:
+        if args.cmd in ("plan-global", "install-global"):
+            return cmd_global_change(args, env, home, "install")
+        if args.cmd == "uninstall-global":
+            return cmd_global_change(args, env, home, "uninstall")
+        handler = {"check-global": cmd_check_global, "backups": cmd_backups,
+                   "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
+                   "new-task": cmd_new_task, "check-project": cmd_check_project,
+                   "prompt": cmd_prompt}[args.cmd]
+        return handler(args, env, home)
+    except Refused as exc:
+        print(f"Refused: {exc}")
+        return REFUSED
+
+
+if __name__ == "__main__":
+    sys.exit(main())

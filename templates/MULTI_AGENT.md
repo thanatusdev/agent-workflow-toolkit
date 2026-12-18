@@ -1,0 +1,66 @@
+# Multi-agent routing and launch prompts
+
+This is a manual policy. Nothing here is automated or required. One agent finishing a task alone is the default and the common case.
+
+## Routing policy
+| Task shape | Effort / model tier | Typical setup |
+|---|---|---|
+| Narrow and routine (rename, small fix, docs, config tweak with tests) | light model or low effort, used where the results are good enough | one agent |
+| Ordinary feature or bug work | medium-capability model | one agent; a reviewer if the risk is medium |
+| Ambiguous architecture, security, concurrency, data migration | high effort | planner then implementer, plus an independent reviewer |
+
+- Escalate the effort or the model after a failed approach or a newly found material risk. Don't escalate by default.
+- Starting preferences, which are advisory: Antigravity (Gemini models) for discovery and content; Claude for complex implementation; Codex for focused implementation and review. Any provider can take over, depending on the task and on availability.
+- Add a planner or reviewer only when the risk justifies the extra calls. A reviewer should be independent: a different session, and ideally a different provider or model.
+- Use parallel agents only for independent tasks: separate worktrees and branches, no overlapping files or interfaces without an agreed contract.
+- Before switching providers, write `HANDOFF.md`. The next agent reads the handoff and the task file, not the previous chat.
+- Wait on completion events or check back at milestones rather than polling a running agent.
+
+## Launch prompts
+Replace `<ID>`. Every prompt loads only the task file plus the docs that file lists, and every prompt ends with the same report format.
+
+**Planner**
+```
+Plan task <ID>. Read AGENTS.md and docs/agent/tasks/<ID>/TASK.md (create it from docs/agent/templates/TASK.md if missing), then only the code and docs the task needs.
+Make TASK.md complete: scope, files, acceptance criteria, risk, validation commands. Make no code changes.
+Flag open questions instead of guessing. Report with docs/agent/tasks/<ID>/HANDOFF.md.
+```
+
+**Implementer**
+```
+Implement task <ID> on its branch. Read AGENTS.md and docs/agent/tasks/<ID>/TASK.md; load other context only as needed.
+Make the minimal change that meets the acceptance criteria, with tests. Run the validation commands from AGENTS.md.
+Stop and ask if blocked or if scope must grow. Report with docs/agent/tasks/<ID>/HANDOFF.md.
+```
+
+**Reviewer**
+```
+Review task <ID>. Read docs/agent/tasks/<ID>/TASK.md and HANDOFF.md, then `git diff <base>...HEAD`.
+Apply docs/agent/REVIEW_CHECKLIST.md. Verify claims by reading code or running checks; make no edits.
+Report findings (file, line, severity, failure scenario) in docs/agent/tasks/<ID>/HANDOFF.md.
+```
+
+**Takeover**
+```
+Take over task <ID>. Read docs/agent/tasks/<ID>/TASK.md and HANDOFF.md, and check out the branch at the HEAD recorded there.
+Confirm the state with `git status` and the listed checks before you continue. Don't redo finished work.
+Continue from the pending actions. Report with docs/agent/tasks/<ID>/HANDOFF.md.
+```
+
+## Measurement
+Record one metrics line per handoff (see HANDOFF.md):
+- context used
+- quota delta (where the CLI shows it)
+- wall time
+- checks run
+- rework cycles
+
+Compare similar tasks within one provider. Quotas, rate limits and token prices differ between providers and plans, so don't sum or convert them into one "token" number. Judge validation quality and rework, not just cost.
+
+Where to read usage, from each CLI's built-in commands:
+- Claude Code: `/context` (context breakdown, including loaded memory files) and `/usage` (plan usage)
+- Codex CLI: `/status` (session and context information)
+- Antigravity: `agy usage` (account quota usage, from `agy --help`)
+- Gemini CLI: `/stats` (session token usage)
+
+Slash commands change between releases. Check `/help` in your installed version before you rely on one. Read the numbers by hand; scraping quotas and automating account switching are outside this toolkit.

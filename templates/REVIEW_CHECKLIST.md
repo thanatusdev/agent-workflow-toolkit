@@ -1,0 +1,14 @@
+# Review checklist
+
+Apply each item to the diff against the task's base. Report each finding with its file, line, severity and a concrete failure scenario. Say "no findings" when there are none.
+
+- [ ] **Scope**: the change matches TASK.md's objective and acceptance criteria and adds nothing unrelated.
+- [ ] **Correctness**: edge cases, error paths, null or empty input, off-by-one, ordering and time zones.
+- [ ] **Contracts**: public APIs, schemas, persisted data and config stay compatible, or the break is intentional and documented.
+- [ ] **Security**: input validation, authn/authz, injection, secrets kept out of code and logs, safe defaults.
+- [ ] **Concurrency and state**: shared mutable state, async or lifecycle cleanup, idempotence and retries.
+- [ ] **Tests**: changed behavior has tests that would fail without the change, and the claimed checks were actually run.
+- [ ] **Simplicity**: no abstraction, dependency or refactor the task doesn't need. Existing helpers are reused.
+- [ ] **Conventions**: follows AGENTS.md and the surrounding code; formatter and linter are clean.
+- [ ] **Operations**: logging, metrics, migrations, rollback path and performance under expected load.
+- [ ] **Docs**: AGENTS.md, ARCHITECTURE.md, ADRs or PROJECT_STATE.md are updated if the change alters what they say.

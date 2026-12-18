@@ -1,0 +1,223 @@
+# agent-workflow
+
+A small, provider-neutral workflow toolkit for coding agents (Claude Code, Codex CLI, Antigravity CLI `agy`, and Gemini CLI if you use it), with or without Orca. It is a few Markdown files and one standard-library Python script. There is no daemon, no network access, no telemetry and no dependency to install.
+
+It does two things:
+
+1. **Global rules.** It puts one short set of rules ([global/AGENT_RULES.md](global/AGENT_RULES.md)) into each CLI's user-level instruction file as an identical *managed block*. There are no imports or symlinks, so the three CLIs can't drift apart.
+2. **Project docs.** It proposes a canonical `AGENTS.md`, thin adapters for the other CLIs, and a few small docs (`docs/agent/`) for task specs, handoffs, project state, architecture and review. These travel with the repository.
+
+Global files hold behavior that applies everywhere. Project knowledge (commands, conventions, architecture) lives only in each repo.
+
+## Layout
+```
+global/AGENT_RULES.md       canonical global rules (the only source of the global block)
+templates/                  AGENTS, PROJECT_STATE, ARCHITECTURE, TASK, HANDOFF, REVIEW_CHECKLIST, MULTI_AGENT
+scripts/workflow.py         the CLI (Python 3.9+, standard library only)
+tests/test_workflow.py      unit tests (temp dirs and a fake HOME only)
+examples/run_demo.sh        runs every command against throwaway fixtures
+examples/demo-output.txt    the output of the last demo run
+```
+
+## Commands
+```sh
+W="python3 /path/to/agent-workflow-toolkit/scripts/workflow.py"   # adjust to where you cloned it
+```
+| Command | Writes? | Purpose |
+|---|---|---|
+| `$W plan-global` | never | Show each target path, the action, the managed-block diff, warnings and conflicts |
+| `$W install-global [--apply]` | only with `--apply` | Add the block or update it in place; back up first |
+| `$W check-global` | never | For each target: current / stale / missing / modified / error |
+| `$W uninstall-global [--apply]` | only with `--apply` | Remove only the managed block; back up first |
+| `$W backups` / `$W restore ID [--apply]` | only with `--apply` | List backups or restore one |
+| `$W bootstrap-project PATH [--apply]` | only with `--apply` | Propose project instruction files and docs, additive only |
+| `$W new-task PATH TASK-ID [--apply]` | only with `--apply` | Create `docs/agent/tasks/<ID>/TASK.md` and `HANDOFF.md` |
+| `$W check-project PATH` | never | Check imports, links, managed blocks, duplicate loading, expected docs and placeholders |
+| `$W prompt ROLE TASK-ID` | never | Print the planner / implementer / reviewer / takeover launch prompt for a task |
+
+Exit codes: `0` = clean or done, `1` = findings or pending changes, `2` = refused.
+
+Useful flags:
+- `--targets claude,codex,antigravity,gemini`: by default only the CLIs found on `PATH` (`claude`, `codex`, `agy`, `gemini`) are targeted. Antigravity and Gemini CLI share `~/.gemini/GEMINI.md`, which is managed once.
+- `--home DIR`: use a different home directory.
+- `--gemini-file PATH`
+- `--follow-symlinks`
+- `--force-modified`
+- bootstrap only: `--adapters claude` (default) `|claude,gemini|none`, `--with-multi-agent`, `--allow-non-git`
+
+## Daily use
+Most days you run no toolkit command at all. The global rules load on their own in every Claude, Codex and Antigravity session. Use the toolkit when a task is big enough to need a task file or a second agent. Below, `aw` is an alias for `python3 /path/to/agent-workflow-toolkit/scripts/workflow.py`.
+
+**One-time setup.**
+1. Run `aw install-global --apply` once per machine, including each remote Orca host.
+2. Run `aw bootstrap-project <repo> --apply` once per repo.
+3. Fill in the repo's `TODO(agent-workflow)` items, validation commands first, because every agent uses them to check its work.
+4. Commit, then run `aw check-project .` until it's clean.
+
+**Pick a lane by task size:**
+| Lane | When | What you do |
+|---|---|---|
+| Small | Fix, rename, docs, small obvious feature (most tasks) | One agent: `orca agent launch --agent antigravity --prompt "Fix …"`. No task file, no handoff. |
+| Normal | Spans sessions or may change hands | `orca worktree create --name T-42 --agent claude --prompt "$(aw prompt planner T-42)"`. Review and fix `TASK.md` (this matters most), then launch `aw prompt implementer T-42` in the same worktree. For simple-but-real tasks, write `TASK.md` yourself and skip the planner. |
+| Risky | Security, data, concurrency, architecture | As Normal, plus an independent review, ideally from another provider: `orca agent launch --agent codex --worktree name:T-42 --prompt "$(aw prompt reviewer T-42)"`. |
+
+**Switching agents or stopping for the day:**
+- Have the current agent write `docs/agent/tasks/<ID>/HANDOFF.md`.
+- The next agent, or you tomorrow, starts from `aw prompt takeover <ID>`. It reads the task file and handoff, not the old chat.
+- Start a fresh session for each unrelated task.
+
+**At milestones or weekly:**
+- When something meaningful lands, update `docs/agent/PROJECT_STATE.md`.
+- Skim the metrics line in recent handoffs. Route away from a provider that keeps needing rework on a kind of task, comparing similar tasks only.
+- After upgrading a CLI, run `aw check-global`. After editing `global/AGENT_RULES.md`, run `aw plan-global` then `aw install-global --apply`.
+
+**Rules of thumb:**
+- Default to one agent. Add a planner or reviewer only when you can name the risk it guards against.
+- Use one task per worktree and branch. Run agents in parallel only on tasks that touch different files.
+- If an agent fails the same way twice, stop. Sharpen `TASK.md` or try another provider rather than retrying.
+
+## Global install: preview, apply, verify, revert
+Global files belong to one machine. On every host that runs agents (your laptop, each remote Orca worker, CI runners if you want them there), clone this repo and run the commands there. Each host is verified separately.
+
+```sh
+$W plan-global                                   # 1. preview, writes nothing
+$W install-global --apply                        # 2. apply after reviewing the preview
+$W check-global                                  # 3. expect "current" for every target
+```
+With `claude`, `codex` and `agy` on `PATH`, this writes `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` and `~/.gemini/GEMINI.md`. Running install again changes nothing. After you edit `global/AGENT_RULES.md`, run `plan-global` to see the diff, then `install-global --apply`.
+
+**Check what each CLI actually loads** (run these yourself; the model-backed ones use your quota):
+- Claude Code: in a session, `/context` lists *Memory files* (expect `~/.claude/CLAUDE.md`). `/memory` opens them.
+- Codex CLI: start `codex` in any directory and ask "List the instruction files and global rules you were given." This is a normal billed request.
+- Antigravity: the app lists loaded rules under *Settings > Projects > Customizations*. The docs name no CLI command for this, so in `agy` ask "List the rule files you were given" (a billed request).
+- Gemini CLI: `/memory show` prints the concatenated context; `/memory reload` re-reads it.
+
+**Revert:**
+- `$W uninstall-global --apply` removes only the managed block. A file that contained nothing but the block is deleted.
+- Or `$W restore <backup-id> --apply`. The id is printed after each `--apply` and listed by `$W backups`.
+
+Backups are kept in `~/.local/state/agent-workflow/backups/<UTC timestamp>/`, or under `$XDG_STATE_HOME` or `$AGENT_WORKFLOW_STATE_DIR` when set. Each one has a `manifest.json` with the original paths and checksums. `restore` refuses when a file changed after the backup, unless you pass `--force`.
+
+### Safety rules the script enforces
+- It edits only text between `<!-- BEGIN agent-workflow:… -->` and `<!-- END agent-workflow:… -->`. Everything else, including line endings, stays byte for byte.
+- `uninstall-global` removes the block and the one blank line install added before it. A file that ended in a newline comes back byte for byte; a file without a final newline gets one.
+- Writable targets are checked before anything is written. If a write still fails, the files already changed are rolled back.
+- `restore` refuses a path that has since become a symlink or gained hard links.
+- Writes are atomic (temp file + rename) and keep the file's permission bits. It never uses chmod on your files, sudo, network access, or edits to `settings.json`/`config.toml`.
+- **It refuses rather than guesses.** Each refusal names a fix:
+  - malformed, duplicate or nested markers
+  - a block edited by hand (`--force-modified` to replace it)
+  - a symlinked target (`--follow-symlinks`)
+  - hard links
+  - files that aren't UTF-8
+  - a missing CLI home directory
+  - a non-empty `~/.codex/AGENTS.override.md`
+  - Gemini `context.fileName` without `GEMINI.md`
+  - `GEMINI_CLI_HOME` set
+  - unparseable Gemini settings
+- If any target is refused, nothing is written to any target.
+- It reads only the Gemini `context.fileName` key and checks for override and policy files. It never prints unrelated file contents.
+
+## How each CLI loads instructions (and why the files look like this)
+Checked against the official docs (antigravity.google/docs/rules and /customization-discovery for Antigravity) in December 2026. Versions installed on the authoring host: Claude Code 2.1.345, Codex CLI 0.170.0, Antigravity CLI 1.6.0, Orca 1.4.312. **Gemini CLI was not installed, so its behavior is from the docs only.**
+
+| CLI | User-level file | Project files |
+|---|---|---|
+| Claude Code | `~/.claude/CLAUDE.md` (or `$CLAUDE_CONFIG_DIR/CLAUDE.md`) | Loads `CLAUDE.md` / `.claude/CLAUDE.md` / `CLAUDE.local.md`, and `@path` imports (relative to the importing file, max 4 hops, ignored inside code fences). Recent versions read `AGENTS.md` **only when no CLAUDE.md exists**. |
+| Codex CLI | `~/.codex/AGENTS.md` (or `$CODEX_HOME/AGENTS.md`) | Reads `AGENTS.md` from the git root down to cwd, one file per directory. `AGENTS.override.md` **replaces** `AGENTS.md` at the same level. Stops at 32 KiB by default. There is no import syntax. |
+| Antigravity (`agy`) | `~/.gemini/GEMINI.md` (also `~/.gemini/AGENTS.md` and `~/.gemini/config/…`), always on | Reads `AGENTS.md`, `GEMINI.md` and `.agents/rules/*.md` in the workspace folder and its parents up to the repo root; **not in subfolders**. Each file is truncated at 24,000 bytes, and all rules share a 20,000-token budget. |
+| Gemini CLI | `~/.gemini/GEMINI.md` | Hierarchical `GEMINI.md` files with `@file.md` imports. `context.fileName` in settings can change the names. |
+
+Here is what follows from that:
+- `AGENTS.md` is the single canonical project file. Codex and Antigravity read it natively.
+- `CLAUDE.md` contains a managed block with `@AGENTS.md`. A `GEMINI.md` adapter (`@./AGENTS.md`) is only for Gemini CLI, so it is opt-in (`--adapters claude,gemini`). Antigravity would read both files.
+- Because a CLAUDE.md exists, Claude doesn't also load AGENTS.md natively, so nothing loads twice under default settings.
+- If you set Gemini `context.fileName` to include `AGENTS.md`, bootstrap skips the GEMINI.md adapter, and `check-project` warns if both exist.
+- The global rules are inlined, not imported. Each user-level file then works without relying on import approval prompts or symlink handling.
+
+## Project bootstrap
+`bootstrap-project` finds the git root and looks at the existing instruction files, docs, ADR directories, CI and build files. It then proposes **only additive** changes. It never overwrites a file, moves source, touches dependencies or CI, or commits.
+
+### New repository
+```sh
+mkdir my-app && cd my-app && git init
+$W bootstrap-project .            # preview
+$W bootstrap-project . --apply    # AGENTS.md, CLAUDE.md, docs/agent/*
+```
+Then fill in every `TODO(agent-workflow)`, the validation commands first, and run `$W check-project .` until it shows no warnings. Commit the files.
+
+### Established project
+```sh
+cd existing-project
+$W bootstrap-project .            # read the notes: they describe what exists and what will be reused
+```
+- **`AGENTS.md` exists:** a small managed block linking the agent docs is appended (skipped when it already links them). Adapters are added only where no import of AGENTS.md exists yet.
+- **Only `CLAUDE.md` exists:** no second canonical file is created. Bootstrap links the docs from CLAUDE.md and tells you how to migrate. To share the rules with Codex and Gemini:
+  1. Move the shared rules into `AGENTS.md` yourself.
+  2. Keep only Claude-specific notes in `CLAUDE.md`.
+  3. Rerun bootstrap. It appends the `@AGENTS.md` import.
+- **An architecture doc exists** (`ARCHITECTURE.md`, `docs/ARCHITECTURE.md`, `docs/architecture*`): it is linked rather than duplicated. ADR directories are reported so you can link them from the architecture doc.
+- **`CLAUDE.md` or `GEMINI.md` is a symlink to `AGENTS.md`:** it is left as it is.
+- Detected Makefile targets and `package.json` scripts are listed in the new AGENTS.md as *"detected, nothing run or verified"* for you to confirm.
+
+**Monorepos:** run bootstrap once at the root. Put module-specific rules in a short `AGENTS.md` inside the module and list it in the root AGENTS.md. Codex loads nested files natively, and Claude reads them when it works in that directory. Antigravity only loads them when the module is the workspace folder, so open it there or rely on the pointer in the root file. Keep the root file small.
+
+### Project docs
+| File | Changes when |
+|---|---|
+| `AGENTS.md` | Conventions or validation commands change |
+| `docs/agent/PROJECT_STATE.md` | A milestone lands (not per task, so it is not a hot shared file) |
+| `docs/agent/ARCHITECTURE.md` | Components, invariants or decisions change (one line per decision, linking the ADR or PR) |
+| `docs/agent/tasks/<ID>/TASK.md`, `HANDOFF.md` | Per task, on the task's branch (`new-task` fills in the base commit and branch) |
+| `docs/agent/REVIEW_CHECKLIST.md` | Rarely |
+| `docs/agent/templates/` | Blank TASK and HANDOFF forms, so collaborators don't need this toolkit |
+
+`--with-multi-agent` also copies [templates/MULTI_AGENT.md](templates/MULTI_AGENT.md) into the repo. Add it only if the project uses several agents.
+
+## Agents, routing and Orca
+[templates/MULTI_AGENT.md](templates/MULTI_AGENT.md) has:
+- the manual routing policy (effort by risk, escalation rules)
+- your starting provider preferences: Gemini for discovery and content, Claude for complex implementation, Codex for focused implementation and review. These are advisory: any provider can take over.
+- four short launch prompts: planner, implementer, reviewer, takeover
+- the measurement method
+
+Every prompt points to `docs/agent/tasks/<ID>/TASK.md` and reports in the one HANDOFF format.
+
+### Using it from Orca (Antigravity included)
+Orca already knows Antigravity: `orca agent installed` lists it with the ID `antigravity`, next to `claude` and `codex`. Nothing in Orca needs configuring. The global rules reach every agent Orca starts on this machine because each CLI loads its user-level file, and the project rules travel with each worktree.
+
+- **In the app:** open a worktree, start a new agent tab and pick Antigravity. Then paste a launch prompt, e.g. the output of `$W prompt implementer T-42`.
+- **From a terminal:** one command creates the worktree, starts Antigravity and gives it the task:
+  ```sh
+  orca worktree create --name T-42 --agent antigravity --prompt "$($W prompt planner T-42)"
+  ```
+  The planner creates `docs/agent/tasks/T-42/TASK.md` from the template if it is missing.
+- **Hand the next step to another agent in the same worktree:**
+  ```sh
+  orca agent launch --agent claude --worktree name:T-42 --prompt "$($W prompt implementer T-42)"
+  orca agent launch --agent codex  --worktree name:T-42 --prompt "$($W prompt reviewer T-42)"
+  ```
+- **Small tasks:** a plain `orca agent launch --agent antigravity --prompt "<what you want>"` is enough. The global rules still apply.
+
+The `orca` flags above come from `orca worktree create --help` and `orca agent launch --help` (Orca 1.4.312). They were not run while building this toolkit, because they create real worktrees. To make Antigravity your default agent, use Orca's settings: the CLI shows Claude as the default but has no command to change it. In fish, `$(…)` needs fish 3.4 or later; otherwise use `(…)`.
+
+Without Orca, use plain `git worktree add` with the same prompts. Either way: one worktree and branch per task, and a `HANDOFF.md` before switching provider. Global rules exist only on hosts where you installed them.
+
+Nothing here calls a model, a paid API, MCP or Orca. Without Orca the workflow is the same, with `git worktree add` and your terminals.
+
+## Tests and demo
+```sh
+python3 -m unittest discover -s tests -v   # 44 tests, temp dirs + fake HOME, never your real config
+sh examples/run_demo.sh                    # every command on throwaway fixtures
+```
+
+## Known limitations
+- **Gemini CLI is not verified on the authoring host** (it wasn't installed). Paths and `context.fileName` handling follow the docs. Check `/memory show` on a host that has it. `GEMINI_CLI_HOME` is refused because its effect is unverified.
+- **Antigravity paths come from its official docs**, and `agy` 1.6.0 is installed here, but loading wasn't observed directly: the docs name no CLI command that lists loaded rules. `@filename` in Antigravity rule files only adds a path reference; `@[label](path)` inlines the file.
+- **Tested on macOS** (Python 3.12, git 2.54). The code uses only portable standard-library calls, but Windows is untested: atomic replace and permission bits behave differently there, and symlink tests need privileges.
+- **Duplicate-load detection assumes default CLI settings.** For example, a Claude project setting that loads both CLAUDE.md and AGENTS.md, or Codex `project_doc_fallback_filenames`, can't be seen from the repo.
+- **Instruction-loading behavior changes between CLI releases** (Claude's AGENTS.md fallback is recent). Rerun `check-global` and the per-CLI checks above after upgrading a CLI.
+- **Slash commands** (`/context`, `/memory`, `/usage`, `/status`, `/stats`) are cited from the docs; their output depends on your version and plan.
+- **`uninstall-global` deletes a file that contained only the managed block**, even if you created it empty before installing. A symlinked target is emptied, not deleted. The backup still has it.
+- **Marker lines inside a fenced code block are still treated as markers.** Don't paste `agent-workflow` markers into your own docs.
+- **`check-project` treats `@token` as an import only when it starts with `./`, `../`, `~/` or `/`, or ends in a file extension.** It may miss imports written any other way.

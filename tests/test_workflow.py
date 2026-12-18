@@ -1,0 +1,630 @@
+"""Tests for scripts/workflow.py. Everything runs in temp dirs with a fake HOME.
+
+Run: python3 -m unittest discover -s tests -v
+"""
+import contextlib
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import workflow as wf  # noqa: E402
+
+RULES = wf.RULES_FILE.read_text(encoding="utf-8")
+
+
+def snapshot(root: Path) -> dict:
+    """Map every path under root to (mode, mtime_ns, bytes) for no-write assertions."""
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            p = Path(dirpath) / name
+            st = p.lstat()
+            data = p.read_bytes() if p.is_file() and not p.is_symlink() else None
+            out[str(p)] = (st.st_mode, st.st_mtime_ns, data)
+    return out
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="aw-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.home = self.tmp / "home"
+        for d in (".claude", ".codex", ".gemini"):
+            (self.home / d).mkdir(parents=True)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        for cli in ("claude", "codex"):  # gemini deliberately absent, like this host
+            exe = self.bin / cli
+            exe.write_text("#!/bin/sh\nexit 0\n")
+            exe.chmod(0o755)
+        self.env = {"PATH": str(self.bin), "HOME": str(self.home),
+                    "AGENT_WORKFLOW_STATE_DIR": str(self.tmp / "state")}
+        self.claude = self.home / ".claude" / "CLAUDE.md"
+        self.codex = self.home / ".codex" / "AGENTS.md"
+        self.gemini = self.home / ".gemini" / "GEMINI.md"
+
+    def cli(self, *argv, env=None):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = wf.main([argv[0], "--home", str(self.home), *argv[1:]],
+                           env=self.env if env is None else env)
+        return code, buf.getvalue()
+
+
+# --------------------------------------------------------------------------- block logic
+
+class BlockTests(unittest.TestCase):
+    def test_append_update_remove_roundtrip(self):
+        original = "# My rules\nkeep me\n"
+        text, action = wf.upsert_block(original, "global", "rule v1")
+        self.assertEqual(action, "append")
+        self.assertTrue(text.startswith(original))
+        self.assertEqual(wf.upsert_block(text, "global", "rule v1"), (text, "noop"))
+        text2, action = wf.upsert_block(text, "global", "rule v2")
+        self.assertEqual(action, "update")
+        self.assertIn("rule v2", text2)
+        self.assertNotIn("rule v1", text2)
+        removed, ok = wf.remove_block(text2, "global")
+        self.assertTrue(ok)
+        self.assertEqual(removed, original)
+
+    def test_crlf_preserved(self):
+        original = "line one\r\nline two\r\n"
+        text, _ = wf.upsert_block(original, "global", "a\nb")
+        self.assertTrue(text.startswith(original))
+        self.assertNotIn("\n", text.replace("\r\n", ""))
+        self.assertEqual(wf.remove_block(text, "global")[0], original)
+
+    def test_malformed_markers_refused(self):
+        good = wf.render_block("global", "x")
+        begin, _, end = good.splitlines()
+        cases = {
+            "unterminated": f"{begin}\nx\n",
+            "orphan end": f"text\n{end}\n",
+            "duplicate": good + good,
+            "nested": f"{begin}\n{begin.replace('global', 'project')}\nx\n{end}\n",
+            "bad begin": "<!-- BEGIN agent-workflow:global v=1 -->\nx\n" + end + "\n",
+        }
+        for name, text in cases.items():
+            with self.subTest(name), self.assertRaises(wf.Refused):
+                wf.upsert_block(text, "global", "y")
+
+    def test_hand_edited_block_refused_unless_forced(self):
+        text, _ = wf.upsert_block("", "global", "original rule")
+        edited = text.replace("original rule", "my local tweak")
+        self.assertEqual(wf.block_status(edited, "global", "original rule"), "modified")
+        with self.assertRaises(wf.Refused):
+            wf.upsert_block(edited, "global", "new rule")
+        forced, action = wf.upsert_block(edited, "global", "new rule", force=True)
+        self.assertEqual(action, "update")
+        self.assertIn("new rule", forced)
+
+
+# --------------------------------------------------------------------------- global commands
+
+class GlobalTests(Base):
+    def test_plan_and_dry_run_write_nothing(self):
+        self.claude.write_text("existing\n")
+        before = snapshot(self.tmp)
+        for argv in (("plan-global",), ("install-global",), ("uninstall-global",)):
+            code, out = self.cli(*argv)
+            self.assertIn(code, (wf.OK, wf.CHANGES), out)
+        self.assertEqual(before, snapshot(self.tmp))
+
+    def test_plan_reports_targets_and_skips_missing_cli(self):
+        code, out = self.cli("plan-global")
+        self.assertEqual(code, wf.CHANGES)
+        self.assertIn(str(self.claude), out)
+        self.assertIn(str(self.codex), out)
+        self.assertIn("gemini: skipped", out)
+        self.assertIn("Dry run", out)
+
+    def test_install_preserves_existing_text_and_mode_and_is_idempotent(self):
+        original = b"# Personal notes\r\nDo not lose this.\r\n"
+        self.claude.write_bytes(original)
+        self.claude.chmod(0o640)
+        code, out = self.cli("install-global", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        data = self.claude.read_bytes()
+        self.assertTrue(data.startswith(original))
+        self.assertEqual(stat.S_IMODE(self.claude.stat().st_mode), 0o640)
+        self.assertEqual(wf.block_status(data.decode(), "global", RULES), "current")
+        self.assertTrue(self.codex.is_file())
+        self.assertFalse(self.gemini.exists())
+        snap = snapshot(self.home)
+        code, out = self.cli("install-global", "--apply")
+        self.assertEqual(code, wf.OK)
+        self.assertIn("Nothing to do", out)
+        self.assertEqual(snap, snapshot(self.home))
+        self.assertEqual(self.cli("check-global")[0], wf.OK)
+
+    def test_stale_block_is_detected_and_updated(self):
+        old_block = wf.render_block("global", "old rules")
+        self.codex.write_text("intro\n\n" + old_block)
+        code, out = self.cli("check-global", "--targets", "codex")
+        self.assertEqual(code, wf.CHANGES)
+        self.assertIn("stale", out)
+        code, out = self.cli("plan-global", "--targets", "codex")
+        self.assertIn("-old rules", out)
+        self.assertNotIn("intro", out)  # unrelated content is never printed
+        self.cli("install-global", "--targets", "codex", "--apply")
+        text = self.codex.read_text()
+        self.assertTrue(text.startswith("intro\n\n"))
+        self.assertEqual(wf.block_status(text, "global", RULES), "current")
+
+    def test_malformed_target_refuses_whole_install(self):
+        self.claude.write_text("<!-- BEGIN agent-workflow:global v=1.0.0 sha256=abcdefabcdef x -->\n")
+        before = snapshot(self.home)
+        code, out = self.cli("install-global", "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("no END marker", out)
+        self.assertEqual(before, snapshot(self.home))  # codex was not written either
+
+    def test_codex_override_and_codex_home(self):
+        (self.home / ".codex" / "AGENTS.override.md").write_text("override rules\n")
+        code, out = self.cli("install-global", "--targets", "codex", "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("AGENTS.override.md", out)
+        alt = self.tmp / "codex-home"
+        alt.mkdir()
+        env = {**self.env, "CODEX_HOME": str(alt)}
+        code, out = self.cli("install-global", "--targets", "codex", "--apply", env=env)
+        self.assertEqual(code, wf.OK, out)
+        self.assertTrue((alt / "AGENTS.md").is_file())
+        self.assertFalse(self.codex.exists())
+
+    def test_claude_config_dir(self):
+        alt = self.tmp / "claude-cfg"
+        alt.mkdir()
+        self.claude.write_text("old location\n")
+        env = {**self.env, "CLAUDE_CONFIG_DIR": str(alt)}
+        code, out = self.cli("plan-global", "--targets", "claude", env=env)
+        self.assertIn(str(alt / "CLAUDE.md"), out)
+        self.assertIn("CLAUDE_CONFIG_DIR is set", out)
+
+    def test_gemini_resolution(self):
+        code, out = self.cli("plan-global", "--targets", "gemini")
+        self.assertEqual(code, wf.CHANGES)
+        self.assertIn("not found on PATH", out)
+        settings = self.home / ".gemini" / "settings.json"
+        settings.write_text(json.dumps({"context": {"fileName": ["AGENTS.md"]}}))
+        code, out = self.cli("plan-global", "--targets", "gemini")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("excludes GEMINI.md", out)
+        settings.write_text(json.dumps({"context": {"fileName": ["AGENTS.md", "GEMINI.md"]}}))
+        code, out = self.cli("plan-global", "--targets", "gemini")
+        self.assertEqual(code, wf.CHANGES)
+        settings.write_text("{not json")
+        self.assertEqual(self.cli("plan-global", "--targets", "gemini")[0], wf.REFUSED)
+        code, out = self.cli("plan-global", "--targets", "gemini",
+                             env={**self.env, "GEMINI_CLI_HOME": str(self.tmp)})
+        self.assertEqual(code, wf.REFUSED)
+        explicit = self.tmp / "g.md"
+        code, out = self.cli("install-global", "--targets", "gemini", "--apply",
+                             "--gemini-file", str(explicit),
+                             env={**self.env, "GEMINI_CLI_HOME": str(self.tmp)})
+        self.assertEqual(code, wf.OK, out)
+        self.assertTrue(explicit.is_file())
+
+    def test_missing_directory_refused(self):
+        shutil.rmtree(self.home / ".codex")
+        code, out = self.cli("install-global", "--targets", "codex", "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("does not exist", out)
+        self.assertFalse((self.home / ".codex").exists())
+
+    def test_symlink_refused_unless_followed(self):
+        real = self.tmp / "dotfiles" / "CLAUDE.md"
+        real.parent.mkdir()
+        real.write_text("dotfile rules\n")
+        self.claude.symlink_to(real)
+        code, out = self.cli("install-global", "--targets", "claude", "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("symlink", out)
+        code, out = self.cli("install-global", "--targets", "claude", "--apply",
+                             "--follow-symlinks")
+        self.assertEqual(code, wf.OK, out)
+        self.assertTrue(self.claude.is_symlink())
+        self.assertTrue(real.read_text().startswith("dotfile rules\n"))
+        self.assertIn("agent-workflow:global", real.read_text())
+
+    def test_hard_link_and_non_utf8_refused(self):
+        self.claude.write_bytes(b"\xff\xfe bad")
+        self.assertEqual(self.cli("plan-global", "--targets", "claude")[0], wf.REFUSED)
+        self.codex.write_text("x\n")
+        os.link(self.codex, self.tmp / "hardlink")
+        code, out = self.cli("plan-global", "--targets", "codex")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("hard links", out)
+
+    def test_uninstall_keeps_other_text_and_deletes_toolkit_only_file(self):
+        self.claude.write_text("mine\n")
+        self.cli("install-global", "--apply")
+        code, out = self.cli("uninstall-global", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(self.claude.read_text(), "mine\n")
+        self.assertFalse(self.codex.exists())  # created by the toolkit, only managed content
+        self.assertEqual(self.cli("uninstall-global", "--apply")[1].count("Nothing to do"), 1)
+
+    def test_backup_and_restore(self):
+        self.claude.write_text("before\n")
+        code, out = self.cli("install-global", "--apply")
+        bid = out.split("Backup id: ")[1].split()[0]
+        manifest = json.loads((self.tmp / "state" / "backups" / bid / "manifest.json").read_text())
+        self.assertEqual({e["target"] for e in manifest["entries"]}, {"claude", "codex"})
+        self.assertIn(bid, self.cli("backups")[1])
+        before = snapshot(self.home)
+        self.assertEqual(self.cli("restore", bid)[0], wf.CHANGES)  # dry run
+        self.assertEqual(before, snapshot(self.home))
+        code, out = self.cli("restore", bid, "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(self.claude.read_text(), "before\n")
+        self.assertFalse(self.codex.exists())
+
+    def test_restore_refuses_when_file_changed_since(self):
+        self.claude.write_text("before\n")
+        _, out = self.cli("install-global", "--targets", "claude", "--apply")
+        bid = out.split("Backup id: ")[1].split()[0]
+        with self.claude.open("a") as fh:
+            fh.write("added later by the user\n")
+        code, out = self.cli("restore", bid, "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("added later", self.claude.read_text())
+        self.assertEqual(self.cli("restore", bid, "--apply", "--force")[0], wf.OK)
+        self.assertEqual(self.claude.read_text(), "before\n")
+
+
+# --------------------------------------------------------------------------- project commands
+
+def git(cwd, *argv):
+    subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    *argv], check=True, capture_output=True)
+
+
+@unittest.skipUnless(shutil.which("git"), "git is required")
+class ProjectTests(Base):
+    def repo(self, name="repo"):
+        root = self.tmp / name
+        root.mkdir()
+        git(root, "init", "-q", "-b", "main")
+        return root
+
+    def test_bootstrap_empty_repo_dry_run_then_apply(self):
+        root = self.repo()
+        before = snapshot(root)
+        code, out = self.cli("bootstrap-project", str(root))
+        self.assertEqual(code, wf.CHANGES)
+        self.assertEqual(before, snapshot(root))
+        code, out = self.cli("bootstrap-project", str(root), "--apply")
+        self.assertEqual(code, wf.OK, out)
+        for rel in ("AGENTS.md", "CLAUDE.md", "docs/agent/PROJECT_STATE.md",
+                    "docs/agent/ARCHITECTURE.md", "docs/agent/REVIEW_CHECKLIST.md",
+                    "docs/agent/templates/TASK.md", "docs/agent/templates/HANDOFF.md"):
+            self.assertTrue((root / rel).is_file(), rel)
+        self.assertIn("@AGENTS.md", (root / "CLAUDE.md").read_text())
+        self.assertFalse((root / "GEMINI.md").exists())  # Codex and Antigravity read AGENTS.md
+        self.assertFalse((root / "docs/agent/MULTI_AGENT.md").exists())
+        # Second run: nothing to do.
+        snap = snapshot(root)
+        code, out = self.cli("bootstrap-project", str(root), "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("Planned changes: none", out)
+        self.assertEqual(snap, snapshot(root))
+        # Generated output validates: TODO warnings only, no errors.
+        findings = wf.check_project(root, self.home)
+        self.assertEqual([f for f in findings if f[0] == "error"], [], findings)
+        self.assertTrue(any("TODO(agent-workflow)" in m for _, m in findings))
+
+    def test_bootstrap_detects_commands_without_inventing_them(self):
+        root = self.repo()
+        (root / "Makefile").write_text("test:\n\tgo test ./...\nlint:\n\tgolangci-lint run\n")
+        (root / "go.mod").write_text("module example\n")
+        self.cli("bootstrap-project", str(root), "--apply", "--adapters", "none")
+        agents = (root / "AGENTS.md").read_text()
+        self.assertIn("`make test`", agents)
+        self.assertIn("go.mod", agents)
+        self.assertIn("nothing run or verified", agents)
+        self.assertFalse((root / "CLAUDE.md").exists())
+
+    def test_bootstrap_existing_repo_is_additive(self):
+        root = self.repo()
+        agents_text = "# Existing rules\n\nUse tabs.\n"
+        claude_text = "# Claude notes\nPrefer small diffs.\n"
+        (root / "AGENTS.md").write_text(agents_text)
+        (root / "CLAUDE.md").write_text(claude_text)
+        (root / "docs").mkdir()
+        (root / "docs" / "ARCHITECTURE.md").write_text("# Arch\n")
+        code, out = self.cli("bootstrap-project", str(root), "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertTrue((root / "AGENTS.md").read_text().startswith(agents_text))
+        self.assertTrue((root / "CLAUDE.md").read_text().startswith(claude_text))
+        self.assertIn("@AGENTS.md", (root / "CLAUDE.md").read_text())
+        self.assertIn("(docs/ARCHITECTURE.md)", (root / "AGENTS.md").read_text())
+        self.assertFalse((root / "docs/agent/ARCHITECTURE.md").exists())
+        self.assertEqual((root / "docs" / "ARCHITECTURE.md").read_text(), "# Arch\n")
+        errors = [f for f in wf.check_project(root, self.home) if f[0] == "error"]
+        self.assertEqual(errors, [])
+        self.assertEqual(self.cli("bootstrap-project", str(root))[0], wf.OK)  # idempotent
+
+    def test_bootstrap_claude_only_repo_does_not_create_second_canonical(self):
+        root = self.repo()
+        (root / "CLAUDE.md").write_text("# Project rules\n")
+        code, out = self.cli("bootstrap-project", str(root), "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertFalse((root / "AGENTS.md").exists())
+        self.assertFalse((root / "GEMINI.md").exists())
+        self.assertIn("Codex will not see them", out)
+        self.assertIn("agent-workflow:project", (root / "CLAUDE.md").read_text())
+
+    def test_bootstrap_respects_symlinked_adapter(self):
+        root = self.repo()
+        (root / "AGENTS.md").write_text("# Rules\n")
+        (root / "CLAUDE.md").symlink_to("AGENTS.md")
+        code, out = self.cli("bootstrap-project", str(root), "--apply", "--adapters", "claude")
+        self.assertEqual(code, wf.OK, out)
+        self.assertTrue((root / "CLAUDE.md").is_symlink())
+        self.assertIn("already imports AGENTS.md", out)
+
+    def test_bootstrap_refuses_non_git_and_bad_markers(self):
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        self.assertEqual(self.cli("bootstrap-project", str(plain))[0], wf.REFUSED)
+        self.assertEqual(self.cli("bootstrap-project", str(plain), "--allow-non-git")[0],
+                         wf.CHANGES)
+        root = self.repo()
+        (root / "AGENTS.md").write_text("<!-- END agent-workflow:project -->\n")
+        before = snapshot(root)
+        self.assertEqual(self.cli("bootstrap-project", str(root), "--apply")[0], wf.REFUSED)
+        self.assertEqual(before, snapshot(root))
+
+    def test_check_project_findings(self):
+        root = self.repo()
+        (root / "AGENTS.md").write_text("Rules. See [missing](docs/nope.md).\n{{PROJECT_NAME}}\n")
+        (root / "CLAUDE.md").write_text("@AGENTS.md\n@docs/gone.md\n@loop.md\n")
+        (root / ".claude").mkdir()
+        (root / ".claude" / "CLAUDE.md").write_text("@../AGENTS.md\n")
+        (root / "loop.md").write_text("@CLAUDE.md\n")
+        (root / "GEMINI.md").write_text("```\n@ignored/in/fence.md\n```\n@./AGENTS.md\n")
+        (root / ".gemini").mkdir()
+        (root / ".gemini" / "settings.json").write_text('{"context": {"fileName": ["AGENTS.md", "GEMINI.md"]}}')
+        (root / "AGENTS.override.md").write_text("x\n")
+        code, out = self.cli("check-project", str(root))
+        self.assertEqual(code, wf.CHANGES)
+        for expected in ("link to docs/nope.md does not resolve", "@docs/gone.md does not resolve",
+                         "import cycle", "via both", "loaded twice",
+                         "unrendered template placeholder {{PROJECT_NAME}}",
+                         "AGENTS.override.md: Codex reads it", "missing docs/agent/PROJECT_STATE.md"):
+            self.assertIn(expected, out)
+        self.assertNotIn("ignored/in/fence.md", out)
+
+    def test_check_project_import_depth(self):
+        root = self.repo()
+        (root / "AGENTS.md").write_text("x\n")
+        chain = ["CLAUDE.md", "a.md", "b.md", "c.md", "d.md", "e.md", "f.md"]
+        for cur, nxt in zip(chain, chain[1:]):
+            (root / cur).write_text(f"@AGENTS.md\n@{nxt}\n" if cur == "CLAUDE.md" else f"@{nxt}\n")
+        (root / "f.md").write_text("end\n")
+        _, out = self.cli("check-project", str(root))
+        self.assertIn("import hops deep", out)
+
+    def test_new_task(self):
+        root = self.repo()
+        self.cli("bootstrap-project", str(root), "--apply")
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "-m", "init")
+        code, out = self.cli("new-task", str(root), "T-1")
+        self.assertEqual(code, wf.CHANGES)
+        self.assertFalse((root / "docs/agent/tasks/T-1").exists())
+        code, out = self.cli("new-task", str(root), "T-1", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        task = (root / "docs/agent/tasks/T-1/TASK.md").read_text()
+        self.assertIn("# Task T-1", task)
+        self.assertIn("Branch: main", task)
+        self.assertNotIn("{{", task)
+        self.assertEqual(self.cli("new-task", str(root), "T-1", "--apply")[0], wf.REFUSED)
+        self.assertEqual(self.cli("new-task", str(root), "../evil")[0], wf.REFUSED)
+        errors = [f for f in wf.check_project(root, self.home) if f[0] == "error"]
+        self.assertEqual(errors, [])
+
+
+class AntigravityAndPromptTests(Base):
+    def add_agy(self):
+        exe = self.bin / "agy"
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        exe.chmod(0o755)
+
+    def test_antigravity_is_a_default_target_when_agy_is_installed(self):
+        self.add_agy()
+        code, out = self.cli("install-global", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("[antigravity]", out)
+        self.assertEqual(wf.block_status(self.gemini.read_text(), "global", RULES), "current")
+        self.assertEqual(self.cli("check-global")[0], wf.OK)
+
+    def test_antigravity_and_gemini_share_one_file(self):
+        self.add_agy()
+        code, out = self.cli("plan-global", "--targets", "antigravity,gemini")
+        self.assertIn("gemini: same file as antigravity", out)
+        self.assertEqual(out.count("GEMINI.md\n"), 1)
+        (self.home / ".gemini" / "AGENTS.md").write_text("x\n")
+        self.assertIn("loads both files", self.cli("plan-global", "--targets", "antigravity")[1])
+
+    def test_gemini_adapter_is_opt_in(self):
+        root = self.tmp / "repo"
+        root.mkdir()
+        git(root, "init", "-q", "-b", "main")
+        self.cli("bootstrap-project", str(root), "--apply", "--adapters", "claude,gemini")
+        self.assertIn("@./AGENTS.md", (root / "GEMINI.md").read_text())
+        self.assertIn("only needed for Gemini CLI", self.cli("check-project", str(root))[1])
+
+    def test_prompt_command(self):
+        for role in ("planner", "implementer", "reviewer", "takeover"):
+            code, out = self.cli("prompt", role, "T-7")
+            self.assertEqual(code, wf.OK)
+            self.assertIn("docs/agent/tasks/T-7/", out)
+            self.assertNotIn("<ID>", out)
+        self.assertEqual(self.cli("prompt", "boss", "T-7")[0], wf.REFUSED)
+        self.assertEqual(self.cli("prompt", "planner", "$(rm -rf x)")[0], wf.REFUSED)
+
+
+class RegressionTests(Base):
+    """Cases found by an independent review."""
+
+    def repo(self):
+        root = self.tmp / "repo"
+        root.mkdir()
+        git(root, "init", "-q", "-b", "main")
+        return root
+
+    def test_uninstall_through_followed_symlink_keeps_the_file(self):
+        real = self.tmp / "dotfiles" / "CLAUDE.md"
+        real.parent.mkdir()
+        real.write_text("")
+        self.claude.symlink_to(real)
+        self.cli("install-global", "--targets", "claude", "--apply", "--follow-symlinks")
+        code, out = self.cli("uninstall-global", "--targets", "claude", "--apply",
+                             "--follow-symlinks")
+        self.assertEqual(code, wf.OK, out)
+        self.assertTrue(real.is_file())
+        self.assertTrue(self.claude.is_symlink())
+
+    def test_restore_refuses_symlink_and_hard_link(self):
+        self.claude.write_text("before\n")
+        _, out = self.cli("install-global", "--targets", "claude", "--apply")
+        bid = out.split("Backup id: ")[1].split()[0]
+        moved = self.tmp / "moved.md"
+        self.claude.rename(moved)
+        self.claude.symlink_to(moved)
+        self.assertEqual(self.cli("restore", bid, "--apply")[0], wf.REFUSED)
+        self.assertTrue(self.claude.is_symlink())
+        self.claude.unlink()
+        moved.rename(self.claude)
+        os.link(self.claude, self.tmp / "hard")
+        code, out = self.cli("restore", bid, "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("hard links", out)
+
+    def test_failed_write_rolls_back_everything(self):
+        self.claude.write_text("mine\n")
+        before = snapshot(self.home)
+        real_write, calls = wf.atomic_write, []
+
+        def flaky(path, data, mode=None):
+            calls.append(path)
+            if len(calls) == 2:
+                raise PermissionError("simulated")
+            real_write(path, data, mode)
+
+        wf.atomic_write = flaky
+        try:
+            code, out = self.cli("install-global", "--apply")
+        finally:
+            wf.atomic_write = real_write
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("rolled back", out)
+        self.assertEqual(self.claude.read_text(), "mine\n")
+        self.assertFalse(self.codex.exists())
+        self.assertEqual(self.cli("backups")[1].count("install-global"), 0)
+        self.assertEqual(set(before), set(snapshot(self.home)))
+
+    def test_unwritable_target_refused_before_any_write(self):
+        self.claude.write_text("mine\n")
+        (self.home / ".codex").chmod(0o555)
+        self.addCleanup((self.home / ".codex").chmod, 0o755)
+        if os.access(self.home / ".codex", os.W_OK):
+            self.skipTest("running with privileges that ignore permissions")
+        code, out = self.cli("install-global", "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertEqual(self.claude.read_text(), "mine\n")
+
+    def test_uninstall_is_byte_exact_for_files_ending_in_newlines(self):
+        for original in ("mine\n", "mine\n\n", "a\r\nb\r\n"):
+            with self.subTest(repr(original)):
+                text, _ = wf.upsert_block(original, "global", "rules")
+                self.assertEqual(wf.remove_block(text, "global")[0], original)
+
+    def test_agents_symlinked_to_claude_creates_no_cycle(self):
+        root = self.repo()
+        (root / "CLAUDE.md").write_text("# Rules\n")
+        (root / "AGENTS.md").symlink_to("CLAUDE.md")
+        code, out = self.cli("bootstrap-project", str(root), "--apply", "--adapters", "claude")
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual((root / "CLAUDE.md").read_text(), "# Rules\n")
+        errors = [f for f in wf.check_project(root, self.home) if f[0] == "error"]
+        self.assertEqual(errors, [])
+        self.assertNotIn("does not import", self.cli("check-project", str(root))[1])
+
+    def test_dot_claude_only_gets_working_links(self):
+        root = self.repo()
+        (root / ".claude").mkdir()
+        (root / ".claude" / "CLAUDE.md").write_text("# Rules\n")
+        self.assertEqual(self.cli("bootstrap-project", str(root), "--apply")[0], wf.OK)
+        self.assertIn("](../docs/agent/PROJECT_STATE.md)", (root / ".claude/CLAUDE.md").read_text())
+        findings = wf.check_project(root, self.home)
+        self.assertEqual([f for f in findings if f[0] == "error"], [], findings)
+        self.assertFalse(any("stale" in m for _, m in findings), findings)
+
+    def test_bootstrap_refuses_non_utf8_and_check_handles_dangling_links(self):
+        root = self.repo()
+        (root / "AGENTS.md").write_bytes("caf\xe9\n".encode("latin-1"))
+        before = snapshot(root)
+        self.assertEqual(self.cli("bootstrap-project", str(root), "--apply")[0], wf.REFUSED)
+        self.assertEqual(before, snapshot(root))
+        (root / "AGENTS.md").write_text("ok\n")
+        (root / "CLAUDE.md").symlink_to("missing.md")
+        code, out = self.cli("check-project", str(root))
+        self.assertEqual(code, wf.CHANGES)
+        self.assertIn("dangling symlink", out)
+
+    def test_check_project_avoids_false_positives(self):
+        root = self.repo()
+        (root / "docs" / "my notes").mkdir(parents=True)
+        (root / "docs" / "my notes" / "a.md").write_text("x\n")
+        (root / "README.md").write_text("x\n")
+        (root / "AGENTS.md").write_text(
+            "We use @tanstack/react-query and email a@b.com.\n"
+            "[notes](docs/my%20notes/a.md) [readme](/README.md) [web](https://example.com)\n"
+            "```\nexport NAME={{USER_NAME}}\n```\n")
+        (root / "CLAUDE.md").write_text("@AGENTS.md\n")
+        findings = wf.check_project(root, self.home)
+        self.assertEqual([f for f in findings if f[0] == "error"], [], findings)
+        self.assertFalse(any("@imports" in m for _, m in findings), findings)
+
+    def test_gemini_settings_with_comments(self):
+        settings = self.home / ".gemini" / "settings.json"
+        settings.write_text('{\n  // names\n  "context": {"fileName": ["AGENTS.md"]} /* x */\n}\n')
+        self.assertEqual(wf.gemini_context_names(settings), ["AGENTS.md"])
+        root = self.repo()
+        (root / "AGENTS.md").write_text("x\n")
+        code, out = self.cli("bootstrap-project", str(root), "--adapters", "gemini")
+        self.assertIn("already includes AGENTS.md", out)
+        self.assertNotIn("GEMINI.md  (", out)
+
+    def test_bom_before_marker(self):
+        text, _ = wf.upsert_block("", "global", "rules")
+        self.assertEqual(wf.block_status("\ufeff" + text, "global", "rules"), "current")
+
+
+class SafetyTests(unittest.TestCase):
+    def test_global_rules_are_generic_and_bounded(self):
+        lines = RULES.splitlines()
+        self.assertTrue(40 <= len(lines) <= 80, len(lines))
+        lowered = RULES.lower()
+        for word in ("orca", "/users/", "/home/", "@", "api_key", "password"):
+            self.assertNotIn(word, lowered)
+
+    def test_templates_have_no_machine_paths(self):
+        for p in wf.TEMPLATES.glob("*.md"):
+            self.assertNotIn("/Users/", p.read_text(), p.name)
+
+
+if __name__ == "__main__":
+    unittest.main()

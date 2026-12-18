@@ -1,0 +1,64 @@
+#!/bin/sh
+# Demonstrates every command against throwaway fixtures in a temp directory.
+# It never reads or writes your real home: every call passes --home and a temp state dir.
+# Usage: sh examples/run_demo.sh            (output saved in examples/demo-output.txt)
+set -u
+TOOL="$(cd "$(dirname "$0")/.." && pwd)/scripts/workflow.py"
+T="$(mktemp -d "${TMPDIR:-/tmp}/agent-workflow-demo.XXXXXX")"
+T="$(cd "$T" && pwd -P)"  # physical path, so output paths can be shortened reliably
+trap 'rm -rf "$T"' EXIT
+export AGENT_WORKFLOW_STATE_DIR="$T/state"
+H="$T/home"
+mkdir -p "$H/.claude" "$H/.codex" "$H/.gemini"
+GIT="git -c user.name=demo -c user.email=demo@example.invalid"
+
+run() {  # print the command (temp paths shortened to <tmp>), then its output and exit code
+  out="$(python3 "$TOOL" "$@" 2>&1)"; code=$?
+  printf '\n$ workflow.py %s\n%s\n[exit %s]\n' "$*" "$out" "$code" | sed -e "s#$T#<tmp>#g" -e "s#$TOOL#<toolkit>/scripts/workflow.py#g"
+}
+
+echo "### Global rules: fake home that already has personal Claude instructions"
+printf '# My personal preferences\nUse British spelling.\n' > "$H/.claude/CLAUDE.md"
+run plan-global --home "$H" --targets claude,codex,antigravity,gemini
+run install-global --home "$H" --targets claude,codex --apply
+run check-global --home "$H" --targets claude,codex
+echo; echo "--- resulting CLAUDE.md (first 6 lines) ---"; head -6 "$H/.claude/CLAUDE.md"
+run install-global --home "$H" --targets claude,codex --apply   # idempotent: nothing to do
+
+echo; echo "### Precedence problem: a Codex override file hides AGENTS.md"
+printf 'override\n' > "$H/.codex/AGENTS.override.md"
+run check-global --home "$H" --targets codex
+rm "$H/.codex/AGENTS.override.md"
+
+echo; echo "### Uninstall removes only the managed block; restore undoes it"
+run uninstall-global --home "$H" --targets claude,codex --apply
+echo "--- CLAUDE.md after uninstall ---"; cat "$H/.claude/CLAUDE.md"
+run backups --home "$H"
+LAST="$(ls "$T/state/backups" | tail -1)"
+run restore "$LAST" --home "$H" --apply
+echo "--- CLAUDE.md after restore (first 4 lines) ---"; head -4 "$H/.claude/CLAUDE.md"
+
+echo; echo "### New repository"
+mkdir "$T/new-repo" && git -C "$T/new-repo" init -q -b main
+run bootstrap-project "$T/new-repo" --home "$H"
+run bootstrap-project "$T/new-repo" --home "$H" --apply
+run check-project "$T/new-repo" --home "$H"
+run prompt implementer T-1
+(cd "$T/new-repo" && $GIT add -A && $GIT commit -qm bootstrap && git switch -qc feat/T-1)
+run new-task "$T/new-repo" T-1 --home "$H" --apply
+
+echo; echo "### Established repository (CLAUDE.md only, existing architecture doc, Makefile, CI)"
+R="$T/existing-repo"
+mkdir -p "$R/docs/adr" "$R/.github/workflows" && git -C "$R" init -q -b main
+printf '# Team rules\n\n- Use constructor injection.\n' > "$R/CLAUDE.md"
+printf '# Architecture\n' > "$R/docs/ARCHITECTURE.md"
+printf 'verify:\n\t./mvnw verify\n' > "$R/Makefile"
+printf '<project/>\n' > "$R/pom.xml"
+printf 'name: ci\n' > "$R/.github/workflows/ci.yml"
+run bootstrap-project "$R" --home "$H"
+echo; echo "# After the manual migration the tool recommends (shared rules moved to AGENTS.md):"
+printf '# Team rules\n\n- Use constructor injection.\n' > "$R/AGENTS.md"
+printf '# Claude-only notes\n' > "$R/CLAUDE.md"
+run bootstrap-project "$R" --home "$H" --apply
+run check-project "$R" --home "$H"
+echo; echo "--- resulting CLAUDE.md ---"; cat "$R/CLAUDE.md"
