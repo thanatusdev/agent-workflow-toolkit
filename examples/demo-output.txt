@@ -2,36 +2,51 @@
 
 $ workflow.py plan-global --home <tmp>/home --targets claude,codex,antigravity,gemini
 [claude] <tmp>/home/.claude/CLAUDE.md
-  action: append managed block (56 lines); existing text is left untouched
+  action: append managed block (58 lines); existing text is left untouched
 [codex] <tmp>/home/.codex/AGENTS.md
-  action: create file containing the managed block (56 lines)
+  action: create file containing the managed block (58 lines)
 [antigravity] <tmp>/home/.gemini/GEMINI.md
-  action: create file containing the managed block (56 lines)
+  action: create file containing the managed block (58 lines)
 note: gemini: same file as antigravity, handled once
+[skills: claude] <tmp>/home/.claude/skills
+  task-handoff: install (1 file)
+  task-sizing: install (1 file)
+[skills: codex, antigravity, gemini] <tmp>/home/.agents/skills
+  warning: Gemini CLI loading skills from ~/.agents/skills is not verified on this host
+  task-handoff: install (1 file)
+  task-sizing: install (1 file)
 
-Dry run: nothing written. Rerun with --apply to install (3 file(s)).
+Dry run: nothing written. Rerun with --apply to install (3 file(s) and 4 skill(s)).
 [exit 1]
 
 $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply
 [claude] <tmp>/home/.claude/CLAUDE.md
-  action: append managed block (56 lines); existing text is left untouched
+  action: append managed block (58 lines); existing text is left untouched
 [codex] <tmp>/home/.codex/AGENTS.md
-  action: create file containing the managed block (56 lines)
+  action: create file containing the managed block (58 lines)
+[skills: claude] <tmp>/home/.claude/skills
+  task-handoff: install (1 file)
+  task-sizing: install (1 file)
+[skills: codex] <tmp>/home/.agents/skills
+  task-handoff: install (1 file)
+  task-sizing: install (1 file)
 
-Applied to 2 file(s). Backup id: 20261218T162706Z
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261218T162706Z --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261218T165427Z
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261218T165427Z --apply
 [exit 0]
 
 $ workflow.py check-global --home <tmp>/home --targets claude,codex
 [claude] <tmp>/home/.claude/CLAUDE.md: current
 [codex] <tmp>/home/.codex/AGENTS.md: current
+[skills: claude] <tmp>/home/.claude/skills: task-handoff current, task-sizing current
+[skills: codex] <tmp>/home/.agents/skills: task-handoff current, task-sizing current
 [exit 0]
 
 --- resulting CLAUDE.md (first 6 lines) ---
 # My personal preferences
 Use British spelling.
 
-<!-- BEGIN agent-workflow:global v=1.0.0 sha256=038528bcc2bb (managed by agent-workflow; edit global/AGENT_RULES.md in the toolkit and reinstall) -->
+<!-- BEGIN agent-workflow:global v=1.0.0 sha256=025bff15016b (managed by agent-workflow; edit global/AGENT_RULES.md in the toolkit and reinstall) -->
 # Global agent rules
 
 
@@ -40,14 +55,67 @@ $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply
   action: no change (already current)
 [codex] <tmp>/home/.codex/AGENTS.md
   action: no change (already current)
+[skills: claude] <tmp>/home/.claude/skills
+  task-handoff: no change (already current)
+  task-sizing: no change (already current)
+[skills: codex] <tmp>/home/.agents/skills
+  task-handoff: no change (already current)
+  task-sizing: no change (already current)
 
 Nothing to do.
+[exit 0]
+
+### Skills: installed with the rules; a skill edited after install is never silently replaced
+.agents/skills:
+task-handoff
+task-sizing
+
+.claude/skills:
+task-handoff
+task-sizing
+
+$ workflow.py check-global --home <tmp>/home --targets claude,codex
+[claude] <tmp>/home/.claude/CLAUDE.md: current
+[codex] <tmp>/home/.codex/AGENTS.md: current
+[skills: claude] <tmp>/home/.claude/skills: task-handoff current, task-sizing current
+[skills: codex] <tmp>/home/.agents/skills: task-handoff current, task-sizing modified
+[exit 1]
+
+$ workflow.py install-global --home <tmp>/home --targets claude,codex --apply
+[claude] <tmp>/home/.claude/CLAUDE.md
+  action: no change (already current)
+[codex] <tmp>/home/.codex/AGENTS.md
+  action: no change (already current)
+[skills: claude] <tmp>/home/.claude/skills
+  task-handoff: no change (already current)
+  task-sizing: no change (already current)
+[skills: codex] <tmp>/home/.agents/skills
+  REFUSED: <tmp>/home/.agents/skills/task-sizing: SKILL.md changed since install; rerun with --force-modified to replace or remove it
+
+Refused: fix or exclude (--targets, --skip-skills) the targets above; nothing was written.
+[exit 2]
+
+$ workflow.py install-global --home <tmp>/home --targets claude,codex --apply --force-modified
+[claude] <tmp>/home/.claude/CLAUDE.md
+  action: no change (already current)
+[codex] <tmp>/home/.codex/AGENTS.md
+  action: no change (already current)
+[skills: claude] <tmp>/home/.claude/skills
+  task-handoff: no change (already current)
+  task-sizing: no change (already current)
+[skills: codex] <tmp>/home/.agents/skills
+  task-handoff: no change (already current)
+  task-sizing: update in place (1 file changed)
+
+Applied to 1 skill(s). Backup id: 20261218T165427Z-1
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261218T165427Z-1 --apply
 [exit 0]
 
 ### Precedence problem: a Codex override file hides AGENTS.md
 
 $ workflow.py check-global --home <tmp>/home --targets codex
 [codex] <tmp>/home/.codex/AGENTS.md: error: <tmp>/home/.codex/AGENTS.override.md is non-empty, so Codex uses it instead of AGENTS.md; a block in AGENTS.md would be ignored. Merge or remove the override yourself, or exclude codex with --targets
+[skills: codex] <tmp>/home/.agents/skills: task-handoff current, task-sizing current
 [exit 1]
 
 ### Uninstall removes only the managed block; restore undoes it
@@ -57,30 +125,45 @@ $ workflow.py uninstall-global --home <tmp>/home --targets claude,codex --apply
   action: remove managed block; other text is left untouched
 [codex] <tmp>/home/.codex/AGENTS.md
   action: delete file (it contains only the managed block)
+[skills: claude] <tmp>/home/.claude/skills
+  task-handoff: remove the files agent-workflow installed
+  task-sizing: remove the files agent-workflow installed
+[skills: codex] <tmp>/home/.agents/skills
+  task-handoff: remove the files agent-workflow installed
+  task-sizing: remove the files agent-workflow installed
 
-Applied to 2 file(s). Backup id: 20261218T162706Z-1
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261218T162706Z-1 --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261218T165427Z-2
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261218T165427Z-2 --apply
 [exit 0]
 --- CLAUDE.md after uninstall ---
 # My personal preferences
 Use British spelling.
 
 $ workflow.py backups --home <tmp>/home
-20261218T162706Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md
-20261218T162706Z-1  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md
+20261218T165427Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
+20261218T165427Z-1  install-global  <tmp>/home/.agents/skills/task-sizing/SKILL.md
+20261218T165427Z-2  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
 [exit 0]
 
-$ workflow.py restore 20261218T162706Z-1 --home <tmp>/home --apply
+$ workflow.py restore 20261218T165427Z-2 --home <tmp>/home --apply
 <tmp>/home/.claude/CLAUDE.md: restore previous content
 <tmp>/home/.codex/AGENTS.md: restore previous content
+<tmp>/home/.claude/skills/task-handoff/SKILL.md: restore previous content
+<tmp>/home/.claude/skills/task-handoff/.agent-workflow.json: restore previous content
+<tmp>/home/.claude/skills/task-sizing/SKILL.md: restore previous content
+<tmp>/home/.claude/skills/task-sizing/.agent-workflow.json: restore previous content
+<tmp>/home/.agents/skills/task-handoff/SKILL.md: restore previous content
+<tmp>/home/.agents/skills/task-handoff/.agent-workflow.json: restore previous content
+<tmp>/home/.agents/skills/task-sizing/SKILL.md: restore previous content
+<tmp>/home/.agents/skills/task-sizing/.agent-workflow.json: restore previous content
 
-Restored. The state before this restore is saved as backup 20261218T162706Z-2.
+Restored. The state before this restore is saved as backup 20261218T165427Z-3.
 [exit 0]
 --- CLAUDE.md after restore (first 4 lines) ---
 # My personal preferences
 Use British spelling.
 
-<!-- BEGIN agent-workflow:global v=1.0.0 sha256=038528bcc2bb (managed by agent-workflow; edit global/AGENT_RULES.md in the toolkit and reinstall) -->
+<!-- BEGIN agent-workflow:global v=1.0.0 sha256=025bff15016b (managed by agent-workflow; edit global/AGENT_RULES.md in the toolkit and reinstall) -->
 
 ### New repository
 
@@ -139,7 +222,7 @@ Stop and ask if blocked or if scope must grow. Report with docs/agent/tasks/T-1/
 $ workflow.py new-task <tmp>/new-repo T-1 --home <tmp>/home --apply
   create docs/agent/tasks/T-1/TASK.md
   create docs/agent/tasks/T-1/HANDOFF.md
-  base fb66c34, branch feat/T-1
+  base 23ee9bc, branch feat/T-1
 
 Created. Commit these files on the task's branch.
 [exit 0]

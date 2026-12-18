@@ -5,6 +5,7 @@ Run: python3 -m unittest discover -s tests -v
 import contextlib
 import io
 import json
+import re
 import os
 import shutil
 import stat
@@ -259,7 +260,8 @@ class GlobalTests(Base):
         code, out = self.cli("install-global", "--apply")
         bid = out.split("Backup id: ")[1].split()[0]
         manifest = json.loads((self.tmp / "state" / "backups" / bid / "manifest.json").read_text())
-        self.assertEqual({e["target"] for e in manifest["entries"]}, {"claude", "codex"})
+        self.assertEqual({e["target"] for e in manifest["entries"]
+                          if not e["target"].startswith("skill:")}, {"claude", "codex"})
         self.assertIn(bid, self.cli("backups")[1])
         before = snapshot(self.home)
         self.assertEqual(self.cli("restore", bid)[0], wf.CHANGES)  # dry run
@@ -268,6 +270,8 @@ class GlobalTests(Base):
         self.assertEqual(code, wf.OK, out)
         self.assertEqual(self.claude.read_text(), "before\n")
         self.assertFalse(self.codex.exists())
+        for root in (self.home / ".claude" / "skills", self.home / ".agents" / "skills"):
+            self.assertEqual(list(root.iterdir()), [])  # skill dirs removed, not left empty
 
     def test_restore_refuses_when_file_changed_since(self):
         self.claude.write_text("before\n")
@@ -636,6 +640,186 @@ class RegressionTests(Base):
         self.assertEqual(wf.block_status("\ufeff" + text, "global", "rules"), "current")
 
 
+# --------------------------------------------------------------------------- skills
+
+SKILLS = sorted(wf.toolkit_skills())
+
+
+def frontmatter(text: str) -> dict:
+    head = text.split("---\n")[1]
+    return dict(line.split(": ", 1) for line in head.strip().splitlines())
+
+
+class SkillContentTests(unittest.TestCase):
+    def test_skills_are_shipped_with_valid_frontmatter(self):
+        self.assertEqual(SKILLS, ["task-handoff", "task-sizing"])
+        for name, files in wf.toolkit_skills().items():
+            text = files["SKILL.md"].decode("utf-8")
+            self.assertTrue(text.startswith("---\n"), name)
+            meta = frontmatter(text)
+            self.assertEqual(meta["name"], name)
+            self.assertTrue(0 < len(meta["description"]) <= 1024, name)
+            self.assertNotIn(": ", meta["description"], "would need YAML quoting")
+            self.assertNotIn("disable-model-invocation", meta, "the agent must reach it")
+
+    def test_inlined_prompts_match_multi_agent(self):
+        text = (wf.SKILLS_DIR / "task-sizing" / "SKILL.md").read_text(encoding="utf-8")
+        found = dict(re.findall(r"^\*\*(\w+)\*\*\n```\n(.*?)\n```", text, re.M | re.S))
+        prompts = wf.launch_prompts()
+        self.assertEqual(set(found), {"Planner", "Reviewer"})
+        for role, body in found.items():
+            self.assertEqual(body, prompts[role.lower()], role)
+
+
+class SkillInstallTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.cskills = self.home / ".claude" / "skills"
+        self.askills = self.home / ".agents" / "skills"
+
+    def test_install_writes_both_roots_and_is_idempotent(self):
+        before = snapshot(self.home)
+        code, out = self.cli("plan-global")
+        self.assertEqual(code, wf.CHANGES)
+        self.assertEqual(before, snapshot(self.home))
+        self.assertIn("[skills: claude]", out)
+        self.assertIn("[skills: codex]", out)
+        code, out = self.cli("install-global", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        for root in (self.cskills, self.askills):
+            for name in SKILLS:
+                d = root / name
+                self.assertEqual((d / "SKILL.md").read_bytes(),
+                                 (wf.SKILLS_DIR / name / "SKILL.md").read_bytes())
+                marker = json.loads((d / wf.SKILL_MARKER).read_text())
+                self.assertEqual(set(marker["files"]), {"SKILL.md"})
+        code, out = self.cli("check-global")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("task-sizing current", out)
+        after = snapshot(self.home)
+        self.assertIn("Nothing to do", self.cli("install-global", "--apply")[1])
+        self.assertEqual(after, snapshot(self.home))
+
+    def test_shared_root_is_planned_once(self):
+        exe = self.bin / "agy"
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        exe.chmod(0o755)
+        _, out = self.cli("plan-global")
+        self.assertEqual(out.count(str(self.askills)), 1)
+        self.assertIn("[skills: codex, antigravity]", out)
+
+    def test_skip_skills_leaves_skill_dirs_alone(self):
+        code, out = self.cli("install-global", "--apply", "--skip-skills")
+        self.assertEqual(code, wf.OK, out)
+        self.assertFalse(self.cskills.exists())
+        self.assertFalse(self.askills.exists())
+        self.assertEqual(self.cli("check-global", "--skip-skills")[0], wf.OK)
+        code, out = self.cli("check-global")
+        self.assertEqual(code, wf.CHANGES)
+        self.assertIn("task-sizing missing", out)
+
+    def test_stale_skill_is_updated_in_place(self):
+        self.cli("install-global", "--apply")
+        old_marker = self.askills / "task-sizing" / wf.SKILL_MARKER
+        marker = json.loads(old_marker.read_text())
+        # Simulate an install from an older toolkit: different content, recorded faithfully.
+        (self.askills / "task-sizing" / "SKILL.md").write_text("old version\n")
+        (self.askills / "task-sizing" / "old.md").write_text("dropped since\n")
+        marker["files"] = {"SKILL.md": wf.sha256_bytes(b"old version\n"),
+                           "old.md": wf.sha256_bytes(b"dropped since\n")}
+        old_marker.write_text(json.dumps(marker))
+        code, out = self.cli("check-global")
+        self.assertIn("task-sizing stale", out)
+        code, out = self.cli("install-global", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("task-sizing: update in place", out)
+        self.assertFalse((self.askills / "task-sizing" / "old.md").exists())
+        self.assertEqual(self.cli("check-global")[0], wf.OK)
+
+    def test_hand_edited_skill_refused_unless_forced(self):
+        self.cli("install-global", "--apply")
+        edited = self.cskills / "task-sizing" / "SKILL.md"
+        edited.write_text("my own tweaks\n")
+        self.assertIn("task-sizing modified", self.cli("check-global")[1])
+        self.cli("install-global", "--skip-skills", "--apply")
+        self.claude.write_text("changed rules\n")  # rules out of date too
+        before = snapshot(self.home)
+        code, out = self.cli("install-global", "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("--force-modified", out)
+        self.assertEqual(before, snapshot(self.home))  # nothing written anywhere
+        code, out = self.cli("install-global", "--apply", "--force-modified")
+        self.assertEqual(code, wf.OK, out)
+        self.assertNotIn("my own tweaks", edited.read_text())
+
+    def test_foreign_skill_dir_or_symlink_refuses_everything(self):
+        (self.askills / "task-sizing").mkdir(parents=True)
+        (self.askills / "task-sizing" / "SKILL.md").write_text("someone else's skill\n")
+        before = snapshot(self.home)
+        code, out = self.cli("install-global", "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("not installed by agent-workflow", out)
+        self.assertEqual(before, snapshot(self.home))
+        shutil.rmtree(self.askills / "task-sizing")
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        (self.askills / "task-sizing").symlink_to(elsewhere)
+        code, out = self.cli("install-global", "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("symlink", out)
+
+    def test_claude_skill_linked_to_shared_root_is_accepted(self):
+        # A common setup: ~/.claude/skills/<name> symlinks into ~/.agents/skills/<name>.
+        self.cskills.mkdir()
+        for name in SKILLS:
+            (self.cskills / name).symlink_to(self.askills / name)
+        code, out = self.cli("install-global", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("which is managed there", out)
+        self.assertTrue((self.cskills / "task-sizing").is_symlink())
+        self.assertTrue((self.askills / "task-sizing" / "SKILL.md").is_file())
+        code, out = self.cli("check-global")
+        self.assertEqual(code, wf.OK, out)
+        code, out = self.cli("uninstall-global", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertTrue((self.cskills / "task-sizing").is_symlink())  # link left alone
+
+    def test_uninstall_removes_only_installed_files(self):
+        self.cli("install-global", "--apply")
+        extra = self.askills / "task-sizing" / "notes.md"
+        extra.write_text("mine\n")
+        (self.askills / "other-skill").mkdir()
+        code, out = self.cli("uninstall-global", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("keeps files it did not install: notes.md", out)
+        self.assertEqual(extra.read_text(), "mine\n")
+        self.assertEqual(sorted(p.name for p in (self.askills / "task-sizing").iterdir()),
+                         ["notes.md"])
+        self.assertFalse((self.cskills / "task-sizing").exists())
+        self.assertTrue((self.askills / "other-skill").is_dir())
+        self.assertIn("Nothing to do", self.cli("uninstall-global", "--apply")[1])
+
+    def test_restore_after_uninstall_recreates_skill_dirs(self):
+        self.cli("install-global", "--apply")
+        installed = snapshot(self.home)
+        _, out = self.cli("uninstall-global", "--apply")
+        self.assertFalse((self.askills / "task-sizing").exists())
+        bid = out.split("Backup id: ")[1].split()[0]
+        code, out = self.cli("restore", bid, "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(self.cli("check-global")[0], wf.OK)
+        restored = snapshot(self.home)
+        for path, (mode, _, data) in installed.items():
+            self.assertEqual((restored[path][0], restored[path][2]), (mode, data), path)
+
+    def test_missing_claude_home_refused(self):
+        shutil.rmtree(self.home / ".claude")
+        code, out = self.cli("install-global", "--targets", "codex", "--apply")
+        self.assertEqual(code, wf.OK, out)  # the codex-only install needs no Claude home
+        code, out = self.cli("plan-global", "--targets", "claude")
+        self.assertEqual(code, wf.REFUSED)
+
+
 class SafetyTests(unittest.TestCase):
     def test_global_rules_are_generic_and_bounded(self):
         lines = RULES.splitlines()
@@ -645,8 +829,9 @@ class SafetyTests(unittest.TestCase):
             self.assertNotIn(word, lowered)
 
     def test_templates_have_no_machine_paths(self):
-        for p in wf.TEMPLATES.glob("*.md"):
+        for p in [*wf.TEMPLATES.glob("*.md"), *wf.SKILLS_DIR.glob("*/*.md")]:
             self.assertNotIn("/Users/", p.read_text(), p.name)
+            self.assertNotIn("/home/", p.read_text(), p.name)
 
 
 if __name__ == "__main__":

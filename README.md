@@ -2,16 +2,18 @@
 
 A small, provider-neutral workflow toolkit for coding agents (Claude Code, Codex CLI, Antigravity CLI `agy`, and Gemini CLI if you use it), with or without Orca. It is a few Markdown files and one standard-library Python script. There is no daemon, no network access, no telemetry and no dependency to install.
 
-It does two things:
+It does three things:
 
 1. **Global rules.** It puts one short set of rules ([global/AGENT_RULES.md](global/AGENT_RULES.md)) into each CLI's user-level instruction file as an identical *managed block*. There are no imports or symlinks, so the three CLIs can't drift apart.
-2. **Project docs.** It proposes a canonical `AGENTS.md`, thin adapters for the other CLIs, and a few small docs (`docs/agent/`) for task specs, handoffs, project state, architecture and review. These travel with the repository.
+2. **Skills.** It installs two agent-invoked skills ([skills/](skills/)) into each CLI's user-level skill directory. `task-sizing` lets the agent decide whether a task needs a task file or a second agent; `task-handoff` writes and reads handoffs. See [Skills](#skills).
+3. **Project docs.** It proposes a canonical `AGENTS.md`, thin adapters for the other CLIs, and a few small docs (`docs/agent/`) for task specs, handoffs, project state, architecture and review. These travel with the repository.
 
 Global files hold behavior that applies everywhere. Project knowledge (commands, conventions, architecture) lives only in each repo.
 
 ## Layout
 ```
 global/AGENT_RULES.md       canonical global rules (the only source of the global block)
+skills/                     task-sizing and task-handoff (SKILL.md each), installed by install-global
 templates/                  AGENTS, PROJECT_STATE, ARCHITECTURE, TASK, HANDOFF, REVIEW_CHECKLIST, MULTI_AGENT
 scripts/workflow.py         the CLI (Python 3.9+, standard library only)
 tests/test_workflow.py      unit tests (temp dirs and a fake HOME only)
@@ -26,9 +28,9 @@ W="python3 /path/to/agent-workflow-toolkit/scripts/workflow.py"   # adjust to wh
 | Command | Writes? | Purpose |
 |---|---|---|
 | `$W plan-global` | never | Show each target path, the action, the managed-block diff, warnings and conflicts |
-| `$W install-global [--apply]` | only with `--apply` | Add the block or update it in place; back up first |
-| `$W check-global` | never | For each target: current / stale / missing / modified / error |
-| `$W uninstall-global [--apply]` | only with `--apply` | Remove only the managed block; back up first |
+| `$W install-global [--apply]` | only with `--apply` | Add the block and the skills, or update them in place; back up first |
+| `$W check-global` | never | For each target and skill: current / stale / missing / modified / error |
+| `$W uninstall-global [--apply]` | only with `--apply` | Remove only the managed block and the skill files it installed; back up first |
 | `$W backups` / `$W restore ID [--apply]` | only with `--apply` | List backups or restore one |
 | `$W bootstrap-project PATH [--apply]` | only with `--apply` | Propose project instruction files and docs, additive only |
 | `$W new-task PATH TASK-ID [--apply]` | only with `--apply` | Create `docs/agent/tasks/<ID>/TASK.md` and `HANDOFF.md` |
@@ -40,13 +42,14 @@ Exit codes: `0` = clean or done, `1` = findings or pending changes, `2` = refuse
 Useful flags:
 - `--targets claude,codex,antigravity,gemini`: by default only the CLIs found on `PATH` (`claude`, `codex`, `agy`, `gemini`) are targeted. Antigravity and Gemini CLI share `~/.gemini/GEMINI.md`, which is managed once.
 - `--home DIR`: use a different home directory.
+- `--skip-skills` (plan, install, uninstall, check-global): leave the skill directories alone.
 - `--gemini-file PATH`
 - `--follow-symlinks`
 - `--force-modified`
 - bootstrap only: `--adapters claude` (default) `|claude,gemini|none`, `--with-multi-agent`, `--allow-non-git`
 
 ## Daily use
-Most days you run no toolkit command at all. The global rules load on their own in every Claude, Codex and Antigravity session. Use the toolkit when a task is big enough to need a task file or a second agent. Below, `aw` is an alias for `python3 /path/to/agent-workflow-toolkit/scripts/workflow.py`.
+Most days you run no toolkit command at all. The global rules and skills load on their own in every Claude, Codex and Antigravity session. When you ask for a code change, the agent sizes it with the `task-sizing` skill and tells you the lane in one line: small tasks it just does; normal ones get a `TASK.md`; risky ones get a `TASK.md` with a plan and a **proposed** planner or reviewer, with the exact command, which runs only if you say yes. The table below is what the skill follows, and what you do by hand when you want to steer. Below, `aw` is an alias for `python3 /path/to/agent-workflow-toolkit/scripts/workflow.py`.
 
 **One-time setup.**
 1. Run `aw install-global --apply` once per machine, including each remote Orca host.
@@ -62,7 +65,7 @@ Most days you run no toolkit command at all. The global rules load on their own 
 | Risky | Security, data, concurrency, architecture | As Normal, plus an independent review, ideally from another provider: `orca agent launch --agent codex --worktree name:T-42 --prompt "$(aw prompt reviewer T-42)"`. |
 
 **Switching agents or stopping for the day:**
-- Have the current agent write `docs/agent/tasks/<ID>/HANDOFF.md`.
+- Have the current agent write `docs/agent/tasks/<ID>/HANDOFF.md` ("write the handoff" triggers the `task-handoff` skill).
 - The next agent, or you tomorrow, starts from `aw prompt takeover <ID>`. It reads the task file and handoff, not the old chat.
 - Start a fresh session for each unrelated task.
 
@@ -84,7 +87,7 @@ $W plan-global                                   # 1. preview, writes nothing
 $W install-global --apply                        # 2. apply after reviewing the preview
 $W check-global                                  # 3. expect "current" for every target
 ```
-With `claude`, `codex` and `agy` on `PATH`, this writes `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` and `~/.gemini/GEMINI.md`. Running install again changes nothing. After you edit `global/AGENT_RULES.md`, run `plan-global` to see the diff, then `install-global --apply`.
+With `claude`, `codex` and `agy` on `PATH`, this writes `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md` and `~/.gemini/GEMINI.md`, and the skills into `~/.claude/skills/` and `~/.agents/skills/`. Running install again changes nothing. After you edit `global/AGENT_RULES.md`, run `plan-global` to see the diff, then `install-global --apply`.
 
 **Check what each CLI actually loads** (run these yourself; the model-backed ones use your quota):
 - Claude Code: in a session, `/context` lists *Memory files* (expect `~/.claude/CLAUDE.md`). `/memory` opens them.
@@ -93,7 +96,7 @@ With `claude`, `codex` and `agy` on `PATH`, this writes `~/.claude/CLAUDE.md`, `
 - Gemini CLI: `/memory show` prints the concatenated context; `/memory reload` re-reads it.
 
 **Revert:**
-- `$W uninstall-global --apply` removes only the managed block. A file that contained nothing but the block is deleted.
+- `$W uninstall-global --apply` removes only the managed block. A file that contained nothing but the block is deleted. Skill files it installed are deleted; files you added to a skill directory stay.
 - Or `$W restore <backup-id> --apply`. The id is printed after each `--apply` and listed by `$W backups`.
 
 Backups are kept in `~/.local/state/agent-workflow/backups/<UTC timestamp>/`, or under `$XDG_STATE_HOME` or `$AGENT_WORKFLOW_STATE_DIR` when set. Each one has a `manifest.json` with the original paths and checksums. `restore` refuses when a file changed after the backup, unless you pass `--force`.
@@ -117,6 +120,31 @@ Backups are kept in `~/.local/state/agent-workflow/backups/<UTC timestamp>/`, or
   - unparseable Gemini settings
 - If any target is refused, nothing is written to any target.
 - It reads only the Gemini `context.fileName` key and checks for override and policy files. It never prints unrelated file contents.
+
+## Skills
+Two model-invoked skills in [skills/](skills/), written in the cross-tool Agent Skills format (`SKILL.md` with `name` and `description`). Only their one-line descriptions sit in context; the body loads when the agent picks the skill.
+
+| Skill | Fires when | What the agent does |
+|---|---|---|
+| [`task-sizing`](skills/task-sizing/SKILL.md) | A request to change code; the task grows; an approach fails twice | Picks small / normal / risky from risk, span and whether "done" fits in one line. Normal: creates `docs/agent/tasks/<ID>/TASK.md` and `HANDOFF.md` from the repo's templates and fills them. Risky: also writes the plan first and proposes a planner or reviewer, ideally another provider, with the exact `orca agent launch …` command or prompt. **It never launches a second agent without your yes.** |
+| [`task-handoff`](skills/task-handoff/SKILL.md) | Stopping, switching agent or session, clearing context, taking over | Writes `HANDOFF.md` from git facts (not memory), or takes a task over: checks out the recorded HEAD, reruns the listed checks, continues from Pending actions. |
+
+The global rules carry one line pointing at each skill, so the agent reaches for them even when the description alone wouldn't fire.
+
+**Where they are installed** (one copy per directory, shared directories handled once):
+
+| CLI | User skill directory |
+|---|---|
+| Claude Code | `~/.claude/skills/` (or `$CLAUDE_CONFIG_DIR/skills/`) |
+| Codex CLI, Antigravity, Gemini CLI | `~/.agents/skills/` (the cross-tool location; created if missing) |
+
+Each installed skill directory gets a `.agent-workflow.json` marker recording the checksum of every file written. That is how install, check and uninstall know what they own:
+- A same-named directory without the marker (your own skill, or another tool's) is refused, and nothing is written anywhere.
+- A skill file edited after install is refused unless `--force-modified`.
+- A `~/.claude/skills/<name>` symlink into `~/.agents/skills/<name>` is accepted and left in place; the real files are managed in `~/.agents/skills/`.
+- Uninstall deletes only the files in the marker. The backup and `restore` work as for the rules block.
+
+**Check they load:** run `/skills` in Claude Code, Codex and `agy`, and expect `task-sizing` and `task-handoff`. To try them, ask for a one-line rename (expect "small", no files), then for an auth change in a bootstrapped repo (expect a `TASK.md` with `Risk: high` and a proposed reviewer, nothing launched). The skills need the repo's `docs/agent/templates/` (from `bootstrap-project`) to create task files; without them, the agent keeps a short plan in chat.
 
 ## How each CLI loads instructions (and why the files look like this)
 Checked against the official docs (antigravity.google/docs/rules and /customization-discovery for Antigravity) in December 2026. Versions installed on the authoring host: Claude Code 2.1.345, Codex CLI 0.170.0, Antigravity CLI 1.6.0, Orca 1.4.312. **Gemini CLI was not installed, so its behavior is from the docs only.**
@@ -207,11 +235,13 @@ Nothing here calls a model, a paid API, MCP or Orca. Without Orca the workflow i
 
 ## Tests and demo
 ```sh
-python3 -m unittest discover -s tests -v   # 45 tests, temp dirs + fake HOME, never your real config
+python3 -m unittest discover -s tests -v   # 57 tests, temp dirs + fake HOME, never your real config
 sh examples/run_demo.sh                    # every command on throwaway fixtures
 ```
 
 ## Known limitations
+- **Skill discovery paths:** Claude Code's `~/.claude/skills/` and Antigravity's `~/.agents/skills/` (agy 1.6.0 changelog) were checked on the authoring host. Codex reading `~/.agents/skills/` follows its docs (older Codex versions read `~/.codex/skills/`); Gemini CLI is unverified. Check with `/skills`.
+- **Sizing is the agent's judgment.** The skill gives it signals and tells it to go one lane up when unsure, but it can still misjudge. Say "treat this as risky" (or "small") to override.
 - **Gemini CLI is not verified on the authoring host** (it wasn't installed). Paths and `context.fileName` handling follow the docs. Check `/memory show` on a host that has it. `GEMINI_CLI_HOME` is refused because its effect is unverified.
 - **Antigravity paths come from its official docs**, and `agy` 1.6.0 is installed here, but loading wasn't observed directly: the docs name no CLI command that lists loaded rules. `@filename` in Antigravity rule files only adds a path reference; `@[label](path)` inlines the file.
 - **Tested on macOS** (Python 3.12, git 2.54). The code uses only portable standard-library calls, but Windows is untested: atomic replace and permission bits behave differently there, and symlink tests need privileges.

@@ -33,6 +33,7 @@ These rules apply to every repository. System, organization and repository instr
 - Provider and model routing is advisory. Any capable agent may own a task.
 
 ## Scaling effort to risk
+- If the `task-sizing` skill is available, use it to pick the lane before changing code.
 - Simple task: one agent executes and validates it directly.
 - Higher-risk task (security, data, concurrency, public interfaces, unclear requirements): write a short plan first, and use an independent reviewer when the risk justifies the cost.
 - Escalate model or effort after a failed approach or a newly found material risk, not by default.
@@ -41,6 +42,7 @@ These rules apply to every repository. System, organization and repository instr
 ## Durable state and handoff
 - Record durable decisions and progress in the repository (task file, handoff, architecture notes), not only in chat.
 - If the repo has `docs/agent/`, use its TASK, HANDOFF and REVIEW_CHECKLIST formats.
+- If the `task-handoff` skill is available, use it to write or take over a handoff.
 - A handoff states: task ID, base and HEAD commits, branch, changed files, checks run with results, pending actions, risks and open questions. Summarize; link instead of copying history.
 - Update shared project state only at milestones. Per-task notes live in the task's own branch.
 

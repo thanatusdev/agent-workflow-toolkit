@@ -25,6 +25,13 @@ run check-global --home "$H" --targets claude,codex
 echo; echo "--- resulting CLAUDE.md (first 6 lines) ---"; head -6 "$H/.claude/CLAUDE.md"
 run install-global --home "$H" --targets claude,codex --apply   # idempotent: nothing to do
 
+echo; echo "### Skills: installed with the rules; a skill edited after install is never silently replaced"
+(cd "$H" && ls .claude/skills .agents/skills)
+printf 'tweaked\n' >> "$H/.agents/skills/task-sizing/SKILL.md"
+run check-global --home "$H" --targets claude,codex
+run install-global --home "$H" --targets claude,codex --apply   # refused: edited after install
+run install-global --home "$H" --targets claude,codex --apply --force-modified
+
 echo; echo "### Precedence problem: a Codex override file hides AGENTS.md"
 printf 'override\n' > "$H/.codex/AGENTS.override.md"
 run check-global --home "$H" --targets codex

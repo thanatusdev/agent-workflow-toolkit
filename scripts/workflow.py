@@ -28,6 +28,8 @@ TOOLKIT_VERSION = "1.0.0"
 TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
 RULES_FILE = TOOLKIT_ROOT / "global" / "AGENT_RULES.md"
 TEMPLATES = TOOLKIT_ROOT / "templates"
+SKILLS_DIR = TOOLKIT_ROOT / "skills"
+SKILL_MARKER = ".agent-workflow.json"  # ownership record inside each installed skill directory
 
 OK, CHANGES, REFUSED = 0, 1, 2
 # target -> executable. Antigravity and Gemini CLI share ~/.gemini/GEMINI.md (managed once).
@@ -350,10 +352,20 @@ def new_backup_dir(home: Path, env: dict) -> Path:
     raise Refused("could not create a unique backup directory")
 
 
+def _existing_ancestor(path: Path) -> Path:
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return path
+
+
 def write_with_backup(changes: list[dict], home: Path, env: dict, command: str) -> Path:
-    """changes: {name, path, old (bytes|None), new (bytes|None = delete), mode}."""
+    """changes: {name, path, old (bytes|None), new (bytes|None = delete), mode, prune?}.
+
+    Missing parent directories of new files are created (and removed again on rollback).
+    `prune` names a directory to remove after a delete if that left it empty.
+    """
     for c in changes:
-        if not os.access(c["path"].parent, os.W_OK) or (
+        if not os.access(_existing_ancestor(c["path"].parent), os.W_OK) or (
                 c["path"].exists() and not os.access(c["path"], os.W_OK)):
             raise Refused(f"{c['path']} is not writable; nothing was changed")
     bdir = new_backup_dir(home, env)
@@ -363,17 +375,28 @@ def write_with_backup(changes: list[dict], home: Path, env: dict, command: str) 
         if c["old"] is not None:
             backup = f"{c['name']}-{c['path'].name}"
             (bdir / backup).write_bytes(c["old"])
-        entries.append({"target": c["name"], "path": str(c["path"]), "existed": c["old"] is not None,
-                        "backup": backup, "mode": c["mode"], "sha256_before": sha256_bytes(c["old"]),
-                        "sha256_after": sha256_bytes(c["new"])})
+        entry = {"target": c["name"], "path": str(c["path"]), "existed": c["old"] is not None,
+                 "backup": backup, "mode": c["mode"], "sha256_before": sha256_bytes(c["old"]),
+                 "sha256_after": sha256_bytes(c["new"])}
+        if c.get("prune"):
+            entry["prune"] = str(c["prune"])
+        entries.append(entry)
     manifest = {"toolkit_version": TOOLKIT_VERSION, "command": command,
                 "created_at": dt.datetime.now(dt.timezone.utc).isoformat(), "entries": entries}
-    done = []
+    done, made = [], []
     try:
         for c in changes:
             if c["new"] is None:
                 c["path"].unlink()
             else:
+                missing = []
+                d = c["path"].parent
+                while not d.exists():
+                    missing.append(d)
+                    d = d.parent
+                for d in reversed(missing):
+                    d.mkdir()
+                    made.append(d)
                 atomic_write(c["path"], c["new"], c["mode"])
             done.append(c)
     except OSError as exc:
@@ -383,6 +406,8 @@ def write_with_backup(changes: list[dict], home: Path, env: dict, command: str) 
                     c["path"].unlink()
                 else:
                     atomic_write(c["path"], c["old"], c["mode"])
+            for d in reversed(made):
+                d.rmdir()
         except OSError:
             manifest["incomplete"] = f"write failed ({exc}) and rollback failed"
             (bdir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", "utf-8")
@@ -391,8 +416,233 @@ def write_with_backup(changes: list[dict], home: Path, env: dict, command: str) 
         shutil.rmtree(bdir, ignore_errors=True)
         raise Refused(f"write to {c['path']} failed ({exc}); rolled back, nothing changed") \
             from None
+    for c in changes:
+        if c["new"] is None and c.get("prune"):
+            try:
+                c["prune"].rmdir()  # only succeeds when nothing else is left in it
+            except OSError:
+                pass
     (bdir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return bdir
+
+
+# --------------------------------------------------------------------------- global skills
+
+def toolkit_skills() -> dict[str, dict[str, bytes]]:
+    """Skill name -> {relative path: bytes} for every file under skills/<name>/."""
+    out = {}
+    if not SKILLS_DIR.is_dir():
+        return out
+    for d in sorted(p for p in SKILLS_DIR.iterdir() if p.is_dir() and not p.name.startswith(".")):
+        files = {}
+        for f in sorted(d.rglob("*")):
+            rel = f.relative_to(d)
+            if f.is_file() and not any(part.startswith(".") for part in rel.parts):
+                files[rel.as_posix()] = f.read_bytes()
+        if "SKILL.md" in files:
+            out[d.name] = files
+    return out
+
+
+def skill_roots(names: list[str], home: Path, env: dict, follow_symlinks: bool) -> list[dict]:
+    """The user-level skill directories the selected CLIs read, each listed once.
+
+    Claude Code reads <claude home>/skills. Codex, Antigravity and Gemini CLI share the
+    cross-tool ~/.agents/skills.
+    """
+    roots: dict[str, dict] = {}
+    for name in names:
+        if name == "claude":
+            cfg = env.get("CLAUDE_CONFIG_DIR")
+            base = Path(cfg).expanduser() if cfg else home / ".claude"
+            key, path = "claude", base / "skills"
+        else:
+            base, key, path = home, "agents", home / ".agents" / "skills"
+        r = roots.setdefault(key, {"path": path, "base": base, "targets": [], "error": None,
+                                   "warnings": []})
+        r["targets"].append(name)
+        if name == "gemini" and not any("Gemini CLI" in w for w in r["warnings"]):
+            r["warnings"].append("Gemini CLI loading skills from ~/.agents/skills is not "
+                                 "verified on this host")
+    for r in roots.values():
+        path = r["path"]
+        if not r["base"].is_dir():
+            r["error"] = (f"directory {r['base']} does not exist; is the CLI installed and "
+                          "configured on this host? Create it yourself, exclude the target with "
+                          "--targets, or pass --skip-skills")
+        elif path.is_symlink():
+            real = Path(os.path.realpath(path))
+            if not follow_symlinks:
+                r["error"] = (f"{path} is a symlink to {real}; rerun with --follow-symlinks to "
+                              "install into the directory it points to")
+            elif not real.is_dir():
+                r["error"] = f"{path} is a symlink to {real}, which is not a directory"
+            else:
+                r["real"] = real
+        elif path.exists() and not path.is_dir():
+            r["error"] = f"{path} exists and is not a directory"
+        r.setdefault("real", path)
+    return list(roots.values())
+
+
+def _read_marker(d: Path) -> dict:
+    try:
+        marker = json.loads((d / SKILL_MARKER).read_text(encoding="utf-8"))
+        if not isinstance(marker.get("files"), dict):
+            raise ValueError("no 'files' map")
+        return marker
+    except (OSError, ValueError) as exc:
+        raise Refused(f"{d / SKILL_MARKER} is unreadable ({exc}); fix or remove it by hand") \
+            from None
+
+
+def _installed_file(path: Path) -> tuple[bytes | None, int | None]:
+    if path.is_symlink():
+        raise Refused(f"{path} is a symlink; remove it by hand or exclude the target")
+    if not path.exists():
+        return None, None
+    st = path.stat()
+    if not stat.S_ISREG(st.st_mode):
+        raise Refused(f"{path} is not a regular file")
+    if st.st_nlink > 1:
+        raise Refused(f"{path} has {st.st_nlink} hard links; an atomic replace would break them")
+    return path.read_bytes(), stat.S_IMODE(st.st_mode)
+
+
+def plan_skill(root: Path, skill: str, files: dict[str, bytes] | None, mode: str,
+               force: bool, linked_ok: set[Path]) -> dict:
+    """Plan one skill in one root. files is None when the toolkit no longer ships it."""
+    d = root / skill
+    plan = {"skill": skill, "dir": d, "action": "noop", "status": "missing", "changes": [],
+            "note": None}
+    if d.is_symlink():
+        real = Path(os.path.realpath(d))
+        if real in linked_ok:
+            plan.update(status="linked", note=f"symlink to {real}, which is managed there")
+            return plan
+        if mode == "uninstall":
+            plan.update(status="foreign", note=f"symlink to {real}; left alone")
+            return plan
+        raise Refused(f"{d} is a symlink to {real}, not installed by agent-workflow; remove "
+                      "it or exclude the target with --targets")
+    exists = d.is_dir() and any(d.iterdir())
+    if d.exists() and not d.is_dir():
+        raise Refused(f"{d} exists and is not a directory")
+    if exists and not (d / SKILL_MARKER).is_file():
+        if mode == "uninstall":
+            plan.update(status="foreign", note="not installed by agent-workflow; left alone")
+            return plan
+        raise Refused(f"{d} already exists and was not installed by agent-workflow (no "
+                      f"{SKILL_MARKER}); rename it, or exclude the target with --targets or "
+                      "--skip-skills")
+    recorded: dict[str, str] = {}
+    current: dict[str, tuple[bytes | None, int | None]] = {}
+    marker_old = None
+    if exists:
+        marker = _read_marker(d)
+        recorded = {str(k): str(v) for k, v in marker["files"].items()}
+        marker_old, _ = _installed_file(d / SKILL_MARKER)
+        for rel in set(recorded) | set(files or {}):
+            current[rel] = _installed_file(d / rel)
+        edited = sorted(rel for rel, sha in recorded.items()
+                        if sha256_bytes(current[rel][0]) != sha)
+        if edited:
+            plan["status"] = "modified"
+            if not force:
+                raise Refused(f"{d}: {', '.join(edited)} changed since install; rerun with "
+                              "--force-modified to replace or remove it")
+        elif files is not None and recorded == {r: sha256_bytes(b) for r, b in files.items()}:
+            plan["status"] = "current"
+        else:
+            plan["status"] = "stale"
+
+    def change(rel: str, new: bytes | None) -> None:
+        old, fmode = current.get(rel, (None, None)) if rel != SKILL_MARKER else \
+            (marker_old, None)
+        if old != new:
+            plan["changes"].append({"name": f"skill:{skill}", "path": d / rel, "old": old,
+                                    "new": new, "mode": fmode, "prune": d})
+
+    if mode == "install":
+        if files is None or plan["status"] == "current":
+            return plan
+        for rel, data in files.items():
+            change(rel, data)
+        for rel in recorded:
+            if rel not in files:
+                change(rel, None)
+        marker = {"toolkit_version": TOOLKIT_VERSION, "skill": skill,
+                  "files": {r: sha256_bytes(b) for r, b in files.items()}}
+        change(SKILL_MARKER, (json.dumps(marker, indent=2) + "\n").encode("utf-8"))
+        plan["action"] = "create" if not exists else "update"
+    elif exists:
+        for rel in recorded:
+            change(rel, None)
+        change(SKILL_MARKER, None)
+        plan["action"] = "remove"
+        leftovers = sorted(p.name for p in d.iterdir()
+                           if p.name != SKILL_MARKER and p.name not in recorded)
+        if leftovers:
+            plan["note"] = f"keeps files it did not install: {', '.join(leftovers)}"
+    return plan
+
+
+def plan_skills(args, env: dict, home: Path, mode: str, check: bool = False) -> list[dict]:
+    """One entry per skill root, with a plan per skill or an error.
+
+    With check=True a refused skill gets status "modified" or "error: ..." instead of
+    failing its whole root.
+    """
+    names, _ = select_targets(args.targets, env)
+    ships = toolkit_skills()
+    roots = skill_roots(names, home, env, check or args.follow_symlinks)
+    # Where this run installs real files: a symlink to one of these is managed there.
+    managed = {Path(os.path.realpath(r["real"])) / s for r in roots if not r["error"]
+               for s in ships}
+    for r in roots:
+        r["skills"] = []
+        if r["error"]:
+            continue
+        others = {m for m in managed if m.parent != Path(os.path.realpath(r["real"]))}
+        names_here = set(ships)
+        if mode == "uninstall" and r["real"].is_dir():
+            names_here |= {p.name for p in r["real"].iterdir()
+                           if (p / SKILL_MARKER).is_file() and not p.is_symlink()}
+        for skill in sorted(names_here):
+            files = ships.get(skill)
+            if mode == "install" and files is None:
+                continue
+            try:
+                r["skills"].append(plan_skill(r["real"], skill, files, mode,
+                                              not check and args.force_modified, others))
+            except Refused as exc:
+                if not check:
+                    r["error"], r["skills"] = str(exc), []
+                    break
+                status = "modified" if "changed since install" in str(exc) else f"error: {exc}"
+                r["skills"].append({"skill": skill, "status": status})
+    return roots
+
+
+def print_skill_plan(roots: list[dict]) -> None:
+    for r in roots:
+        print(f"[skills: {', '.join(r['targets'])}] {r['path']}")
+        if r["real"] != r["path"]:
+            print(f"  resolves to: {r['real']}")
+        for w in r["warnings"]:
+            print(f"  warning: {w}")
+        if r["error"]:
+            print(f"  REFUSED: {r['error']}")
+            continue
+        for p in r["skills"]:
+            n = sum(1 for c in p["changes"] if c["path"].name != SKILL_MARKER)
+            files = f"{n} file{'s' if n != 1 else ''}"
+            desc = {"create": f"install ({files})",
+                    "update": f"update in place ({files} changed)",
+                    "remove": "remove the files agent-workflow installed",
+                    "noop": "no change" + (" (already current)"
+                                           if p["status"] == "current" else "")}[p["action"]]
+            print(f"  {p['skill']}: {desc}" + (f"; {p['note']}" if p["note"] else ""))
 
 
 def plan_global(args, env: dict, home: Path, mode: str) -> tuple[list[dict], list[str]]:
@@ -463,23 +713,30 @@ def print_plan(plans: list[dict], notes: list[str]) -> None:
 
 def cmd_global_change(args, env: dict, home: Path, mode: str) -> int:
     plans, notes = plan_global(args, env, home, mode)
+    roots = [] if args.skip_skills else plan_skills(args, env, home, mode)
     print_plan(plans, notes)
-    if any(p["error"] for p in plans):
-        print("\nRefused: fix or exclude (--targets) the targets above; nothing was written.")
+    print_skill_plan(roots)
+    if any(p["error"] for p in plans) or any(r["error"] for r in roots):
+        print("\nRefused: fix or exclude (--targets, --skip-skills) the targets above; "
+              "nothing was written.")
         return REFUSED
     pending = [p for p in plans if p["action"] != "noop"]
-    if not pending:
+    skill_changes = [c for r in roots for p in r["skills"] for c in p["changes"]]
+    if not pending and not skill_changes:
         print("\nNothing to do.")
         return OK
+    n_skills = sum(1 for r in roots for p in r["skills"] if p["changes"])
+    what = " and ".join(part for n, part in ((len(pending), f"{len(pending)} file(s)"),
+                                             (n_skills, f"{n_skills} skill(s)")) if n)
     if not args.apply:
-        print(f"\nDry run: nothing written. Rerun with --apply to {mode} "
-              f"({len(pending)} file(s)).")
+        print(f"\nDry run: nothing written. Rerun with --apply to {mode} ({what}).")
         return CHANGES
     changes = [{"name": p["name"], "path": p["real"], "mode": p["mode"],
                 "old": None if p["old"] is None else p["old"].encode("utf-8"),
                 "new": None if p["new"] is None else p["new"].encode("utf-8")} for p in pending]
+    changes += skill_changes
     bdir = write_with_backup(changes, home, env, f"{mode}-global")
-    print(f"\nApplied to {len(changes)} file(s). Backup id: {bdir.name}")
+    print(f"\nApplied to {what}. Backup id: {bdir.name}")
     print(f"Undo with: python3 {Path(__file__)} restore {bdir.name} --apply")
     return OK
 
@@ -515,6 +772,19 @@ def cmd_check_global(args, env: dict, home: Path) -> int:
         for w in t["warnings"]:
             print(f"  warning: {w}")
         problems += status != "current"
+    if not args.skip_skills:
+        args.follow_symlinks = args.force_modified = False
+        for r in plan_skills(args, env, home, "install", check=True):
+            line = f"[skills: {', '.join(r['targets'])}] {r['path']}:"
+            if r["error"]:
+                print(f"{line} error: {r['error']}")
+                problems += 1
+                continue
+            parts = [f"{p['skill']} {p['status']}" for p in r["skills"]]
+            problems += sum(p["status"] not in ("current", "linked") for p in r["skills"])
+            print(f"{line} {', '.join(parts) or 'no skills shipped'}")
+            for w in r["warnings"]:
+                print(f"  warning: {w}")
     for n in notes:
         print(f"note: {n}")
     return OK if problems == 0 else CHANGES
@@ -558,7 +828,9 @@ def cmd_restore(args, env: dict, home: Path) -> int:
         action = "restore previous content" if e["existed"] else "delete (created by the toolkit)"
         print(f"{path}: {action}")
         changes.append({"name": e["target"], "path": path, "old": cur, "new": target,
-                        "mode": e["mode"] if cur is None else stat.S_IMODE(path.stat().st_mode)})
+                        "mode": e["mode"] if cur is None else stat.S_IMODE(path.stat().st_mode),
+                        "prune": Path(e["prune"]) if e.get("prune") and target is None
+                        else None})
     for c in conflicts:
         print(f"REFUSED: {c} (inspect it, then use --force to restore anyway)")
     if conflicts:
@@ -1155,16 +1427,20 @@ def build_parser() -> argparse.ArgumentParser:
         return p
 
     for name, hlp in (("plan-global", "preview install-global (never writes)"),
-                      ("install-global", "add or update the global rules block"),
-                      ("uninstall-global", "remove only the global rules block")):
+                      ("install-global", "add or update the global rules block and skills"),
+                      ("uninstall-global", "remove only the global rules block and skills")):
         p = common(sub.add_parser(name, help=hlp))
         p.add_argument("--follow-symlinks", action="store_true",
                        help="edit the file a symlinked target points to")
         p.add_argument("--force-modified", action="store_true",
                        help="replace or remove a block that was edited by hand")
+        p.add_argument("--skip-skills", action="store_true",
+                       help="leave the user-level skill directories alone")
         if name != "plan-global":
             p.add_argument("--apply", action="store_true", help="write changes (default: dry run)")
-    common(sub.add_parser("check-global", help="report status of the global block per target"))
+    p = common(sub.add_parser("check-global", help="report status of the global block and "
+                                                   "skills per target"))
+    p.add_argument("--skip-skills", action="store_true", help="check the rules block only")
     common(sub.add_parser("backups", help="list backups"), targets=False)
     p = common(sub.add_parser("restore", help="restore files from a backup"), targets=False)
     p.add_argument("backup_id")
