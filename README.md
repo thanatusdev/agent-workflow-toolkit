@@ -1,6 +1,6 @@
 # agent-workflow
 
-A small, provider-neutral workflow toolkit for coding agents (Claude Code, Codex CLI, Antigravity CLI `agy`, and Gemini CLI if you use it), with or without Orca. It is a few Markdown files and one standard-library Python script. There is no daemon, no network access, no telemetry and no dependency to install.
+A small, provider-neutral workflow toolkit for coding agents (Claude Code, Codex CLI, Antigravity CLI `agy`, and Gemini CLI if you use it), with or without Orca. It is a few Markdown files and one standard-library Python script. There is no daemon, no telemetry and no dependency to install. Nothing touches the network except `install-extras --apply`, which you run yourself to download optional third-party skills.
 
 It does three things:
 
@@ -36,9 +36,10 @@ W="python3 /path/to/agent-workflow-toolkit/scripts/workflow.py"   # adjust to wh
 | `$W new-task PATH TASK-ID [--apply]` | only with `--apply` | Create `docs/agent/tasks/<ID>/TASK.md` and `HANDOFF.md` |
 | `$W check-project PATH` | never | Check imports, links, managed blocks, duplicate loading, expected docs and placeholders |
 | `$W prompt ROLE TASK-ID` | never | Print the planner / implementer / reviewer / takeover launch prompt for a task |
-| `$W start TASK-ID AGENT "request"` | runs one `orca worktree create` | New Orca worktree on branch `task/<ID>` with the agent working on the request |
+| `$W start TASK-ID AGENT "request"` | runs one `orca worktree create` | New Orca worktree on branch `task/<ID>` with the agent working on the request; `--grill` makes it interview you first |
 | `$W switch TASK-ID AGENT` | runs one `orca agent launch` | Hand the task's worktree to another agent with the takeover prompt |
 | `$W review TASK-ID AGENT` | runs one `orca agent launch` | Launch an independent reviewer in the task's worktree |
+| `$W install-extras [--apply]` | only with `--apply`, through `npx skills add` | Download the optional third-party skills the workflow uses (default `grilling` and `grill-me`) where they are missing |
 
 Exit codes: `0` = clean or done, `1` = findings or pending changes, `2` = refused.
 
@@ -50,7 +51,8 @@ Useful flags:
 - `--follow-symlinks`
 - `--force-modified`
 - bootstrap only: `--adapters claude` (default) `|claude,gemini|none`, `--with-multi-agent`, `--allow-non-git`
-- start, switch, review: `--dry-run` (print the `orca` command only), `--model ID --effort LEVEL`; start also `--base REF` (default: the repo's base ref in Orca), `--branch`, `--repo`; switch and review also `--worktree SELECTOR` (default `name:<ID>`)
+- start, switch, review: `--dry-run` (print the `orca` command only), `--model ID --effort LEVEL`; start also `--grill`, `--base REF` (default: the repo's base ref in Orca), `--branch`, `--repo`; switch and review also `--worktree SELECTOR` (default `name:<ID>`)
+- install-extras: `--skill NAME` (repeatable; any skill from `mattpocock/skills`), `--targets`
 
 ## Daily use
 Most days you run no toolkit command at all. The global rules and skills load on their own in every Claude, Codex and Antigravity session. When you ask for a code change, the agent sizes it with the `task-sizing` skill and tells you the lane in one line: small tasks it just does; normal ones get a `TASK.md`; risky ones get a `TASK.md` with a plan and a **proposed** planner or reviewer, with the exact command, which runs only if you say yes. The table below is what the skill follows, and what you do by hand when you want to steer. Below, `aw` is an alias for `python3 /path/to/agent-workflow-toolkit/scripts/workflow.py`.
@@ -68,6 +70,7 @@ aw switch T-42 claude                                          # hand the task t
 aw review T-42 antigravity                                     # independent review, same worktree
 ```
 - `start` opens one Orca worktree on branch `task/<ID>` and gives the agent your request. The agent's `task-sizing` skill picks the lane: small tasks are just done; normal and risky ones get `docs/agent/tasks/<ID>/TASK.md`.
+- Add `--grill` when the request is still fuzzy: `aw start T-43 claude "rework billing exports" --grill`. Before sizing or coding, the agent interviews you in rounds (the `grilling` skill: numbered questions, each with its recommended answer) until you agree, then writes the decisions into `TASK.md`. Without the skill it runs the same kind of interview from the prompt; `start` tells you when the skill is missing on this host. Leave it off for routine tasks: an interview takes several rounds.
 - Before `switch`, ask the current agent to "write the handoff" (the `task-handoff` skill), let it finish and close it. The new agent reads `TASK.md` and `HANDOFF.md`, not the old chat.
 - Use `review` for risky tasks, or whenever the agent proposes one. A different provider from the implementer is best.
 - Add `--dry-run` to see the `orca` command without running it. Each command is one documented `orca worktree create` or `orca agent launch`; the toolkit launches nothing on its own.
@@ -78,7 +81,7 @@ aw review T-42 antigravity                                     # independent rev
 |---|---|---|
 | Small | Fix, rename, docs, small obvious feature (most tasks) | One agent does it and runs the checks. No task file, no handoff. |
 | Normal | Spans sessions or may change hands | `TASK.md` and `HANDOFF.md` in `docs/agent/tasks/<ID>/`. Check the objective, scope and acceptance criteria the agent shows you: they matter most. |
-| Risky | Security, data, concurrency, architecture | As Normal, plus a plan before code and a **proposed** planner or reviewer; it starts only if you say yes (`aw review <ID> <agent>`). |
+| Risky | Security, data, concurrency, architecture | As Normal, plus a plan before code and a **proposed** planner or reviewer; it starts only if you say yes (`aw review <ID> <agent>`). When the requirements are unclear, the agent grills you before writing the plan. |
 
 Start a fresh session for each unrelated task.
 
@@ -156,6 +159,14 @@ Each installed skill directory gets a `.agent-workflow.json` marker recording th
 - A skill file edited after install is refused unless `--force-modified`.
 - A `~/.claude/skills/<name>` symlink into `~/.agents/skills/<name>` is accepted and left in place; the real files are managed in `~/.agents/skills/`.
 - Uninstall deletes only the files in the marker. The backup and `restore` work as for the rules block.
+
+### Optional third-party skills
+`start --grill` and the Risky lane use the `grilling` skill from [mattpocock/skills](https://github.com/mattpocock/skills) when it is installed; `grill-me` is its `/grill-me` shortcut. The toolkit doesn't ship them. To add the ones a skill directory lacks:
+```sh
+aw install-extras            # dry run: shows what is missing and the exact command
+aw install-extras --apply    # runs it
+```
+It runs `npx --yes skills@1.7.6 add mattpocock/skills --global --yes --agent <claude-code|codex> --skill …` once per skill directory that is missing something, and never reinstalls a skill that is already there. `claude-code` writes `$CLAUDE_CONFIG_DIR/skills` or `~/.claude/skills`; `codex` writes the shared `~/.agents/skills`. The `skills` CLI is pinned; the skills themselves come from the repo's default branch. It needs Node.js (`npx`) and network access, and isn't covered by the toolkit's backups: remove a skill with `npx skills remove --global <name>`.
 
 **Check they load:** run `/skills` in Claude Code, Codex and `agy`, and expect `task-sizing` and `task-handoff`. To try them, ask for a one-line rename (expect "small", no files), then for an auth change in a bootstrapped repo (expect a `TASK.md` with `Risk: high` and a proposed reviewer, nothing launched). The skills need the repo's `docs/agent/templates/` (from `bootstrap-project`) to create task files; without them, the agent keeps a short plan in chat.
 
@@ -240,16 +251,17 @@ The `orca` flags come from `orca worktree create --help` and `orca agent launch 
 
 Without Orca, use plain `git worktree add` with the same prompts. Either way: one worktree and branch per task, and a `HANDOFF.md` before switching provider. Global rules exist only on hosts where you installed them.
 
-The toolkit calls no model, paid API or MCP. Only `start`, `switch` and `review` call Orca, one command each, when you run them. Without Orca the workflow is the same, with `git worktree add` and your terminals.
+The toolkit calls no model, paid API or MCP. Only `start`, `switch` and `review` call Orca, one command each, when you run them. Only `install-extras --apply` touches the network. Without Orca the workflow is the same, with `git worktree add` and your terminals.
 
 ## Tests and demo
 ```sh
-python3 -m unittest discover -s tests -v   # 62 tests, temp dirs + fake HOME, never your real config
+python3 -m unittest discover -s tests -v   # 67 tests, temp dirs + fake HOME, never your real config
 sh examples/run_demo.sh                    # every command on throwaway fixtures
 ```
 
 ## Known limitations
 - **Skill discovery paths:** Claude Code's `~/.claude/skills/` and Antigravity's `~/.agents/skills/` (agy 1.6.0 changelog) were checked on the authoring host. Codex reading `~/.agents/skills/` follows its docs (older Codex versions read `~/.codex/skills/`); Gemini CLI is unverified. Check with `/skills`.
+- **`install-extras` was tested against a fake `npx`.** Its flags come from the `skills` 1.7.6 docs, and the user-level paths it writes match a real install on the authoring host. The downloaded skills follow `mattpocock/skills`' default branch, so a later version can change what `--grill` does; check `aw install-extras` output and the skill before relying on it.
 - **Sizing is the agent's judgment.** The skill gives it signals and tells it to go one lane up when unsure, but it can still misjudge. Say "treat this as risky" (or "small") to override.
 - **Gemini CLI is not verified on the authoring host** (it wasn't installed). Paths and `context.fileName` handling follow the docs. Check `/memory show` on a host that has it. `GEMINI_CLI_HOME` is refused because its effect is unverified.
 - **Antigravity paths come from its official docs**, and `agy` 1.6.0 is installed here, but loading wasn't observed directly: the docs name no CLI command that lists loaded rules. `@filename` in Antigravity rule files only adds a path reference; `@[label](path)` inlines the file.

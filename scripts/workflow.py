@@ -1435,6 +1435,9 @@ START_PROMPT = """Task {id}: {request}
 Use the task-sizing skill to choose the lane before changing code; a Normal or Risky task uses the task ID {id}. Without that skill, follow docs/agent/MULTI_AGENT.md if the repo has it.
 Follow AGENTS.md. You are on branch {branch}. Don't push or merge."""
 
+GRILL_NOTE = """
+Before sizing or changing code, grill me until we agree on what to build: use the grilling skill if you have it; otherwise interview me in rounds, numbering each question and giving your recommended answer, and wait for my answers before the next round. Then record the decisions in TASK.md (objective, scope, acceptance criteria; anything still open under Notes), or in chat if the task turns out small."""
+
 SWITCH_NOTE = "\nUse the task-handoff skill (Taking over) if you have it."
 REVIEW_NOTE = ("\n<base> is the Base line in TASK.md; for a task without TASK.md, use "
                "`git merge-base HEAD <the branch it started from>`.")
@@ -1482,13 +1485,25 @@ def cmd_start(args, env: dict, home: Path) -> int:
            "--branch", branch]
     if args.base:
         cmd += ["--base-branch", args.base]
-    cmd += ["--agent", args.agent, *_launch_opts(args), "--prompt",
-            START_PROMPT.format(id=args.task_id, request=request, branch=branch)]
+    prompt = START_PROMPT.format(id=args.task_id, request=request, branch=branch)
+    if args.grill:
+        prompt += GRILL_NOTE
+        _note_missing_grilling(args.agent, home, env)
+    cmd += ["--agent", args.agent, *_launch_opts(args), "--prompt", prompt]
     rc = _run_orca(cmd, env, args.dry_run)
     if rc == OK:
         print(f"Next: aw switch {args.task_id} <agent> to hand it over, "
               f"aw review {args.task_id} <agent> for an independent review.")
     return rc
+
+
+def _note_missing_grilling(agent: str, home: Path, env: dict) -> None:
+    """--grill works without the skill (the prompt has a fallback); say how to add it."""
+    target = "claude" if agent == "claude" else "codex"  # every other CLI: ~/.agents/skills
+    root = skill_roots([target], home, env, follow_symlinks=True)[0]
+    if not (root["real"] / "grilling" / "SKILL.md").is_file():
+        print(f"Note: no grilling skill in {root['path']} on this host; the agent will "
+              "interview you without it. To add it: aw install-extras --apply")
 
 
 def _relaunch(args, env: dict, role: str, note: str) -> int:
@@ -1509,6 +1524,79 @@ def cmd_switch(args, env: dict, home: Path) -> int:
 
 def cmd_review(args, env: dict, home: Path) -> int:
     return _relaunch(args, env, "reviewer", REVIEW_NOTE)
+
+
+# --------------------------------------------------------------------------- extra skills
+# Third-party skills the workflow can use but doesn't ship (grilling for `start --grill`).
+# The only command that touches the network, and only with --apply: it runs the open-source
+# `skills` CLI from npm, which downloads the skills from GitHub.
+
+EXTRAS_SOURCE = "mattpocock/skills"
+EXTRAS_DEFAULT = ["grilling", "grill-me"]  # grill-me is the /grill-me shortcut to grilling
+SKILLS_CLI = "skills@1.7.6"  # pinned: the release whose flags this command was checked against
+# skills CLI agent id per skill root: claude-code writes $CLAUDE_CONFIG_DIR/skills or
+# ~/.claude/skills; codex writes ~/.agents/skills, which Codex, Antigravity and Gemini CLI share.
+SKILLS_CLI_AGENT = {"claude": "claude-code", "agents": "codex"}
+SKILL_NAME_RE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+
+
+def _missing_extras(roots: list[dict], skills: list[str]) -> list[tuple[dict, list[str]]]:
+    return [(r, [s for s in skills if not (r["real"] / s / "SKILL.md").is_file()])
+            for r in roots if not r["error"]]
+
+
+def cmd_install_extras(args, env: dict, home: Path) -> int:
+    names, notes = select_targets(args.targets, env)
+    skills = list(dict.fromkeys(args.skill or EXTRAS_DEFAULT))
+    bad = [s for s in skills if not re.fullmatch(SKILL_NAME_RE, s)]
+    if bad:
+        raise Refused(f"invalid skill name(s) {bad}")
+    roots = skill_roots(names, home, env, follow_symlinks=True)
+    for note in notes:
+        print(f"  {note}")
+    for r in roots:
+        if r["error"]:
+            print(f"  skip {r['path']}: {r['error']}")
+    plan = _missing_extras(roots, skills)
+    cmds = []
+    for r, missing in plan:
+        key = "claude" if "claude" in r["targets"] else "agents"
+        have = [s for s in skills if s not in missing]
+        print(f"  {r['path']} [{', '.join(r['targets'])}]: "
+              f"missing {', '.join(missing) or 'none'}"
+              + (f"; present {', '.join(have)}" if have else ""))
+        if missing:
+            cmd = ["npx", "--yes", SKILLS_CLI, "add", EXTRAS_SOURCE, "--global", "--yes",
+                   "--agent", SKILLS_CLI_AGENT[key]]
+            for s in missing:
+                cmd += ["--skill", s]
+            cmds.append(cmd)
+    if not cmds:
+        print("\nNothing to do: every requested skill is present.")
+        return OK
+    for cmd in cmds:
+        print("$ " + " ".join(shlex.quote(c) for c in cmd))
+    if not args.apply:
+        print(f"\nDry run: nothing downloaded. --apply runs the command(s) above: npx fetches "
+              f"{SKILLS_CLI} from npm, which downloads the skills from github.com/"
+              f"{EXTRAS_SOURCE}.")
+        return CHANGES
+    exe = shutil.which("npx", path=env.get("PATH", ""))
+    if not exe:
+        raise Refused("'npx' (Node.js) is not on PATH; install Node.js or run the command "
+                      "above from a shell that has it")
+    for cmd in cmds:
+        rc = subprocess.run([exe, *cmd[1:]], env=env).returncode
+        if rc != 0:
+            print(f"npx exited with status {rc}")
+            return REFUSED
+    still = [(r["path"], m) for r, m in _missing_extras(roots, skills) if m]
+    for path, missing in still:
+        print(f"Still missing in {path}: {', '.join(missing)}")
+    if still:
+        return REFUSED
+    print("\nInstalled. Check with /skills in each CLI.")
+    return OK
 
 
 # --------------------------------------------------------------------------- CLI
@@ -1585,6 +1673,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", default=".", help="the repository (default: current directory)")
     p.add_argument("--base", help="base branch or ref (default: the repo's base ref in Orca)")
     p.add_argument("--branch", help="branch name (default: task/<ID>)")
+    p.add_argument("--grill", action="store_true",
+                   help="the agent interviews you (grilling skill) before sizing or coding")
+    p = common(sub.add_parser("install-extras", help="add third-party skills the workflow "
+                                                     "uses (default: grilling, grill-me)"))
+    p.add_argument("--skill", action="append",
+                   help=f"skill name from {EXTRAS_SOURCE}; repeatable "
+                        f"(default: {', '.join(EXTRAS_DEFAULT)})")
+    p.add_argument("--apply", action="store_true",
+                   help="run the download (default: dry run, prints the command)")
     for name, hlp in (("switch", "hand the task's worktree to another agent (takeover)"),
                       ("review", "launch an independent reviewer in the task's worktree")):
         p = launch_args(sub.add_parser(name, help=hlp))
@@ -1607,7 +1704,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
                    "prompt": cmd_prompt, "start": cmd_start, "switch": cmd_switch,
-                   "review": cmd_review}[args.cmd]
+                   "review": cmd_review, "install-extras": cmd_install_extras}[args.cmd]
         return handler(args, env, home)
     except Refused as exc:
         print(f"Refused: {exc}")

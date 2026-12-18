@@ -8,6 +8,7 @@ T="$(mktemp -d "${TMPDIR:-/tmp}/agent-workflow-demo.XXXXXX")"
 T="$(cd "$T" && pwd -P)"  # physical path, so output paths can be shortened reliably
 trap 'rm -rf "$T"' EXIT
 export AGENT_WORKFLOW_STATE_DIR="$T/state"
+unset CLAUDE_CONFIG_DIR  # else the claude target is your real Claude config dir
 H="$T/home"
 mkdir -p "$H/.claude" "$H/.codex" "$H/.gemini"
 GIT="git -c user.name=demo -c user.email=demo@example.invalid"
@@ -51,6 +52,7 @@ run bootstrap-project "$T/new-repo" --home "$H"
 run bootstrap-project "$T/new-repo" --home "$H" --apply
 run check-project "$T/new-repo" --home "$H"
 run prompt implementer T-1
+run install-extras --home "$H" --targets claude,codex   # dry run: optional grilling skill
 (cd "$T/new-repo" && $GIT add -A && $GIT commit -qm bootstrap && git switch -qc feat/T-1)
 run new-task "$T/new-repo" T-1 --home "$H" --apply
 

@@ -35,15 +35,16 @@ Do the task and run the relevant checks from AGENTS.md. Write no task file.
 
 ## 4. Risky
 1. Do Normal steps 1–5 with `Risk: high`, naming the risk.
-2. Before writing code, add the plan to the Notes of `TASK.md`: approach, invariants, failure modes, and how each acceptance criterion is checked. Ask the open questions that block you.
-3. Propose a second agent. **Never launch one yourself.** State:
+2. If the requirements are unclear (you can't write the objective or acceptance criteria without guessing), grill the user before planning: use the grilling skill if you have it; otherwise interview them in rounds, numbering each question and giving your recommended answer, and wait for their answers before the next round. Record the decisions in `TASK.md`. Skip this when the user already gave clear requirements or a grilling session settled them.
+3. Before writing code, add the plan to the Notes of `TASK.md`: approach, invariants, failure modes, and how each acceptance criterion is checked. Ask the open questions that block you.
+4. Propose a second agent. **Never launch one yourself.** State:
    - **Role**: planner (requirements or design unclear) and/or reviewer (after implementation, before merge).
    - **Why**: the named risk it guards against.
    - **Who**: a different session, ideally a different provider from you (Claude, Codex, Antigravity).
    - **How**: the exact command. If `orca` is on PATH: `orca agent launch --agent <claude|codex|antigravity> --worktree name:<ID> --prompt "<prompt>"`. Otherwise, the prompt to paste into a new session opened in the task's worktree.
 
    Take the prompt from `docs/agent/MULTI_AGENT.md` if the repo has it, else from below, replacing `<ID>`. Then ask "Launch a <role> on <provider> for <ID>?" in its own paragraph and wait. If the user declines, continue alone and record in the handoff that no independent review ran.
-4. A second agent sees only committed work. Before it starts, commit `TASK.md` and your changes on the task branch (ask first if this repo requires it) and write `HANDOFF.md` with the task-handoff skill.
+5. A second agent sees only committed work. Before it starts, commit `TASK.md` and your changes on the task branch (ask first if this repo requires it) and write `HANDOFF.md` with the task-handoff skill.
 
 **Planner**
 ```

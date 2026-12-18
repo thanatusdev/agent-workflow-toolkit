@@ -901,6 +901,88 @@ class OrcaShortcutTests(Base):
         self.assertEqual(self.cli("review", "t", "codex", env=failing)[0], wf.REFUSED)
 
 
+    def test_start_grill_adds_the_interview_step(self):
+        self.assertEqual(self.cli("start", "g1", "codex", "x")[0], wf.OK)
+        self.assertNotIn("grilling", self.orca_args()[-1])
+        code, out = self.cli("start", "g1", "codex", "x", "--grill")
+        self.assertEqual(code, wf.OK, out)
+        prompt = self.orca_args()[-1]
+        self.assertIn("grilling skill", prompt)
+        self.assertIn("recommended answer", prompt)  # fallback when the skill is absent
+        self.assertIn("aw install-extras --apply", out)  # no grilling skill in the fake home
+        skill = self.home / ".agents" / "skills" / "grilling" / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text("---\nname: grilling\n---\n")
+        self.assertNotIn("install-extras", self.cli("start", "g1", "codex", "x", "--grill")[1])
+        # Claude reads its own root, which still lacks the skill.
+        self.assertIn("install-extras", self.cli("start", "g1", "claude", "x", "--grill")[1])
+
+
+class InstallExtrasTests(Base):
+    """install-extras only prints, or with --apply runs, a pinned `npx skills add`."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = self.tmp / "npx.log"
+        npx = self.bin / "npx"
+        # Logs one line per call and fakes the install: creates each --skill under the
+        # root of each --agent.
+        npx.write_text('#!/bin/sh\necho "$*" >> "$NPX_LOG"\n'
+                       '[ -n "${NPX_EXIT:-}" ] && exit "$NPX_EXIT"\n'
+                       'root=""; while [ $# -gt 0 ]; do case "$1" in\n'
+                       '  --agent) [ "$2" = claude-code ] && root="$HOME/.claude/skills" '
+                       '|| root="$HOME/.agents/skills"; shift;;\n'
+                       '  --skill) /bin/mkdir -p "$root/$2" && echo x > "$root/$2/SKILL.md"; shift;;\n'
+                       'esac; shift; done\n')
+        npx.chmod(0o755)
+        self.env["NPX_LOG"] = str(self.log)
+
+    def calls(self):
+        return self.log.read_text().splitlines() if self.log.exists() else []
+
+    def test_dry_run_prints_one_pinned_command_per_root(self):
+        before = snapshot(self.home)
+        code, out = self.cli("install-extras")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(before, snapshot(self.home))
+        self.assertIn(f"npx --yes {wf.SKILLS_CLI} add mattpocock/skills --global --yes "
+                      "--agent claude-code --skill grilling --skill grill-me", out)
+        self.assertIn("--agent codex --skill grilling --skill grill-me", out)
+        self.assertIn("nothing downloaded", out)
+
+    def test_apply_installs_only_what_is_missing(self):
+        have = self.home / ".agents" / "skills" / "grilling"
+        have.mkdir(parents=True)
+        (have / "SKILL.md").write_text("mine\n")
+        code, out = self.cli("install-extras", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        calls = self.calls()
+        self.assertEqual(len(calls), 2, calls)
+        self.assertIn("--agent claude-code --skill grilling --skill grill-me", calls[0])
+        self.assertTrue(calls[1].endswith("--agent codex --skill grill-me"), calls[1])
+        self.assertEqual((have / "SKILL.md").read_text(), "mine\n")  # never reinstalled
+        code, out = self.cli("install-extras", "--apply")
+        self.assertEqual(code, wf.OK)
+        self.assertIn("Nothing to do", out)
+        self.assertEqual(len(self.calls()), 2)
+
+    def test_targets_and_skill_choice(self):
+        code, out = self.cli("install-extras", "--targets", "antigravity", "--skill", "tdd")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("--agent codex --skill tdd", out)
+        self.assertNotIn("claude-code", out)
+
+    def test_refusals(self):
+        self.assertEqual(self.cli("install-extras", "--skill", "../x")[0], wf.REFUSED)
+        no_npx = dict(self.env, PATH=str(self.tmp / "empty"))
+        self.assertEqual(self.cli("install-extras", "--targets", "codex", "--apply",
+                                  env=no_npx)[0], wf.REFUSED)
+        failing = dict(self.env, NPX_EXIT="3")
+        self.assertEqual(self.cli("install-extras", "--apply", env=failing)[0], wf.REFUSED)
+        self.assertFalse((self.home / ".agents" / "skills" / "grilling").exists())
+
+
 class SafetyTests(unittest.TestCase):
     def test_global_rules_are_generic_and_bounded(self):
         lines = RULES.splitlines()
