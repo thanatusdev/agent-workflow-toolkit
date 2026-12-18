@@ -207,7 +207,7 @@ Nothing here calls a model, a paid API, MCP or Orca. Without Orca the workflow i
 
 ## Tests and demo
 ```sh
-python3 -m unittest discover -s tests -v   # 44 tests, temp dirs + fake HOME, never your real config
+python3 -m unittest discover -s tests -v   # 45 tests, temp dirs + fake HOME, never your real config
 sh examples/run_demo.sh                    # every command on throwaway fixtures
 ```
 

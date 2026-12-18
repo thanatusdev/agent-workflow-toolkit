@@ -323,6 +323,29 @@ class ProjectTests(Base):
         self.assertEqual([f for f in findings if f[0] == "error"], [], findings)
         self.assertTrue(any("TODO(agent-workflow)" in m for _, m in findings))
 
+    def test_multi_agent_doc_is_linked_from_agents_md(self):
+        # New repo: the rendered AGENTS.md links MULTI_AGENT.md.
+        fresh = self.repo("fresh")
+        self.cli("bootstrap-project", str(fresh), "--apply", "--with-multi-agent")
+        self.assertIn("(docs/agent/MULTI_AGENT.md)", (fresh / "AGENTS.md").read_text())
+        self.assertEqual([f for f in wf.check_project(fresh, self.home)
+                          if "managed block" in f[1] or f[0] == "error"], [])
+        # Existing AGENTS.md bootstrapped without it, then rerun with it: the block updates.
+        old = self.repo("old")
+        (old / "AGENTS.md").write_text("# Rules\n")
+        self.cli("bootstrap-project", str(old), "--apply")
+        self.assertNotIn("MULTI_AGENT", (old / "AGENTS.md").read_text())
+        code, out = self.cli("bootstrap-project", str(old), "--apply", "--with-multi-agent")
+        self.assertEqual(code, wf.OK, out)
+        text = (old / "AGENTS.md").read_text()
+        self.assertIn("(docs/agent/MULTI_AGENT.md)", text)
+        self.assertEqual(text.count("agent-workflow:project"), 2)  # one BEGIN, one END
+        self.assertEqual([f for f in wf.check_project(old, self.home)
+                          if "managed block" in f[1] or f[0] == "error"], [])
+        # A later plain rerun keeps the link because the doc exists.
+        code, out = self.cli("bootstrap-project", str(old), "--apply")
+        self.assertIn("Planned changes: none", out)
+
     def test_bootstrap_detects_commands_without_inventing_them(self):
         root = self.repo()
         (root / "Makefile").write_text("test:\n\tgo test ./...\nlint:\n\tgolangci-lint run\n")

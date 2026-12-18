@@ -1,6 +1,8 @@
 # Review checklist
 
-Apply each item to the diff against the task's base. Report each finding with its file, line, severity and a concrete failure scenario. Say "no findings" when there are none.
+Apply each item to the diff against the task's base (`git diff <base>...HEAD`), not to the whole repository; read nearby contracts and callers as needed. Report each finding with its file, line, severity and a concrete failure scenario. Skip speculative style preferences. Say "no findings" when there are none.
+
+Reviewers don't edit the implementation unless the task assigns them to. Review stops once the validated findings are fixed; if the same problem survives two fix rounds, escalate to the owner instead of looping.
 
 - [ ] **Scope**: the change matches TASK.md's objective and acceptance criteria and adds nothing unrelated.
 - [ ] **Correctness**: edge cases, error paths, null or empty input, off-by-one, ordering and time zones.

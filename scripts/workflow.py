@@ -623,16 +623,20 @@ def adapter_body(kind: str, import_line: str) -> str:
             f"{cli}-only notes outside this block.\n{import_line}")
 
 
-def project_block_body(arch: str, holder: str = "AGENTS.md") -> str:
+def project_block_body(arch: str, holder: str = "AGENTS.md", multi_agent: bool = False) -> str:
     """Links are written relative to the file that holds the block (e.g. .claude/CLAUDE.md)."""
     up = "../" * holder.count("/")
     link = lambda rel: f"[{rel}]({up}{rel})"  # noqa: E731
-    return ("## Agent workflow\n"
+    body = ("## Agent workflow\n"
             "- Task specs and handoffs: `docs/agent/tasks/<TASK-ID>/TASK.md` and `HANDOFF.md`, "
             "committed on the task branch. Blank forms are in `docs/agent/templates/`.\n"
             f"- Project state (milestones only): {link('docs/agent/PROJECT_STATE.md')}\n"
             f"- Architecture overview: {link(arch)}\n"
             f"- Reviews: {link('docs/agent/REVIEW_CHECKLIST.md')}")
+    if multi_agent:
+        body += ("\n- Choosing an agent, launch prompts, handoff between agents: "
+                 f"{link('docs/agent/MULTI_AGENT.md')}")
+    return body
 
 
 def makefile_targets(path: Path) -> list[str]:
@@ -709,6 +713,7 @@ def plan_bootstrap(root: Path, adapters: list[str], with_multi_agent: bool,
     today = dt.date.today().isoformat()
     arch = info["arch"] or "docs/agent/ARCHITECTURE.md"
     agents = root / "AGENTS.md"
+    multi = with_multi_agent or (root / "docs/agent/MULTI_AGENT.md").exists()
     claude_files = [f for f in ("CLAUDE.md", ".claude/CLAUDE.md") if f in have]
 
     def create(rel: str, text: str, why: str) -> None:
@@ -735,7 +740,7 @@ def plan_bootstrap(root: Path, adapters: list[str], with_multi_agent: bool,
         if "docs/agent/tasks" in text and "agent-workflow:project" not in text:
             notes.append("AGENTS.md: already points to docs/agent/, left unchanged")
         else:
-            append_block("AGENTS.md", "project", project_block_body(arch),
+            append_block("AGENTS.md", "project", project_block_body(arch, multi_agent=multi),
                          "link the agent docs from the canonical instructions")
     elif claude_files:
         canonical = claude_files[0]
@@ -744,15 +749,20 @@ def plan_bootstrap(root: Path, adapters: list[str], with_multi_agent: bool,
             "will not see them. No second canonical file was created. To share the rules with "
             f"every CLI: move the shared content of {canonical} into AGENTS.md, then leave "
             f"'{CLAUDE_IMPORT[canonical]}' plus any Claude-only notes in {canonical}.")
-        append_block(canonical, "project", project_block_body(arch, canonical),
+        append_block(canonical, "project", project_block_body(arch, canonical, multi),
                      "link the agent docs from the canonical instructions")
     else:
         canonical = "AGENTS.md"
         detected = detected_section(info)
+        text = render("AGENTS.md", {"PROJECT_NAME": root.name, "DETECTED": detected,
+                                    "ARCHITECTURE_DOC": f"[{arch}]({arch})"})
+        if multi:
+            reviews = "- Reviews: [docs/agent/REVIEW_CHECKLIST.md](docs/agent/REVIEW_CHECKLIST.md)"
+            text = text.replace(reviews, reviews + "\n- Choosing an agent, launch prompts, "
+                                "handoff between agents: "
+                                "[docs/agent/MULTI_AGENT.md](docs/agent/MULTI_AGENT.md)", 1)
         actions.append({"rel": "AGENTS.md", "kind": "create", "why": "canonical instructions",
-                        "text": render("AGENTS.md", {
-                            "PROJECT_NAME": root.name, "DETECTED": detected,
-                            "ARCHITECTURE_DOC": f"[{arch}]({arch})"})})
+                        "text": text})
     if "AGENTS.override.md" in have:
         notes.append("AGENTS.override.md exists at the repo root: Codex reads it instead of "
                      "AGENTS.md. Make sure that is intended.")
@@ -1055,6 +1065,7 @@ def check_project(root: Path, home: Path) -> list[tuple[str, str]]:
         docs += sorted(p for p in agent_dir.rglob("*.md")
                        if agent_dir / "templates" not in p.parents)
     arch = info["arch"] or "docs/agent/ARCHITECTURE.md"
+    multi = (root / "docs/agent/MULTI_AGENT.md").exists()
     for path in docs:
         text = path.read_text(encoding="utf-8", errors="replace")
         try:
@@ -1066,7 +1077,8 @@ def check_project(root: Path, home: Path) -> list[tuple[str, str]]:
             if bid == "global":
                 add("warning", f"{rel(path)}: contains the global rules block; it belongs in "
                                "user-level files only")
-            expected = project_block_body(arch, rel(path)) if bid == "project" else None
+            expected = (project_block_body(arch, rel(path), multi)
+                        if bid == "project" else None)
             status = block_status(text, bid, expected)
             if status != "current":
                 add("warning", f"{rel(path)}: managed block '{bid}' is {status}")

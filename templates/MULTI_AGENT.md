@@ -16,6 +16,15 @@ This is a manual policy. Nothing here is automated or required. One agent finish
 - Before switching providers, write `HANDOFF.md`. The next agent reads the handoff and the task file, not the previous chat.
 - Wait on completion events or check back at milestones rather than polling a running agent.
 
+## Task lifecycle
+`ready → claimed → in progress → review (when the risk calls for it) → validated → merged`. `blocked: <reason>` can happen at any step.
+
+- One task ID, one owner, one branch and worktree per independently mergeable change. The status lives in the task's own `TASK.md`, on its branch. No shared progress file is used as a lock.
+- Commit `TASK.md` to the branch before the owner starts. Merge dependencies before a dependent task starts. If the base moves, sync with the project's normal git flow before review.
+- Worktrees don't share uncommitted files. Before a handoff, commit (or export a patch) and record the HEAD in `HANDOFF.md`.
+- If two tasks turn out to touch the same interface or schema, pause one and agree on the contract first.
+- The human or integrator updates `PROJECT_STATE.md` at merge milestones. Workers don't. Nobody pushes or merges without the human's approval.
+
 ## Launch prompts
 Replace `<ID>`. Every prompt loads only the task file plus the docs that file lists, and every prompt ends with the same report format.
 
