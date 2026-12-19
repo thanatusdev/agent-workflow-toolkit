@@ -896,19 +896,66 @@ def adapter_body(kind: str, import_line: str) -> str:
             f"{cli}-only notes outside this block.\n{import_line}")
 
 
-def project_block_body(arch: str, holder: str = "AGENTS.md", multi_agent: bool = False) -> str:
+# Where tasks live. "github": issues, sub-issues and handoff comments, configured by the two
+# docs below (the paths and "Agent skills" block that mattpocock/skills' to-spec, to-tickets
+# and triage read). "local": docs/agent/tasks/<ID>/TASK.md and HANDOFF.md.
+TRACKERS = ("auto", "github", "local")
+ISSUE_TRACKER_DOC = "docs/agents/issue-tracker.md"
+TRIAGE_LABELS_DOC = "docs/agents/triage-labels.md"
+GITHUB_REMOTE_RE = re.compile(r"github\.com[:/]", re.I)
+ISSUE_RE = re.compile(r"#?([1-9][0-9]{0,9})")
+
+
+def github_remote(root: Path) -> str | None:
+    """The first remote URL on github.com (SSH host aliases like legacy.github.com included)."""
+    for line in (git(root, "remote", "-v") or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and GITHUB_REMOTE_RE.search(parts[1]):
+            return parts[1]
+    return None
+
+
+def repo_tracker(root: Path) -> str:
+    """The tracker a bootstrapped repo uses: github once its issue-tracker doc exists."""
+    return "github" if (root / ISSUE_TRACKER_DOC).is_file() else "local"
+
+
+def issue_number(task_id: str) -> str | None:
+    m = ISSUE_RE.fullmatch(task_id)
+    return m.group(1) if m else None
+
+
+def tasks_line(tracker: str) -> str:
+    if tracker == "github":
+        return ("- Tasks: GitHub issues on this repo, one branch `issue/<n>` per issue. Work too "
+                "big for one session is a spec issue whose tickets are sub-issues, ordered by "
+                "blocked-by links. Handoffs are `## Handoff` comments on the issue.")
+    return ("- Task specs and handoffs: `docs/agent/tasks/<TASK-ID>/TASK.md` and `HANDOFF.md`, "
+            "committed on the task branch. Blank forms are in `docs/agent/templates/`.")
+
+
+def agent_skills_section(link) -> str:
+    """The block mattpocock/skills' setup writes; its to-spec, to-tickets and triage read it."""
+    return ("\n\n## Agent skills\n\n### Issue tracker\n\nGitHub issues, through the `gh` CLI. "
+            f"See {link(ISSUE_TRACKER_DOC)}.\n\n### Triage labels\n\nThe five default roles, "
+            f"each label named after its role. See {link(TRIAGE_LABELS_DOC)}.")
+
+
+def project_block_body(arch: str, holder: str = "AGENTS.md", multi_agent: bool = False,
+                       tracker: str = "local") -> str:
     """Links are written relative to the file that holds the block (e.g. .claude/CLAUDE.md)."""
     up = "../" * holder.count("/")
     link = lambda rel: f"[{rel}]({up}{rel})"  # noqa: E731
     body = ("## Agent workflow\n"
-            "- Task specs and handoffs: `docs/agent/tasks/<TASK-ID>/TASK.md` and `HANDOFF.md`, "
-            "committed on the task branch. Blank forms are in `docs/agent/templates/`.\n"
+            f"{tasks_line(tracker)}\n"
             f"- Project state (milestones only): {link('docs/agent/PROJECT_STATE.md')}\n"
             f"- Architecture overview: {link(arch)}\n"
             f"- Reviews: {link('docs/agent/REVIEW_CHECKLIST.md')}")
     if multi_agent:
         body += ("\n- Choosing an agent, launch prompts, handoff between agents: "
                  f"{link('docs/agent/MULTI_AGENT.md')}")
+    if tracker == "github":
+        body += agent_skills_section(link)
     return body
 
 
@@ -979,7 +1026,7 @@ def link_target(path: Path) -> Path | None:
 
 
 def plan_bootstrap(root: Path, adapters: list[str], with_multi_agent: bool,
-                   home: Path) -> tuple[list[dict], list[str], dict]:
+                   home: Path, tracker: str = "local") -> tuple[list[dict], list[str], dict]:
     info = inspect_project(root)
     have = set(info["instructions"])
     actions, notes = [], []
@@ -1010,11 +1057,17 @@ def plan_bootstrap(root: Path, adapters: list[str], with_multi_agent: bool,
     if "AGENTS.md" in have:
         canonical = "AGENTS.md"
         text = "" if agents.is_symlink() or not agents.is_file() else read_target(agents)[1] or ""
-        if "docs/agent/tasks" in text and "agent-workflow:project" not in text:
-            notes.append("AGENTS.md: already points to docs/agent/, left unchanged")
+        points = ISSUE_TRACKER_DOC if tracker == "github" else "docs/agent/tasks"
+        if points in text and "agent-workflow:project" not in text:
+            notes.append(f"AGENTS.md: already points to {points}, left unchanged")
         else:
-            append_block("AGENTS.md", "project", project_block_body(arch, multi_agent=multi),
+            append_block("AGENTS.md", "project",
+                         project_block_body(arch, multi_agent=multi, tracker=tracker),
                          "link the agent docs from the canonical instructions")
+            outside = remove_block(text, "project", force=True)[0] if text else ""
+            if tracker == "github" and "docs/agent/tasks/<TASK-ID>" in outside:
+                notes.append("AGENTS.md: a line outside the managed block still says tasks "
+                             "live in docs/agent/tasks/; delete it, the block now says issues")
     elif claude_files:
         canonical = claude_files[0]
         notes.append(
@@ -1022,13 +1075,16 @@ def plan_bootstrap(root: Path, adapters: list[str], with_multi_agent: bool,
             "will not see them. No second canonical file was created. To share the rules with "
             f"every CLI: move the shared content of {canonical} into AGENTS.md, then leave "
             f"'{CLAUDE_IMPORT[canonical]}' plus any Claude-only notes in {canonical}.")
-        append_block(canonical, "project", project_block_body(arch, canonical, multi),
+        append_block(canonical, "project", project_block_body(arch, canonical, multi, tracker),
                      "link the agent docs from the canonical instructions")
     else:
         canonical = "AGENTS.md"
         detected = detected_section(info)
-        text = render("AGENTS.md", {"PROJECT_NAME": root.name, "DETECTED": detected,
-                                    "ARCHITECTURE_DOC": f"[{arch}]({arch})"})
+        text = render("AGENTS.md", {
+            "PROJECT_NAME": root.name, "DETECTED": detected,
+            "ARCHITECTURE_DOC": f"[{arch}]({arch})", "TASKS": tasks_line(tracker),
+            "AGENT_SKILLS": agent_skills_section(lambda r: f"[{r}]({r})")
+            if tracker == "github" else ""})
         if multi:
             reviews = "- Reviews: [docs/agent/REVIEW_CHECKLIST.md](docs/agent/REVIEW_CHECKLIST.md)"
             text = text.replace(reviews, reviews + "\n- Choosing an agent, launch prompts, "
@@ -1084,9 +1140,20 @@ def plan_bootstrap(root: Path, adapters: list[str], with_multi_agent: bool,
     if info["adr"]:
         notes.append(f"Decisions: {info['adr']}/ exists; link ADRs from the architecture doc")
     create("docs/agent/REVIEW_CHECKLIST.md", render("REVIEW_CHECKLIST.md", {}), "review checklist")
-    for name in ("TASK.md", "HANDOFF.md"):
-        create(f"docs/agent/templates/{name}", (TEMPLATES / name).read_text(encoding="utf-8"),
-               "blank task form, usable without the toolkit")
+    if tracker == "github":
+        create(ISSUE_TRACKER_DOC, render("issue-tracker-github.md", {}),
+               "how agents create, split, block and hand off GitHub issues")
+        create(TRIAGE_LABELS_DOC, render("triage-labels.md", {}), "triage label vocabulary")
+        notes.append("GitHub labels: bootstrap makes no network calls. Create the labels in "
+                     f"{TRIAGE_LABELS_DOC} once, e.g. gh label create ready-for-agent --force")
+        if (root / "docs/agent/tasks").is_dir():
+            notes.append("docs/agent/tasks/ exists: those tasks stay as files; new tasks are "
+                         "issues. Finish them, or move each into an issue")
+    else:
+        for name in ("TASK.md", "HANDOFF.md"):
+            create(f"docs/agent/templates/{name}",
+                   (TEMPLATES / name).read_text(encoding="utf-8"),
+                   "blank task form, usable without the toolkit")
     if with_multi_agent:
         create("docs/agent/MULTI_AGENT.md", render("MULTI_AGENT.md", {}),
                "routing policy and launch prompts")
@@ -1121,11 +1188,19 @@ def cmd_bootstrap(args, env: dict, home: Path) -> int:
         adapters = [] if args.adapters == "none" else [a.strip() for a in args.adapters.split(",")]
         if set(adapters) - {"claude", "gemini"}:
             raise Refused("--adapters accepts claude, gemini or none")
-        actions, notes, info = plan_bootstrap(root, adapters, args.with_multi_agent, home)
+        remote = github_remote(root)
+        tracker = args.tracker
+        if tracker == "auto":
+            tracker = "github" if repo_tracker(root) == "github" or remote else "local"
+        actions, notes, info = plan_bootstrap(root, adapters, args.with_multi_agent, home,
+                                              tracker)
     except Refused as exc:
         print(f"Refused: {exc}")
         return REFUSED
     print(f"Project root: {root}")
+    why = {"auto": f"GitHub remote {remote}" if remote else "no GitHub remote"}
+    print(f"  tasks: {'GitHub issues' if tracker == 'github' else 'docs/agent/tasks/ files'} "
+          f"({why.get(args.tracker, 'from --tracker')}; change with --tracker)")
     print(f"  instruction files: {', '.join(info['instructions']) or 'none'}")
     print(f"  architecture doc: {info['arch'] or 'none'}; ADR dir: {info['adr'] or 'none'}")
     print(f"  build files: {', '.join(info['build']) or 'none'}")
@@ -1158,6 +1233,9 @@ def cmd_new_task(args, env: dict, home: Path) -> int:
         root = project_root(args.path, args.allow_non_git)
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", args.task_id):
             raise Refused("task id must be 1-64 characters: letters, digits, '.', '_' or '-'")
+        if repo_tracker(root) == "github":
+            raise Refused(f"this repo tracks tasks as GitHub issues ({ISSUE_TRACKER_DOC}); "
+                          "create one with 'gh issue create', then 'aw start <number> <agent>'")
         tdir = root / "docs" / "agent" / "tasks" / args.task_id
         if tdir.exists():
             raise Refused(f"{tdir} already exists")
@@ -1339,6 +1417,9 @@ def check_project(root: Path, home: Path) -> list[tuple[str, str]]:
                        if agent_dir / "templates" not in p.parents)
     arch = info["arch"] or "docs/agent/ARCHITECTURE.md"
     multi = (root / "docs/agent/MULTI_AGENT.md").exists()
+    tracker = repo_tracker(root)
+    if tracker == "github" and not (root / TRIAGE_LABELS_DOC).is_file():
+        add("warning", f"missing {TRIAGE_LABELS_DOC} (bootstrap-project creates it)")
     for path in docs:
         text = path.read_text(encoding="utf-8", errors="replace")
         try:
@@ -1350,7 +1431,7 @@ def check_project(root: Path, home: Path) -> list[tuple[str, str]]:
             if bid == "global":
                 add("warning", f"{rel(path)}: contains the global rules block; it belongs in "
                                "user-level files only")
-            expected = (project_block_body(arch, rel(path), multi)
+            expected = (project_block_body(arch, rel(path), multi, tracker)
                         if bid == "project" else None)
             status = block_status(text, bid, expected)
             if status != "current":
@@ -1413,7 +1494,28 @@ def launch_prompts(root: Path | None = None) -> dict[str, str]:
 def check_task_id(task_id: str) -> None:
     if not re.fullmatch(TASK_ID_RE, task_id):
         raise Refused("task id must be 1-64 characters: letters, digits, '.', '_' or '-', "
-                      "starting with a letter or digit")
+                      "starting with a letter or digit, or a GitHub issue number like 42 or #42")
+
+
+def fill_prompt(text: str, task_id: str) -> str:
+    """Fill <ID>, <TASK> (where the task record is) and <REPORT> (where the handoff goes).
+    A number (42 or #42) is a GitHub issue; anything else is a docs/agent/tasks/ directory."""
+    n = issue_number(task_id)
+    if n:
+        values = {"<ID>": f"#{n}", "<TASK>": f"GitHub issue #{n} (`gh issue view {n} --comments`)",
+                  "<REPORT>": f"a `## Handoff` comment on issue #{n}"}
+    else:
+        check_task_id(task_id)
+        values = {"<ID>": task_id, "<TASK>": f"docs/agent/tasks/{task_id}/TASK.md",
+                  "<REPORT>": f"docs/agent/tasks/{task_id}/HANDOFF.md"}
+    for key, val in values.items():
+        text = text.replace(key, val)
+    return text
+
+
+def worktree_name(task_id: str) -> str:
+    n = issue_number(task_id)
+    return f"issue-{n}" if n else task_id
 
 
 def cmd_prompt(args, env: dict, home: Path) -> int:
@@ -1422,8 +1524,7 @@ def cmd_prompt(args, env: dict, home: Path) -> int:
     if args.role not in prompts:
         print(f"Refused: unknown role '{args.role}'; choose from {', '.join(prompts)}")
         return REFUSED
-    check_task_id(args.task_id)
-    print(prompts[args.role].replace("<ID>", args.task_id))
+    print(fill_prompt(prompts[args.role], args.task_id))
     return OK
 
 
@@ -1435,11 +1536,15 @@ START_PROMPT = """Task {id}: {request}
 Use the task-sizing skill to choose the lane before changing code; a Normal or Risky task uses the task ID {id}. Without that skill, follow docs/agent/MULTI_AGENT.md if the repo has it.
 Follow AGENTS.md. You are on branch {branch}. Don't push or merge."""
 
+ISSUE_START_PROMPT = """Task: GitHub issue #{n}. Before anything else, read it with `gh issue view {n} --comments`: the body, its sub-issues and blockers, and the latest `## Handoff` comment.{request}
+Use the task-sizing skill to choose the lane before changing code; the issue is the task record. Without that skill, follow docs/agents/issue-tracker.md.
+Follow AGENTS.md. You are on branch {branch}. Don't push or merge, and show me any issue edit or comment before you post it unless I asked for it."""
+
 GRILL_NOTE = """
-Before sizing or changing code, grill me until we agree on what to build: use the grilling skill if you have it; otherwise interview me in rounds, numbering each question and giving your recommended answer, and wait for my answers before the next round. Then record the decisions in TASK.md (objective, scope, acceptance criteria; anything still open under Notes), or in chat if the task turns out small."""
+Before sizing or changing code, grill me until we agree on what to build: use the grilling skill if you have it; otherwise interview me in rounds, numbering each question and giving your recommended answer, and wait for my answers before the next round. Then record the decisions in the task record (objective, scope, acceptance criteria; anything still open under Notes): TASK.md, or the issue body for a GitHub task, or chat if the task turns out small."""
 
 SWITCH_NOTE = "\nUse the task-handoff skill (Taking over) if you have it."
-REVIEW_NOTE = ("\n<base> is the Base line in TASK.md; for a task without TASK.md, use "
+REVIEW_NOTE = ("\n<base> is the Base recorded in TASK.md or the latest handoff; otherwise use "
                "`git merge-base HEAD <the branch it started from>`.")
 
 
@@ -1471,29 +1576,38 @@ def _launch_opts(args) -> list[str]:
 
 
 def cmd_start(args, env: dict, home: Path) -> int:
-    check_task_id(args.task_id)
+    n = issue_number(args.task_id)
+    if not n:
+        check_task_id(args.task_id)
     here = Path(args.repo).expanduser().resolve()
     common = git(here, "rev-parse", "--path-format=absolute", "--git-common-dir")
     if not common:
         raise Refused(f"{here} is not inside a git repository")
     repo = Path(common).parent  # the main checkout, also when run from a linked worktree
-    branch = args.branch or f"task/{args.task_id}"
+    branch = args.branch or (f"issue/{n}" if n else f"task/{args.task_id}")
     request = " ".join(args.request).strip()
-    if not request:
-        raise Refused("say what the task is, e.g. aw start fix-login codex \"login fails on ...\"")
-    cmd = ["orca", "worktree", "create", "--repo", f"path:{repo}", "--name", args.task_id,
+    if not request and not n:
+        raise Refused("say what the task is, e.g. aw start fix-login codex \"login fails on ...\", "
+                      "or give a GitHub issue number: aw start 42 codex")
+    name = worktree_name(args.task_id)
+    cmd = ["orca", "worktree", "create", "--repo", f"path:{repo}", "--name", name,
            "--branch", branch]
     if args.base:
         cmd += ["--base-branch", args.base]
-    prompt = START_PROMPT.format(id=args.task_id, request=request, branch=branch)
+    if n:
+        prompt = ISSUE_START_PROMPT.format(
+            n=n, branch=branch, request=f"\nAlso from me: {request}" if request else "")
+    else:
+        prompt = START_PROMPT.format(id=args.task_id, request=request, branch=branch)
     if args.grill:
         prompt += GRILL_NOTE
         _note_missing_grilling(args.agent, home, env)
     cmd += ["--agent", args.agent, *_launch_opts(args), "--prompt", prompt]
     rc = _run_orca(cmd, env, args.dry_run)
     if rc == OK:
-        print(f"Next: aw switch {args.task_id} <agent> to hand it over, "
-              f"aw review {args.task_id} <agent> for an independent review.")
+        tid = n or args.task_id
+        print(f"Next: aw switch {tid} <agent> to hand it over, "
+              f"aw review {tid} <agent> for an independent review.")
     return rc
 
 
@@ -1507,17 +1621,16 @@ def _note_missing_grilling(agent: str, home: Path, env: dict) -> None:
 
 
 def _relaunch(args, env: dict, role: str, note: str) -> int:
-    check_task_id(args.task_id)
     root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel") or ".")
-    prompt = launch_prompts(root)[role].replace("<ID>", args.task_id) + note
-    selector = args.worktree or f"name:{args.task_id}"
+    prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
+    selector = args.worktree or f"name:{worktree_name(args.task_id)}"
     cmd = ["orca", "agent", "launch", "--worktree", selector, "--agent", args.agent,
            *_launch_opts(args), "--prompt", prompt]
     return _run_orca(cmd, env, args.dry_run)
 
 
 def cmd_switch(args, env: dict, home: Path) -> int:
-    print("Before switching: the current agent has written HANDOFF.md (task-handoff skill) "
+    print("Before switching: the current agent has written its handoff (task-handoff skill) "
           "and has stopped, so two agents never edit the same worktree.")
     return _relaunch(args, env, "takeover", SWITCH_NOTE)
 
@@ -1532,7 +1645,11 @@ def cmd_review(args, env: dict, home: Path) -> int:
 # `skills` CLI from npm, which downloads the skills from GitHub.
 
 EXTRAS_SOURCE = "mattpocock/skills"
-EXTRAS_DEFAULT = ["grilling", "grill-me"]  # grill-me is the /grill-me shortcut to grilling
+# grill-me is the /grill-me shortcut to grilling. The rest work GitHub issues: to-spec writes a
+# spec issue, to-tickets splits it into blocked-by sub-issues, triage labels issues, implement
+# does one ticket, setup-matt-pocock-skills rewrites docs/agents/ if you switch trackers.
+EXTRAS_DEFAULT = ["grilling", "grill-me", "to-spec", "to-tickets", "triage", "implement",
+                  "setup-matt-pocock-skills"]
 SKILLS_CLI = "skills@1.7.6"  # pinned: the release whose flags this command was checked against
 # skills CLI agent id per skill root: claude-code writes $CLAUDE_CONFIG_DIR/skills or
 # ~/.claude/skills; codex writes ~/.agents/skills, which Codex, Antigravity and Gemini CLI share.
@@ -1644,6 +1761,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "Codex and Antigravity read AGENTS.md directly), claude,gemini, none")
     p.add_argument("--with-multi-agent", action="store_true",
                    help="also add docs/agent/MULTI_AGENT.md")
+    p.add_argument("--tracker", choices=TRACKERS, default="auto",
+                   help="where tasks live: github (issues and sub-issues), local "
+                        "(docs/agent/tasks/ files), auto (default: github when a remote is "
+                        "on github.com)")
     p.add_argument("--allow-non-git", action="store_true")
     p = common(sub.add_parser("new-task", help="create docs/agent/tasks/<ID>/"), False)
     p.add_argument("path")
@@ -1667,16 +1788,17 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--dry-run", action="store_true", help="print the orca command only")
         p.add_argument("--home", help=argparse.SUPPRESS)
         return p
-    p = launch_args(sub.add_parser("start", help="new Orca worktree task/<ID> with an agent "
-                                                 "working on the request"))
-    p.add_argument("request", nargs="+", help="what the task is, in plain words")
+    p = launch_args(sub.add_parser("start", help="new Orca worktree task/<ID> (issue/<n> for a "
+                                                 "GitHub issue number) with an agent on it"))
+    p.add_argument("request", nargs="*", help="what the task is, in plain words (optional "
+                                              "for an issue number)")
     p.add_argument("--repo", default=".", help="the repository (default: current directory)")
     p.add_argument("--base", help="base branch or ref (default: the repo's base ref in Orca)")
-    p.add_argument("--branch", help="branch name (default: task/<ID>)")
+    p.add_argument("--branch", help="branch name (default: task/<ID>, or issue/<n>)")
     p.add_argument("--grill", action="store_true",
                    help="the agent interviews you (grilling skill) before sizing or coding")
     p = common(sub.add_parser("install-extras", help="add third-party skills the workflow "
-                                                     "uses (default: grilling, grill-me)"))
+                                                     "uses (default: grilling and the GitHub issue skills)"))
     p.add_argument("--skill", action="append",
                    help=f"skill name from {EXTRAS_SOURCE}; repeatable "
                         f"(default: {', '.join(EXTRAS_DEFAULT)})")
@@ -1685,7 +1807,8 @@ def build_parser() -> argparse.ArgumentParser:
     for name, hlp in (("switch", "hand the task's worktree to another agent (takeover)"),
                       ("review", "launch an independent reviewer in the task's worktree")):
         p = launch_args(sub.add_parser(name, help=hlp))
-        p.add_argument("--worktree", help="orca worktree selector (default: name:<ID>)")
+        p.add_argument("--worktree", help="orca worktree selector (default: name:<ID>, or "
+                                          "name:issue-<n>)")
     return ap
 
 

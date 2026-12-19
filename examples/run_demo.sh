@@ -56,6 +56,17 @@ run install-extras --home "$H" --targets claude,codex   # dry run: optional gril
 (cd "$T/new-repo" && $GIT add -A && $GIT commit -qm bootstrap && git switch -qc feat/T-1)
 run new-task "$T/new-repo" T-1 --home "$H" --apply
 
+echo; echo "### Repository on GitHub: tasks are issues, split into blocked-by sub-issues"
+mkdir "$T/gh-repo" && git -C "$T/gh-repo" init -q -b main
+git -C "$T/gh-repo" remote add origin git@github.com:example/gh-repo.git
+run bootstrap-project "$T/gh-repo" --home "$H" --apply
+run check-project "$T/gh-repo" --home "$H"
+echo; echo "--- Workflow and Agent skills sections of the new AGENTS.md ---"
+sed -n '/^## Workflow/,$p' "$T/gh-repo/AGENTS.md"
+run new-task "$T/gh-repo" T-2 --home "$H"   # refused: this repo uses issues
+(cd "$T/gh-repo" && run start 42 codex --dry-run)
+(cd "$T/gh-repo" && run prompt takeover 42)
+
 echo; echo "### Established repository (CLAUDE.md only, existing architecture doc, Makefile, CI)"
 R="$T/existing-repo"
 mkdir -p "$R/docs/adr" "$R/.github/workflows" && git -C "$R" init -q -b main

@@ -5,8 +5,8 @@ A small, provider-neutral workflow toolkit for coding agents (Claude Code, Codex
 It does three things:
 
 1. **Global rules.** It puts one short set of rules ([global/AGENT_RULES.md](global/AGENT_RULES.md)) into each CLI's user-level instruction file as an identical *managed block*. There are no imports or symlinks, so the three CLIs can't drift apart.
-2. **Skills.** It installs two agent-invoked skills ([skills/](skills/)) into each CLI's user-level skill directory. `task-sizing` lets the agent decide whether a task needs a task file or a second agent; `task-handoff` writes and reads handoffs. See [Skills](#skills).
-3. **Project docs.** It proposes a canonical `AGENTS.md`, thin adapters for the other CLIs, and a few small docs (`docs/agent/`) for task specs, handoffs, project state, architecture and review. These travel with the repository.
+2. **Skills.** It installs two agent-invoked skills ([skills/](skills/)) into each CLI's user-level skill directory. `task-sizing` lets the agent decide whether a task needs a task record or a second agent; `task-handoff` writes and reads handoffs. See [Skills](#skills).
+3. **Project docs.** It proposes a canonical `AGENTS.md`, thin adapters for the other CLIs, and a few small docs (`docs/agent/`) for project state, architecture and review. It also sets up where tasks live: **GitHub issues** when the repo has a GitHub remote (a task is an issue; a big feature is a spec issue split into small sub-issues with blocked-by links, the way [mattpocock/skills](https://github.com/mattpocock/skills) does it), or `docs/agent/tasks/` files otherwise. See [Tasks on GitHub](#tasks-on-github).
 
 Global files hold behavior that applies everywhere. Project knowledge (commands, conventions, architecture) lives only in each repo.
 
@@ -14,7 +14,8 @@ Global files hold behavior that applies everywhere. Project knowledge (commands,
 ```
 global/AGENT_RULES.md       canonical global rules (the only source of the global block)
 skills/                     task-sizing and task-handoff (SKILL.md each), installed by install-global
-templates/                  AGENTS, PROJECT_STATE, ARCHITECTURE, TASK, HANDOFF, REVIEW_CHECKLIST, MULTI_AGENT
+templates/                  AGENTS, PROJECT_STATE, ARCHITECTURE, TASK, HANDOFF, REVIEW_CHECKLIST, MULTI_AGENT,
+                            issue-tracker-github, triage-labels
 scripts/workflow.py         the CLI (Python 3.9+, standard library only)
 tests/test_workflow.py      unit tests (temp dirs and a fake HOME only)
 examples/run_demo.sh        runs every command against throwaway fixtures
@@ -32,14 +33,14 @@ W="python3 /path/to/agent-workflow-toolkit/scripts/workflow.py"   # adjust to wh
 | `$W check-global` | never | For each target and skill: current / stale / missing / modified / error |
 | `$W uninstall-global [--apply]` | only with `--apply` | Remove only the managed block and the skill files it installed; back up first |
 | `$W backups` / `$W restore ID [--apply]` | only with `--apply` | List backups or restore one |
-| `$W bootstrap-project PATH [--apply]` | only with `--apply` | Propose project instruction files and docs, additive only |
-| `$W new-task PATH TASK-ID [--apply]` | only with `--apply` | Create `docs/agent/tasks/<ID>/TASK.md` and `HANDOFF.md` |
+| `$W bootstrap-project PATH [--apply]` | only with `--apply` | Propose project instruction files and docs, additive only; picks GitHub issues or local task files |
+| `$W new-task PATH TASK-ID [--apply]` | only with `--apply` | Local tracker only: create `docs/agent/tasks/<ID>/TASK.md` and `HANDOFF.md` |
 | `$W check-project PATH` | never | Check imports, links, managed blocks, duplicate loading, expected docs and placeholders |
-| `$W prompt ROLE TASK-ID` | never | Print the planner / implementer / reviewer / takeover launch prompt for a task |
-| `$W start TASK-ID AGENT "request"` | runs one `orca worktree create` | New Orca worktree on branch `task/<ID>` with the agent working on the request; `--grill` makes it interview you first |
+| `$W prompt ROLE TASK-ID` | never | Print the planner / implementer / reviewer / takeover launch prompt for a task (`42` or `#42` means GitHub issue 42) |
+| `$W start TASK-ID AGENT "request"` | runs one `orca worktree create` | New Orca worktree on branch `task/<ID>` with the agent working on the request; for an issue number, branch `issue/<n>`, worktree `issue-<n>`, and the request is optional; `--grill` makes it interview you first |
 | `$W switch TASK-ID AGENT` | runs one `orca agent launch` | Hand the task's worktree to another agent with the takeover prompt |
 | `$W review TASK-ID AGENT` | runs one `orca agent launch` | Launch an independent reviewer in the task's worktree |
-| `$W install-extras [--apply]` | only with `--apply`, through `npx skills add` | Download the optional third-party skills the workflow uses (default `grilling` and `grill-me`) where they are missing |
+| `$W install-extras [--apply]` | only with `--apply`, through `npx skills add` | Download the optional third-party skills the workflow uses (default `grilling`, `grill-me` and the GitHub issue skills `to-spec`, `to-tickets`, `triage`, `implement`, `setup-matt-pocock-skills`) where they are missing |
 
 Exit codes: `0` = clean or done, `1` = findings or pending changes, `2` = refused.
 
@@ -50,8 +51,8 @@ Useful flags:
 - `--gemini-file PATH`
 - `--follow-symlinks`
 - `--force-modified`
-- bootstrap only: `--adapters claude` (default) `|claude,gemini|none`, `--with-multi-agent`, `--allow-non-git`
-- start, switch, review: `--dry-run` (print the `orca` command only), `--model ID --effort LEVEL`; start also `--grill`, `--base REF` (default: the repo's base ref in Orca), `--branch`, `--repo`; switch and review also `--worktree SELECTOR` (default `name:<ID>`)
+- bootstrap only: `--adapters claude` (default) `|claude,gemini|none`, `--with-multi-agent`, `--tracker auto|github|local` (default `auto`: GitHub when a remote is on github.com), `--allow-non-git`
+- start, switch, review: `--dry-run` (print the `orca` command only), `--model ID --effort LEVEL`; start also `--grill`, `--base REF` (default: the repo's base ref in Orca), `--branch`, `--repo`; switch and review also `--worktree SELECTOR` (default `name:<ID>`, or `name:issue-<n>`)
 - install-extras: `--skill NAME` (repeatable; any skill from `mattpocock/skills`), `--targets`
 
 ## Daily use
@@ -69,9 +70,10 @@ aw start  T-42 codex "login fails when the session expires"   # new worktree tas
 aw switch T-42 claude                                          # hand the task to another agent
 aw review T-42 antigravity                                     # independent review, same worktree
 ```
-- `start` opens one Orca worktree on branch `task/<ID>` and gives the agent your request. The agent's `task-sizing` skill picks the lane: small tasks are just done; normal and risky ones get `docs/agent/tasks/<ID>/TASK.md`.
+- `start` opens one Orca worktree on branch `task/<ID>` and gives the agent your request. The agent's `task-sizing` skill picks the lane: small tasks are just done; normal and risky ones get a task record (an issue, or `docs/agent/tasks/<ID>/TASK.md`).
+- In a GitHub repo, give an issue number instead: `aw start 42 codex` opens worktree `issue-42` on branch `issue/42`, and the agent starts by reading the issue and its latest `## Handoff` comment. `aw switch 42 claude` and `aw review 42 codex` work the same way.
 - Add `--grill` when the request is still fuzzy: `aw start T-43 claude "rework billing exports" --grill`. Before sizing or coding, the agent interviews you in rounds (the `grilling` skill: numbered questions, each with its recommended answer) until you agree, then writes the decisions into `TASK.md`. Without the skill it runs the same kind of interview from the prompt; `start` tells you when the skill is missing on this host. Leave it off for routine tasks: an interview takes several rounds.
-- Before `switch`, ask the current agent to "write the handoff" (the `task-handoff` skill), let it finish and close it. The new agent reads `TASK.md` and `HANDOFF.md`, not the old chat.
+- Before `switch`, ask the current agent to "write the handoff" (the `task-handoff` skill), let it finish and close it. The new agent reads the task record and its handoff (`TASK.md` and `HANDOFF.md`, or the issue and its `## Handoff` comment), not the old chat.
 - Use `review` for risky tasks, or whenever the agent proposes one. A different provider from the implementer is best.
 - Add `--dry-run` to see the `orca` command without running it. Each command is one documented `orca worktree create` or `orca agent launch`; the toolkit launches nothing on its own.
 - One-time per repo: point Orca's base ref at your integration branch, so tasks start from it: `orca repo set-base-ref --repo path:<repo> --ref <branch>`. Or pass `--base` to `start`.
@@ -79,9 +81,9 @@ aw review T-42 antigravity                                     # independent rev
 **What the skill does in each lane** (also what you do by hand without Orca):
 | Lane | When | What happens |
 |---|---|---|
-| Small | Fix, rename, docs, small obvious feature (most tasks) | One agent does it and runs the checks. No task file, no handoff. |
-| Normal | Spans sessions or may change hands | `TASK.md` and `HANDOFF.md` in `docs/agent/tasks/<ID>/`. Check the objective, scope and acceptance criteria the agent shows you: they matter most. |
-| Risky | Security, data, concurrency, architecture | As Normal, plus a plan before code and a **proposed** planner or reviewer; it starts only if you say yes (`aw review <ID> <agent>`). When the requirements are unclear, the agent grills you before writing the plan. |
+| Small | Fix, rename, docs, small obvious feature (most tasks) | One agent does it and runs the checks. No task record, no handoff. |
+| Normal | Spans sessions or may change hands | GitHub: one issue, claimed with an assignee, branch `issue/<n>`, handoffs as `## Handoff` comments. Local: `TASK.md` and `HANDOFF.md` in `docs/agent/tasks/<ID>/`. Check the objective, scope and acceptance criteria the agent shows you: they matter most. |
+| Risky | Security, data, concurrency, architecture | As Normal, plus a plan before code and a **proposed** planner or reviewer; it starts only if you say yes (`aw review <ID> <agent>`). On GitHub the plan is a spec issue split into ticket sub-issues with blocked-by links, which you approve before they are published. When the requirements are unclear, the agent grills you before writing the plan. |
 
 Start a fresh session for each unrelated task.
 
@@ -94,6 +96,29 @@ Start a fresh session for each unrelated task.
 - Default to one agent. Add a planner or reviewer only when you can name the risk it guards against.
 - Use one task per worktree and branch. Run agents in parallel only on tasks that touch different files.
 - If an agent fails the same way twice, stop. Sharpen `TASK.md` or try another provider rather than retrying.
+
+## Tasks on GitHub
+When `bootstrap-project` finds a remote on github.com (or you pass `--tracker github`), tasks live in the repo's GitHub issues instead of `docs/agent/tasks/`:
+
+| Thing | On GitHub |
+|---|---|
+| Task | One issue: objective, scope, acceptance criteria as a checklist, validation commands |
+| Big feature | A spec issue; its tickets are **sub-issues**, each a thin vertical slice that fits one fresh session |
+| Order | Native **blocked-by** links. The frontier is every open ticket whose blockers are closed and that has no assignee |
+| Owner | The assignee (`gh issue edit <n> --add-assignee @me`) |
+| Handoff | A comment that starts with `## Handoff`, with the HANDOFF fields; the newest one is current |
+| Branch | `issue/<n>`; the PR says `Closes #<n>` |
+| Triage | Labels `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix` |
+
+Bootstrap writes `docs/agents/issue-tracker.md` (the `gh` commands, including sub-issues and blocked-by) and `docs/agents/triage-labels.md`, and an `## Agent skills` section in the managed block. Those are the paths Matt Pocock's skills read, so after `aw install-extras --apply` you can also use them directly:
+- `/to-spec`: turn the conversation into a spec issue.
+- `/to-tickets #<spec>`: split it into tracer-bullet sub-issues with blocked-by links. You approve the breakdown first.
+- `/triage`: walk unlabeled issues to `ready-for-agent` and the other states.
+- `/implement #<n>`: do one ticket (it uses the `tdd` and `code-review` skills when they are installed).
+
+Then `aw start <n> <agent>` on any frontier ticket, one worktree each. Bootstrap makes no network calls, so create the labels once yourself: `gh label create ready-for-agent --force`, and the same for the others. The sub-issue and blocked-by flags need `gh` 2.94 or later; `issue-tracker.md` lists the `gh api` fallback for older versions.
+
+Repos without a GitHub remote keep the file-based tasks. Moving an existing repo over is safe: rerun `bootstrap-project`. Existing `docs/agent/tasks/` stay, and bootstrap tells you about any line in your AGENTS.md that still points there.
 
 ## Global install: preview, apply, verify, revert
 Global files belong to one machine. On every host that runs agents (your laptop, each remote Orca worker, CI runners if you want them there), clone this repo and run the commands there. Each host is verified separately.
@@ -142,8 +167,8 @@ Two model-invoked skills in [skills/](skills/), written in the cross-tool Agent 
 
 | Skill | Fires when | What the agent does |
 |---|---|---|
-| [`task-sizing`](skills/task-sizing/SKILL.md) | A request to change code; the task grows; an approach fails twice | Picks small / normal / risky from risk, span and whether "done" fits in one line. Normal: creates `docs/agent/tasks/<ID>/TASK.md` and `HANDOFF.md` from the repo's templates and fills them. Risky: also writes the plan first and proposes a planner or reviewer, ideally another provider, with the exact `orca agent launch …` command or prompt. **It never launches a second agent without your yes.** |
-| [`task-handoff`](skills/task-handoff/SKILL.md) | Stopping, switching agent or session, clearing context, taking over | Writes `HANDOFF.md` from git facts (not memory), or takes a task over: checks out the recorded HEAD, reruns the listed checks, continues from Pending actions. |
+| [`task-sizing`](skills/task-sizing/SKILL.md) | A request to change code; the task grows; an approach fails twice | Picks small / normal / risky from risk, span and whether "done" fits in one line. Normal: one GitHub issue (drafted and shown to you before it is published), or `docs/agent/tasks/<ID>/TASK.md` and `HANDOFF.md` from the repo's templates. Risky on GitHub: a spec issue split into blocked-by sub-issues. Risky: also writes the plan first and proposes a planner or reviewer, ideally another provider, with the exact `orca agent launch …` command or prompt. **It never launches a second agent without your yes.** |
+| [`task-handoff`](skills/task-handoff/SKILL.md) | Stopping, switching agent or session, clearing context, taking over | Writes the handoff from git facts (not memory), as a `## Handoff` issue comment or `HANDOFF.md`, or takes a task over: checks out the recorded HEAD, reruns the listed checks, continues from Pending actions. |
 
 The global rules carry one line pointing at each skill, so the agent reaches for them even when the description alone wouldn't fire.
 
@@ -161,7 +186,7 @@ Each installed skill directory gets a `.agent-workflow.json` marker recording th
 - Uninstall deletes only the files in the marker. The backup and `restore` work as for the rules block.
 
 ### Optional third-party skills
-`start --grill` and the Risky lane use the `grilling` skill from [mattpocock/skills](https://github.com/mattpocock/skills) when it is installed; `grill-me` is its `/grill-me` shortcut. The toolkit doesn't ship them. To add the ones a skill directory lacks:
+`start --grill` and the Risky lane use the `grilling` skill from [mattpocock/skills](https://github.com/mattpocock/skills) when it is installed; `grill-me` is its `/grill-me` shortcut. In GitHub repos the Risky lane also uses `to-spec` and `to-tickets`, and `triage`, `implement` and `setup-matt-pocock-skills` are there for you to call. The toolkit doesn't ship them; without them the skills follow `docs/agents/issue-tracker.md` directly. To add the ones a skill directory lacks:
 ```sh
 aw install-extras            # dry run: shows what is missing and the exact command
 aw install-extras --apply    # runs it
@@ -220,9 +245,10 @@ $W bootstrap-project .            # read the notes: they describe what exists an
 | `AGENTS.md` | Conventions or validation commands change |
 | `docs/agent/PROJECT_STATE.md` | A milestone lands (not per task, so it is not a hot shared file) |
 | `docs/agent/ARCHITECTURE.md` | Components, invariants or decisions change (one line per decision, linking the ADR or PR) |
-| `docs/agent/tasks/<ID>/TASK.md`, `HANDOFF.md` | Per task, on the task's branch (`new-task` fills in the base commit and branch) |
+| `docs/agent/tasks/<ID>/TASK.md`, `HANDOFF.md` | Local tracker: per task, on the task's branch (`new-task` fills in the base commit and branch) |
+| `docs/agents/issue-tracker.md`, `triage-labels.md` | GitHub tracker: when your issue conventions or label names change |
 | `docs/agent/REVIEW_CHECKLIST.md` | Rarely |
-| `docs/agent/templates/` | Blank TASK and HANDOFF forms, so collaborators don't need this toolkit |
+| `docs/agent/templates/` | Local tracker: blank TASK and HANDOFF forms, so collaborators don't need this toolkit |
 
 `--with-multi-agent` also copies [templates/MULTI_AGENT.md](templates/MULTI_AGENT.md) into the repo. Add it only if the project uses several agents.
 
@@ -233,7 +259,7 @@ $W bootstrap-project .            # read the notes: they describe what exists an
 - four short launch prompts: planner, implementer, reviewer, takeover
 - the measurement method
 
-Every prompt points to `docs/agent/tasks/<ID>/TASK.md` and reports in the one HANDOFF format.
+Every prompt points to the task record (`<TASK>`: the issue or `TASK.md`) and reports in the one HANDOFF format (`<REPORT>`: an issue comment or `HANDOFF.md`); `aw prompt` fills both from the task ID.
 
 ### Using it from Orca (Antigravity included)
 Orca already knows Antigravity: `orca agent installed` lists it with the ID `antigravity`, next to `claude` and `codex`. Nothing in Orca needs configuring. The global rules reach every agent Orca starts on this machine because each CLI loads its user-level file, and the project rules travel with each worktree.
@@ -255,11 +281,12 @@ The toolkit calls no model, paid API or MCP. Only `start`, `switch` and `review`
 
 ## Tests and demo
 ```sh
-python3 -m unittest discover -s tests -v   # 67 tests, temp dirs + fake HOME, never your real config
+python3 -m unittest discover -s tests -v   # 84 tests, temp dirs + fake HOME, never your real config
 sh examples/run_demo.sh                    # every command on throwaway fixtures
 ```
 
 ## Known limitations
+- **The GitHub flow was not run against a real repository.** Tests cover detection, bootstrap, prompts and the `orca` commands; no issue was created. The `gh` flags in `issue-tracker.md` (`--parent`, `--blocked-by`, `--add-sub-issue`, `--add-blocked-by`) were checked against `gh` 2.102 help output only. A bare number (`42`, `#42`) is now always read as an issue, so it can no longer be a local task ID.
 - **Skill discovery paths:** Claude Code's `~/.claude/skills/` and Antigravity's `~/.agents/skills/` (agy 1.6.0 changelog) were checked on the authoring host. Codex reading `~/.agents/skills/` follows its docs (older Codex versions read `~/.codex/skills/`); Gemini CLI is unverified. Check with `/skills`.
 - **`install-extras` was tested against a fake `npx`.** Its flags come from the `skills` 1.7.6 docs, and the user-level paths it writes match a real install on the authoring host. The downloaded skills follow `mattpocock/skills`' default branch, so a later version can change what `--grill` does; check `aw install-extras` output and the skill before relying on it.
 - **Sizing is the agent's judgment.** The skill gives it signals and tells it to go one lane up when unsure, but it can still misjudge. Say "treat this as risky" (or "small") to override.

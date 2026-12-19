@@ -2,11 +2,11 @@
 
 $ workflow.py plan-global --home <tmp>/home --targets claude,codex,antigravity,gemini
 [claude] <tmp>/home/.claude/CLAUDE.md
-  action: append managed block (58 lines); existing text is left untouched
+  action: append managed block (59 lines); existing text is left untouched
 [codex] <tmp>/home/.codex/AGENTS.md
-  action: create file containing the managed block (58 lines)
+  action: create file containing the managed block (59 lines)
 [antigravity] <tmp>/home/.gemini/GEMINI.md
-  action: create file containing the managed block (58 lines)
+  action: create file containing the managed block (59 lines)
 note: gemini: same file as antigravity, handled once
 [skills: claude] <tmp>/home/.claude/skills
   task-handoff: install (1 file)
@@ -21,9 +21,9 @@ Dry run: nothing written. Rerun with --apply to install (3 file(s) and 4 skill(s
 
 $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply
 [claude] <tmp>/home/.claude/CLAUDE.md
-  action: append managed block (58 lines); existing text is left untouched
+  action: append managed block (59 lines); existing text is left untouched
 [codex] <tmp>/home/.codex/AGENTS.md
-  action: create file containing the managed block (58 lines)
+  action: create file containing the managed block (59 lines)
 [skills: claude] <tmp>/home/.claude/skills
   task-handoff: install (1 file)
   task-sizing: install (1 file)
@@ -31,8 +31,8 @@ $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply
   task-handoff: install (1 file)
   task-sizing: install (1 file)
 
-Applied to 2 file(s) and 4 skill(s). Backup id: 20261218T181336Z
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261218T181336Z --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261219T155912Z
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261219T155912Z --apply
 [exit 0]
 
 $ workflow.py check-global --home <tmp>/home --targets claude,codex
@@ -46,7 +46,7 @@ $ workflow.py check-global --home <tmp>/home --targets claude,codex
 # My personal preferences
 Use British spelling.
 
-<!-- BEGIN agent-workflow:global v=1.0.0 sha256=025bff15016b (managed by agent-workflow; edit global/AGENT_RULES.md in the toolkit and reinstall) -->
+<!-- BEGIN agent-workflow:global v=1.0.0 sha256=4f775da65b09 (managed by agent-workflow; edit global/AGENT_RULES.md in the toolkit and reinstall) -->
 # Global agent rules
 
 
@@ -107,8 +107,8 @@ $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply --
   task-handoff: no change (already current)
   task-sizing: update in place (1 file changed)
 
-Applied to 1 skill(s). Backup id: 20261218T181336Z-1
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261218T181336Z-1 --apply
+Applied to 1 skill(s). Backup id: 20261219T155913Z
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261219T155913Z --apply
 [exit 0]
 
 ### Precedence problem: a Codex override file hides AGENTS.md
@@ -132,20 +132,20 @@ $ workflow.py uninstall-global --home <tmp>/home --targets claude,codex --apply
   task-handoff: remove the files agent-workflow installed
   task-sizing: remove the files agent-workflow installed
 
-Applied to 2 file(s) and 4 skill(s). Backup id: 20261218T181336Z-2
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261218T181336Z-2 --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261219T155913Z-1
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261219T155913Z-1 --apply
 [exit 0]
 --- CLAUDE.md after uninstall ---
 # My personal preferences
 Use British spelling.
 
 $ workflow.py backups --home <tmp>/home
-20261218T181336Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
-20261218T181336Z-1  install-global  <tmp>/home/.agents/skills/task-sizing/SKILL.md
-20261218T181336Z-2  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
+20261219T155912Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
+20261219T155913Z  install-global  <tmp>/home/.agents/skills/task-sizing/SKILL.md
+20261219T155913Z-1  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
 [exit 0]
 
-$ workflow.py restore 20261218T181336Z-2 --home <tmp>/home --apply
+$ workflow.py restore 20261219T155913Z-1 --home <tmp>/home --apply
 <tmp>/home/.claude/CLAUDE.md: restore previous content
 <tmp>/home/.codex/AGENTS.md: restore previous content
 <tmp>/home/.claude/skills/task-handoff/SKILL.md: restore previous content
@@ -157,18 +157,19 @@ $ workflow.py restore 20261218T181336Z-2 --home <tmp>/home --apply
 <tmp>/home/.agents/skills/task-sizing/SKILL.md: restore previous content
 <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json: restore previous content
 
-Restored. The state before this restore is saved as backup 20261218T181336Z-3.
+Restored. The state before this restore is saved as backup 20261219T155913Z-2.
 [exit 0]
 --- CLAUDE.md after restore (first 4 lines) ---
 # My personal preferences
 Use British spelling.
 
-<!-- BEGIN agent-workflow:global v=1.0.0 sha256=025bff15016b (managed by agent-workflow; edit global/AGENT_RULES.md in the toolkit and reinstall) -->
+<!-- BEGIN agent-workflow:global v=1.0.0 sha256=4f775da65b09 (managed by agent-workflow; edit global/AGENT_RULES.md in the toolkit and reinstall) -->
 
 ### New repository
 
 $ workflow.py bootstrap-project <tmp>/new-repo --home <tmp>/home
 Project root: <tmp>/new-repo
+  tasks: docs/agent/tasks/ files (no GitHub remote; change with --tracker)
   instruction files: none
   architecture doc: none; ADR dir: none
   build files: none
@@ -188,6 +189,7 @@ Dry run: nothing written. Rerun with --apply to write these files.
 
 $ workflow.py bootstrap-project <tmp>/new-repo --home <tmp>/home --apply
 Project root: <tmp>/new-repo
+  tasks: docs/agent/tasks/ files (no GitHub remote; change with --tracker)
   instruction files: none
   architecture doc: none; ADR dir: none
   build files: none
@@ -214,16 +216,16 @@ Project root: <tmp>/new-repo
 [exit 1]
 
 $ workflow.py prompt implementer T-1
-Implement task T-1 on its branch. Read AGENTS.md and docs/agent/tasks/T-1/TASK.md; load other context only as needed.
+Implement task T-1 on its branch. Read AGENTS.md and the task record, docs/agent/tasks/T-1/TASK.md; load other context only as needed.
 Make the minimal change that meets the acceptance criteria, with tests. Run the validation commands from AGENTS.md.
 Stop and ask if blocked or if scope must grow. Report with docs/agent/tasks/T-1/HANDOFF.md.
 [exit 0]
 
 $ workflow.py install-extras --home <tmp>/home --targets claude,codex
-  <tmp>/home/.claude/skills [claude]: missing grilling, grill-me
-  <tmp>/home/.agents/skills [codex]: missing grilling, grill-me
-$ npx --yes skills@1.7.6 add mattpocock/skills --global --yes --agent claude-code --skill grilling --skill grill-me
-$ npx --yes skills@1.7.6 add mattpocock/skills --global --yes --agent codex --skill grilling --skill grill-me
+  <tmp>/home/.claude/skills [claude]: missing grilling, grill-me, to-spec, to-tickets, triage, implement, setup-matt-pocock-skills
+  <tmp>/home/.agents/skills [codex]: missing grilling, grill-me, to-spec, to-tickets, triage, implement, setup-matt-pocock-skills
+$ npx --yes skills@1.7.6 add mattpocock/skills --global --yes --agent claude-code --skill grilling --skill grill-me --skill to-spec --skill to-tickets --skill triage --skill implement --skill setup-matt-pocock-skills
+$ npx --yes skills@1.7.6 add mattpocock/skills --global --yes --agent codex --skill grilling --skill grill-me --skill to-spec --skill to-tickets --skill triage --skill implement --skill setup-matt-pocock-skills
 
 Dry run: nothing downloaded. --apply runs the command(s) above: npx fetches skills@1.7.6 from npm, which downloads the skills from github.com/mattpocock/skills.
 [exit 1]
@@ -231,15 +233,80 @@ Dry run: nothing downloaded. --apply runs the command(s) above: npx fetches skil
 $ workflow.py new-task <tmp>/new-repo T-1 --home <tmp>/home --apply
   create docs/agent/tasks/T-1/TASK.md
   create docs/agent/tasks/T-1/HANDOFF.md
-  base 38067d5, branch feat/T-1
+  base 2c4ca30, branch feat/T-1
 
 Created. Commit these files on the task's branch.
+[exit 0]
+
+### Repository on GitHub: tasks are issues, split into blocked-by sub-issues
+
+$ workflow.py bootstrap-project <tmp>/gh-repo --home <tmp>/home --apply
+Project root: <tmp>/gh-repo
+  tasks: GitHub issues (GitHub remote git@github.com:example/gh-repo.git; change with --tracker)
+  instruction files: none
+  architecture doc: none; ADR dir: none
+  build files: none
+  CI: none
+
+Planned changes:
+  create         AGENTS.md  (canonical instructions)
+  create         CLAUDE.md  (Claude Code adapter that imports AGENTS.md)
+  create         docs/agent/PROJECT_STATE.md  (milestone-level state)
+  create         docs/agent/ARCHITECTURE.md  (architecture overview)
+  create         docs/agent/REVIEW_CHECKLIST.md  (review checklist)
+  create         docs/agents/issue-tracker.md  (how agents create, split, block and hand off GitHub issues)
+  create         docs/agents/triage-labels.md  (triage label vocabulary)
+note: GitHub labels: bootstrap makes no network calls. Create the labels in docs/agents/triage-labels.md once, e.g. gh label create ready-for-agent --force
+
+Wrote 7 file(s). Review with 'git status' and 'git diff', fill in the TODO(agent-workflow) items, then run check-project.
+[exit 0]
+
+$ workflow.py check-project <tmp>/gh-repo --home <tmp>/home
+Project root: <tmp>/gh-repo
+  warning AGENTS.md: 8 TODO(agent-workflow) placeholder(s) to fill in
+  warning docs/agent/ARCHITECTURE.md: 5 TODO(agent-workflow) placeholder(s) to fill in
+  warning docs/agent/PROJECT_STATE.md: 5 TODO(agent-workflow) placeholder(s) to fill in
+0 error(s), 3 warning(s), 0 info
+[exit 1]
+
+--- Workflow and Agent skills sections of the new AGENTS.md ---
+## Workflow
+- Tasks: GitHub issues on this repo, one branch `issue/<n>` per issue. Work too big for one session is a spec issue whose tickets are sub-issues, ordered by blocked-by links. Handoffs are `## Handoff` comments on the issue.
+- Reviews: [docs/agent/REVIEW_CHECKLIST.md](docs/agent/REVIEW_CHECKLIST.md)
+
+## Agent skills
+
+### Issue tracker
+
+GitHub issues, through the `gh` CLI. See [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md).
+
+### Triage labels
+
+The five default roles, each label named after its role. See [docs/agents/triage-labels.md](docs/agents/triage-labels.md).
+
+$ workflow.py new-task <tmp>/gh-repo T-2 --home <tmp>/home
+Refused: this repo tracks tasks as GitHub issues (docs/agents/issue-tracker.md); create one with 'gh issue create', then 'aw start <number> <agent>'
+[exit 2]
+
+$ workflow.py start 42 codex --dry-run
+$ orca worktree create --repo path:<tmp>/gh-repo --name issue-42 --branch issue/42 --agent codex --prompt 'Task: GitHub issue #42. Before anything else, read it with `gh issue view 42 --comments`: the body, its sub-issues and blockers, and the latest `## Handoff` comment.
+Use the task-sizing skill to choose the lane before changing code; the issue is the task record. Without that skill, follow docs/agents/issue-tracker.md.
+Follow AGENTS.md. You are on branch issue/42. Don'"'"'t push or merge, and show me any issue edit or comment before you post it unless I asked for it.'
+Dry run: nothing launched.
+Next: aw switch 42 <agent> to hand it over, aw review 42 <agent> for an independent review.
+[exit 0]
+
+$ workflow.py prompt takeover 42
+Take over task #42. Read the task record, GitHub issue #42 (`gh issue view 42 --comments`), and its latest handoff, and check out the branch at the HEAD recorded there.
+Confirm the state with `git status` and the listed checks before you continue. Don't redo finished work.
+Continue from the pending actions. Report with a `## Handoff` comment on issue #42.
 [exit 0]
 
 ### Established repository (CLAUDE.md only, existing architecture doc, Makefile, CI)
 
 $ workflow.py bootstrap-project <tmp>/existing-repo --home <tmp>/home
 Project root: <tmp>/existing-repo
+  tasks: docs/agent/tasks/ files (no GitHub remote; change with --tracker)
   instruction files: CLAUDE.md
   architecture doc: docs/ARCHITECTURE.md; ADR dir: docs/adr
   build files: pom.xml, Makefile
@@ -263,6 +330,7 @@ Dry run: nothing written. Rerun with --apply to write these files.
 
 $ workflow.py bootstrap-project <tmp>/existing-repo --home <tmp>/home --apply
 Project root: <tmp>/existing-repo
+  tasks: docs/agent/tasks/ files (no GitHub remote; change with --tracker)
   instruction files: AGENTS.md, CLAUDE.md
   architecture doc: docs/ARCHITECTURE.md; ADR dir: docs/adr
   build files: pom.xml, Makefile

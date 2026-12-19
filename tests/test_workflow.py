@@ -462,6 +462,89 @@ class ProjectTests(Base):
         self.assertEqual(errors, [])
 
 
+class GitHubTrackerTests(ProjectTests):
+    def gh_repo(self, url="git@github.com:me/app.git"):
+        root = self.repo()
+        git(root, "remote", "add", "origin", url)
+        return root
+
+    def test_github_remote_detection(self):
+        for url in ("git@github.com:me/app.git", "https://github.com/me/app",
+                    "git@legacy.github.com:me/app.git", "ssh://git@github.com/me/app.git"):
+            root = self.tmp / "r"
+            root.mkdir()
+            git(root, "init", "-q")
+            git(root, "remote", "add", "origin", url)
+            self.assertEqual(wf.github_remote(root), url)
+            shutil.rmtree(root)
+        root = self.repo()
+        self.assertIsNone(wf.github_remote(root))
+        git(root, "remote", "add", "origin", "git@gitlab.com:me/notgithub.com.git")
+        self.assertIsNone(wf.github_remote(root))
+
+    def test_bootstrap_with_github_remote_tracks_issues(self):
+        root = self.gh_repo()
+        code, out = self.cli("bootstrap-project", str(root))
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("tasks: GitHub issues (GitHub remote git@github.com:me/app.git", out)
+        self.assertIn("gh label create", out)
+        code, out = self.cli("bootstrap-project", str(root), "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertTrue((root / wf.ISSUE_TRACKER_DOC).is_file())
+        self.assertTrue((root / wf.TRIAGE_LABELS_DOC).is_file())
+        self.assertFalse((root / "docs/agent/templates").exists())
+        agents = (root / "AGENTS.md").read_text()
+        self.assertIn("- Tasks: GitHub issues on this repo", agents)
+        self.assertIn("## Agent skills", agents)
+        self.assertIn(f"See [{wf.ISSUE_TRACKER_DOC}]({wf.ISSUE_TRACKER_DOC}).", agents)
+        self.assertNotIn("docs/agent/tasks", agents)
+        self.assertNotIn("{{", agents)
+        self.assertEqual(wf.repo_tracker(root), "github")
+        findings = wf.check_project(root, self.home)
+        self.assertEqual([f for f in findings if f[0] == "error"], [], findings)
+        self.assertFalse(any("managed block" in m for _, m in findings), findings)
+        # Idempotent, and new-task points to issues instead.
+        self.assertIn("Planned changes: none", self.cli("bootstrap-project", str(root))[1])
+        code, out = self.cli("new-task", str(root), "T-1", "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("gh issue create", out)
+
+    def test_tracker_override_and_existing_agents_block(self):
+        root = self.gh_repo()
+        code, out = self.cli("bootstrap-project", str(root), "--apply", "--tracker", "local")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("from --tracker", out)
+        self.assertTrue((root / "docs/agent/templates/TASK.md").is_file())
+        self.assertFalse((root / wf.ISSUE_TRACKER_DOC).exists())
+        # Switching an existing repo to issues updates the managed block in place.
+        (root / "docs/agent/tasks/T-1").mkdir(parents=True)
+        code, out = self.cli("bootstrap-project", str(root), "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("append block   AGENTS.md", out)
+        self.assertIn("still says tasks live in docs/agent/tasks/", out)
+        self.assertIn("docs/agent/tasks/ exists", out)
+        self.assertIn("## Agent skills", (root / "AGENTS.md").read_text())
+        findings = wf.check_project(root, self.home)
+        self.assertFalse(any("managed block" in m for _, m in findings), findings)
+        # A claude-only repo gets the block, with links relative to .claude/CLAUDE.md.
+        other = self.tmp / "claude-only"
+        other.mkdir()
+        git(other, "init", "-q")
+        (other / ".claude").mkdir()
+        (other / ".claude/CLAUDE.md").write_text("# mine\n")
+        self.cli("bootstrap-project", str(other), "--apply", "--tracker", "github")
+        self.assertIn(f"(../{wf.ISSUE_TRACKER_DOC})", (other / ".claude/CLAUDE.md").read_text())
+        errors = [f for f in wf.check_project(other, self.home) if f[0] == "error"]
+        self.assertEqual(errors, [])
+
+    def test_no_remote_stays_local(self):
+        root = self.repo()
+        code, out = self.cli("bootstrap-project", str(root), "--apply")
+        self.assertIn("tasks: docs/agent/tasks/ files (no GitHub remote", out)
+        self.assertFalse((root / "docs/agents").exists())
+        self.assertEqual(wf.repo_tracker(root), "local")
+
+
 class AntigravityAndPromptTests(Base):
     def add_agy(self):
         exe = self.bin / "agy"
@@ -498,6 +581,15 @@ class AntigravityAndPromptTests(Base):
             self.assertEqual(code, wf.OK)
             self.assertIn("docs/agent/tasks/T-7/", out)
             self.assertNotIn("<ID>", out)
+        for ref in ("42", "#42"):
+            code, out = self.cli("prompt", "takeover", ref)
+            self.assertEqual(code, wf.OK, out)
+            self.assertIn("Take over task #42.", out)
+            self.assertIn("`gh issue view 42 --comments`", out)
+            self.assertIn("a `## Handoff` comment on issue #42", out)
+            self.assertNotIn("docs/agent/tasks", out)
+            self.assertNotRegex(out, r"<(ID|TASK|REPORT)>")
+        self.assertEqual(self.cli("prompt", "planner", "#0")[0], wf.REFUSED)
         self.assertEqual(self.cli("prompt", "boss", "T-7")[0], wf.REFUSED)
         self.assertEqual(self.cli("prompt", "planner", "$(rm -rf x)")[0], wf.REFUSED)
 
@@ -669,6 +761,19 @@ class SkillContentTests(unittest.TestCase):
         self.assertEqual(set(found), {"Planner", "Reviewer"})
         for role, body in found.items():
             self.assertEqual(body, prompts[role.lower()], role)
+
+    def test_skills_cover_both_trackers(self):
+        sizing = (wf.SKILLS_DIR / "task-sizing" / "SKILL.md").read_text(encoding="utf-8")
+        handoff = (wf.SKILLS_DIR / "task-handoff" / "SKILL.md").read_text(encoding="utf-8")
+        for text in (sizing, handoff):
+            self.assertIn(wf.ISSUE_TRACKER_DOC, text)
+            self.assertIn("docs/agent/tasks/<ID>/", text)
+        self.assertIn("to-tickets", sizing)
+        self.assertIn("blocked-by", sizing)
+        self.assertIn("gh issue comment <n>", handoff)
+        tracker = (wf.TEMPLATES / "issue-tracker-github.md").read_text(encoding="utf-8")
+        for op in ("--add-sub-issue", "--add-blocked-by", "--add-assignee @me", "## Handoff"):
+            self.assertIn(op, tracker)
 
     def test_full_context_hands_off_to_a_fresh_session(self):
         hygiene = RULES.split("## Session hygiene")[1].split("##")[0]
@@ -910,6 +1015,33 @@ class OrcaShortcutTests(Base):
         self.assertEqual(self.cli("review", "t", "codex", env=failing)[0], wf.REFUSED)
 
 
+    def test_start_switch_review_with_an_issue_number(self):
+        for ref in ("42", "#42"):
+            code, out = self.cli("start", ref, "codex")
+            self.assertEqual(code, wf.OK, out)
+            args = self.orca_args()
+            opt = lambda name: args[args.index(name) + 1]  # noqa: E731
+            self.assertEqual(opt("--name"), "issue-42")
+            self.assertEqual(opt("--branch"), "issue/42")
+            self.assertIn("GitHub issue #42", opt("--prompt"))
+            self.assertIn("`gh issue view 42 --comments`", opt("--prompt"))
+            self.assertNotIn("Also from me", opt("--prompt"))
+            self.assertIn("aw switch 42 <agent>", out)
+        self.cli("start", "42", "codex", "only", "the", "API", "part", "--grill")
+        prompt = self.orca_args()[-1]
+        self.assertIn("Also from me: only the API part", prompt)
+        self.assertIn("the issue body for a GitHub task", prompt)
+        self.assertEqual(self.cli("switch", "#42", "claude")[0], wf.OK)
+        args = self.orca_args()
+        self.assertEqual(args[args.index("--worktree") + 1], "name:issue-42")
+        self.assertIn("Take over task #42.", args[args.index("--prompt") + 1])
+        self.assertEqual(self.cli("review", "42", "codex")[0], wf.OK)
+        prompt = self.orca_args()[-1]
+        self.assertIn("Report findings (file, line, severity, failure scenario) in a "
+                      "`## Handoff` comment on issue #42.", prompt)
+        # A non-issue ID still needs a request.
+        self.assertEqual(self.cli("start", "fix-1", "codex")[0], wf.REFUSED)
+
     def test_start_grill_adds_the_interview_step(self):
         self.assertEqual(self.cli("start", "g1", "codex", "x")[0], wf.OK)
         self.assertNotIn("grilling", self.orca_args()[-1])
@@ -958,6 +1090,8 @@ class InstallExtrasTests(Base):
         self.assertIn(f"npx --yes {wf.SKILLS_CLI} add mattpocock/skills --global --yes "
                       "--agent claude-code --skill grilling --skill grill-me", out)
         self.assertIn("--agent codex --skill grilling --skill grill-me", out)
+        for skill in ("to-spec", "to-tickets", "triage", "implement", "setup-matt-pocock-skills"):
+            self.assertIn(f"--skill {skill}", out)
         self.assertIn("nothing downloaded", out)
 
     def test_apply_installs_only_what_is_missing(self):
@@ -969,7 +1103,8 @@ class InstallExtrasTests(Base):
         calls = self.calls()
         self.assertEqual(len(calls), 2, calls)
         self.assertIn("--agent claude-code --skill grilling --skill grill-me", calls[0])
-        self.assertTrue(calls[1].endswith("--agent codex --skill grill-me"), calls[1])
+        self.assertIn("--agent codex --skill grill-me --skill to-spec", calls[1])
+        self.assertNotIn("--skill grilling", calls[1])
         self.assertEqual((have / "SKILL.md").read_text(), "mine\n")  # never reinstalled
         code, out = self.cli("install-extras", "--apply")
         self.assertEqual(code, wf.OK)

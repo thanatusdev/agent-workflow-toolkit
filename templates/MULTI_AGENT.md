@@ -13,47 +13,48 @@ This is a manual policy. Nothing here is automated or required. One agent finish
 - Starting preferences, which are advisory: Antigravity (Gemini models) for discovery and content; Claude for complex implementation; Codex for focused implementation and review. Any provider can take over, depending on the task and on availability.
 - Add a planner or reviewer only when the risk justifies the extra calls. A reviewer should be independent: a different session, and ideally a different provider or model.
 - Use parallel agents only for independent tasks: separate worktrees and branches, no overlapping files or interfaces without an agreed contract.
-- Before switching providers, write `HANDOFF.md`. The next agent reads the handoff and the task file, not the previous chat.
+- Before switching providers, write the handoff (`HANDOFF.md`, or a `## Handoff` issue comment). The next agent reads the handoff and the task record, not the previous chat.
 - Wait on completion events or check back at milestones rather than polling a running agent.
 
 ## Task lifecycle
 `ready → claimed → in progress → review (when the risk calls for it) → validated → merged`. `blocked: <reason>` can happen at any step.
 
-- One task ID, one owner, one branch and worktree per independently mergeable change. The status lives in the task's own `TASK.md`, on its branch. No shared progress file is used as a lock.
-- Commit `TASK.md` to the branch before the owner starts. Merge dependencies before a dependent task starts. If the base moves, sync with the project's normal git flow before review.
-- Worktrees don't share uncommitted files. Before a handoff, commit (or export a patch) and record the HEAD in `HANDOFF.md`.
+- One task ID, one owner, one branch and worktree per independently mergeable change. The status lives in the task record: `TASK.md` on its branch, or the issue's assignee, labels and open/closed state. No shared progress file is used as a lock.
+- GitHub issues: the owner is the assignee (claim with `gh issue edit <n> --add-assignee @me`). A ticket can start when every issue blocking it is closed.
+- Commit `TASK.md` to the branch (or publish the issue) before the owner starts. Merge dependencies before a dependent task starts. If the base moves, sync with the project's normal git flow before review.
+- Worktrees don't share uncommitted files. Before a handoff, commit (or export a patch) and record the HEAD in the handoff.
 - If two tasks turn out to touch the same interface or schema, pause one and agree on the contract first.
 - The human or integrator updates `PROJECT_STATE.md` at merge milestones. Workers don't. Nobody pushes or merges without the human's approval.
 
 ## Launch prompts
-Replace `<ID>`. Every prompt loads only the task file plus the docs that file lists, and every prompt ends with the same report format.
+`aw prompt <role> <ID>` fills these in. `<ID>` is the task ID, or `#<n>` for a GitHub issue. `<TASK>` is the task record: `docs/agent/tasks/<ID>/TASK.md`, or the issue read with `gh issue view <n> --comments`. `<REPORT>` is where the handoff goes: `docs/agent/tasks/<ID>/HANDOFF.md`, or a `## Handoff` comment on the issue. Every prompt loads only the task record plus the docs it lists, and every prompt ends with the same report format.
 
 **Planner**
 ```
-Plan task <ID>. Read AGENTS.md and docs/agent/tasks/<ID>/TASK.md (create it from docs/agent/templates/TASK.md if missing), then only the code and docs the task needs.
-Make TASK.md complete: scope, files, acceptance criteria, risk, validation commands. Make no code changes.
-Flag open questions instead of guessing. Report with docs/agent/tasks/<ID>/HANDOFF.md.
+Plan task <ID>. Read AGENTS.md and the task record, <TASK>, then only the code and docs the task needs.
+Make the record complete: scope, acceptance criteria, risk, validation commands; split work too big for one session into tickets. Make no code changes.
+Flag open questions instead of guessing. Report with <REPORT>.
 ```
 
 **Implementer**
 ```
-Implement task <ID> on its branch. Read AGENTS.md and docs/agent/tasks/<ID>/TASK.md; load other context only as needed.
+Implement task <ID> on its branch. Read AGENTS.md and the task record, <TASK>; load other context only as needed.
 Make the minimal change that meets the acceptance criteria, with tests. Run the validation commands from AGENTS.md.
-Stop and ask if blocked or if scope must grow. Report with docs/agent/tasks/<ID>/HANDOFF.md.
+Stop and ask if blocked or if scope must grow. Report with <REPORT>.
 ```
 
 **Reviewer**
 ```
-Review task <ID>. Read docs/agent/tasks/<ID>/TASK.md and HANDOFF.md, then `git diff <base>...HEAD`.
+Review task <ID>. Read the task record, <TASK>, and its latest handoff, then `git diff <base>...HEAD`.
 Apply docs/agent/REVIEW_CHECKLIST.md. Verify claims by reading code or running checks; make no edits.
-Report findings (file, line, severity, failure scenario) in docs/agent/tasks/<ID>/HANDOFF.md.
+Report findings (file, line, severity, failure scenario) in <REPORT>.
 ```
 
 **Takeover**
 ```
-Take over task <ID>. Read docs/agent/tasks/<ID>/TASK.md and HANDOFF.md, and check out the branch at the HEAD recorded there.
+Take over task <ID>. Read the task record, <TASK>, and its latest handoff, and check out the branch at the HEAD recorded there.
 Confirm the state with `git status` and the listed checks before you continue. Don't redo finished work.
-Continue from the pending actions. Report with docs/agent/tasks/<ID>/HANDOFF.md.
+Continue from the pending actions. Report with <REPORT>.
 ```
 
 ## Measurement

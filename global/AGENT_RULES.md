@@ -40,11 +40,12 @@ These rules apply to every repository. System, organization and repository instr
 - When two attempts fail the same way, or you are blocked on a decision, stop and ask with a concrete question.
 
 ## Durable state and handoff
-- Record durable decisions and progress in the repository (task file, handoff, architecture notes), not only in chat.
-- If the repo has `docs/agent/`, use its TASK, HANDOFF and REVIEW_CHECKLIST formats.
+- Record durable decisions and progress in the task record (the GitHub issue, or the task file) and the repository (handoff, architecture notes), not only in chat.
+- If the repo has `docs/agents/issue-tracker.md`, tasks are GitHub issues: follow it. If it has `docs/agent/`, use its TASK, HANDOFF and REVIEW_CHECKLIST formats.
+- Creating, editing or commenting on an issue publishes it: show the draft first unless the user asked for it.
 - If the `task-handoff` skill is available, use it to write or take over a handoff.
 - A handoff states: task ID, base and HEAD commits, branch, changed files, checks run with results, pending actions, risks and open questions. Summarize; link instead of copying history.
-- Update shared project state only at milestones. Per-task notes live in the task's own branch.
+- Update shared project state only at milestones. Per-task notes live on the task's issue or its own branch.
 
 ## Session hygiene
 - Start a fresh session for an unrelated task.

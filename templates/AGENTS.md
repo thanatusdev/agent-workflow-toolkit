@@ -23,5 +23,5 @@ For rules that apply to one module of a monorepo, put a short `AGENTS.md` in tha
 - TODO(agent-workflow): `path/to/module/AGENTS.md` (or delete this section)
 
 ## Workflow
-- Task specs and handoffs: `docs/agent/tasks/<TASK-ID>/TASK.md` and `HANDOFF.md`, one directory per task, committed on the task branch. Blank forms are in `docs/agent/templates/`.
-- Reviews: [docs/agent/REVIEW_CHECKLIST.md](docs/agent/REVIEW_CHECKLIST.md)
+{{TASKS}}
+- Reviews: [docs/agent/REVIEW_CHECKLIST.md](docs/agent/REVIEW_CHECKLIST.md){{AGENT_SKILLS}}
