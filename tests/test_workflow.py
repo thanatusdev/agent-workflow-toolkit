@@ -1571,6 +1571,31 @@ class ClaudeSettingsTests(Base):
         guard = self.home / ".claude" / "agent-workflow" / "context_guard.py"
         self.assertTrue(guard.is_file(), "a kept callback must not lose its script")
 
+    def test_flags_aliases_matchers_and_odd_event_values_count_as_edits(self):
+        self.cli("install-claude-settings", "--apply")
+        real = self.home / ".claude" / "agent-workflow"
+        alias = self.tmp / "alias"
+        alias.symlink_to(real)
+        s = json.loads(self.settings.read_text())
+        s["hooks"]["Stop"][-1]["hooks"][0]["command"] = f"python3 -B {real / 'context_guard.py'}"
+        s["hooks"]["UserPromptSubmit"][-1]["hooks"][0].update(
+            command=f"python3 {alias / 'context_guard.py'}", timeout=45)
+        s["hooks"]["PostToolUse"][-1]["matcher"] = "Bash"
+        s["hooks"]["SessionEnd"] = 7
+        self.settings.write_text(json.dumps(s))
+        self.assertIn(": current", self.cli("check-global", "--targets", "claude",
+                                            "--skip-skills")[1].split("[claude settings]")[1])
+        self.cli("install-claude-settings", "--apply")
+        h = json.loads(self.settings.read_text())["hooks"]
+        for ev in ("Stop", "UserPromptSubmit", "PostToolUse"):
+            self.assertEqual(sum("context_guard" in x["command"] for e in h[ev] for x in e["hooks"]),
+                             1, ev)
+        self.assertEqual(h["PostToolUse"][-1]["matcher"], "Bash")
+        code, out = self.cli("uninstall-claude-settings", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertTrue((real / "context_guard.py").is_file())
+        self.assertEqual(json.loads(self.settings.read_text())["hooks"]["SessionEnd"], 7)
+
     def test_status_notices_a_missing_workflow_script_setting(self):
         self.cli("install-claude-settings", "--apply")
         s = json.loads(self.settings.read_text())

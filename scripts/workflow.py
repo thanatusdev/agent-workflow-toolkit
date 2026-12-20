@@ -1951,8 +1951,21 @@ def _hooks_of(entry) -> list:
     return hooks if isinstance(hooks, list) else []
 
 
+def _runs_guard(h, script: Path, known: frozenset = frozenset()) -> bool:
+    """A callback that runs our guard in any form: extra flags, another path to the same file."""
+    if _is_guard_command(h, script, known):
+        return True
+    if not isinstance(h, dict):
+        return False
+    try:
+        return any(Path(t).is_absolute() and Path(t).resolve() == Path(script).resolve()
+                   for t in shlex.split(str(h.get("command", ""))))
+    except (ValueError, OSError, RuntimeError):
+        return False
+
+
 def _is_guard_entry(entry, script: Path, known: frozenset = frozenset()) -> bool:
-    return any(_is_guard_command(h, script, known) for h in _hooks_of(entry))
+    return any(_runs_guard(h, script, known) for h in _hooks_of(entry))
 
 
 def _pristine(h) -> bool:
@@ -2011,18 +2024,24 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
 
     command = f"python3 {shlex.quote(str(script))}"
     for event, matcher in {**GUARD_EVENTS, **dict.fromkeys(LEGACY_GUARD_EVENTS)}.items():
-        if not any(_is_guard_entry(e, script, known) for e in _get(new, f"hooks.{event}") or []) and (
+        groups = _get(new, f"hooks.{event}")
+        if groups is not None and not isinstance(groups, list):
+            continue  # not a list: not ours to touch
+        groups = groups or []
+        if not any(_is_guard_entry(e, script, known) for e in groups) and (
                 mode != "install" or event not in GUARD_EVENTS):
             continue  # nothing of ours here: leave it, even if empty
         entries, had, edited = [], False, False
-        for e in _get(new, f"hooks.{event}") or []:
+        for e in groups:
             if not _is_guard_entry(e, script, known):
                 entries.append(e)
                 continue
             had = True
             # Ours and unedited: replaced or removed. Edited by the user: kept as it is.
-            mine = [h for h in _hooks_of(e) if _is_guard_command(h, script, known) and _pristine(h)]
-            edited = edited or any(_is_guard_command(h, script, known) and not _pristine(h)
+            as_written = e.get("matcher") == matcher  # an edited matcher is the user's too
+            mine = [h for h in _hooks_of(e)
+                    if as_written and _is_guard_command(h, script, known) and _pristine(h)]
+            edited = edited or any(_runs_guard(h, script, known) and not any(h is m for m in mine)
                                    for h in _hooks_of(e))
             rest = [h for h in _hooks_of(e) if not any(h is m for m in mine)]
             if rest:  # keep edited and other callbacks the user grouped with ours
@@ -2090,8 +2109,8 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
     src = (HOOKS_DIR / GUARD).read_bytes() if mode == "install" else None
     old_script = script.read_bytes() if script.is_file() else None
     if mode != "install" and any(
-            str(script) in str(h.get("command", "")) for g in (new.get("hooks") or {}).values()
-            if isinstance(g, list) for e in g for h in _hooks_of(e) if isinstance(h, dict)):
+            _runs_guard(h, script) for g in (new.get("hooks") or {}).values()
+            if isinstance(g, list) for e in g for h in _hooks_of(e)):
         src = old_script  # a callback you edited still runs it: keep the script
         lines.append(f"script {script}: kept, a callback you edited still runs it")
     if src != old_script:
@@ -2139,8 +2158,10 @@ def claude_settings_status(home: Path, env: dict) -> str:
     except (OSError, ValueError):
         return "error: settings.json is missing or not valid JSON"
     script = tool_dir / GUARD
-    if not all(any(_is_guard_entry(e, script) for e in _get(settings, f"hooks.{ev}") or [])
-               for ev in GUARD_EVENTS):
+    def listed(ev):
+        g = _get(settings, f"hooks.{ev}")
+        return g if isinstance(g, list) else []
+    if not all(any(_is_guard_entry(e, script) for e in listed(ev)) for ev in GUARD_EVENTS):
         return "modified (a context guard hook entry is missing; run install-claude-settings)"
     wf = _get(settings, f"env.{WORKFLOW_ENV}")
     if not (isinstance(wf, str) and wf and Path(wf).is_file()):
