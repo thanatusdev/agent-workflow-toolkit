@@ -1416,8 +1416,16 @@ class ClaudeSettingsTests(Base):
         code, out = self.cli("check-global", "--targets", "claude", "--skip-skills")
         self.assertIn("not installed (optional", out)
 
+    def forget_events(self):
+        """Make the record look like an older install's: no list of events it was written in."""
+        f = self.home / ".claude" / "agent-workflow" / wf.OWNED_FILE
+        o = json.loads(f.read_text())
+        o.pop(wf.EVENTS_KEY, None)
+        f.write_text(json.dumps(o))
+
     def test_old_precompact_entry_is_removed_on_reinstall_and_uninstall(self):
         self.cli("install-claude-settings", "--apply")
+        self.forget_events()
         s = json.loads(self.settings.read_text())
         old = {"hooks": [{"type": "command", "timeout": 5, "command": f"python3 {self.home / '.claude' / 'agent-workflow' / 'context_guard.py'}"}]}
         s["hooks"]["PreCompact"] = [old, {"hooks": [{"type": "command", "command": "mine"}]}]
@@ -1431,6 +1439,7 @@ class ClaudeSettingsTests(Base):
 
     def test_other_callbacks_grouped_with_the_guard_survive(self):
         self.cli("install-claude-settings", "--apply")
+        self.forget_events()
         s = json.loads(self.settings.read_text())
         team = {"type": "command", "command": "team-notify"}
         for ev in ("Stop", "PreCompact"):
@@ -1491,7 +1500,6 @@ class ClaudeSettingsTests(Base):
         s["hooks"]["PreCompact"] = [{"hooks": [{"type": "command", "command":
             "TOKEN=SECRET python3 /gone/old-profile/agent-workflow/context_guard.py"}]},
             {"hooks": [{"type": "command", "command": r"python3 C:\\old\\agent-workflow\\context_guard.py --k=SECRET"}]}]
-        s["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": old}]})
         self.settings.write_text(json.dumps(s))
         code, out = self.cli("install-claude-settings", "--apply")
         self.assertIn("left alone, a callback runs a context_guard.py outside this profile", out)
@@ -1499,7 +1507,13 @@ class ClaudeSettingsTests(Base):
         self.assertNotIn("/gone/old-profile", out)
         self.assertNotIn("C:", out)
         self.cli("uninstall-claude-settings", "--apply")
-        self.assertIn(old, self.settings.read_text())
+        self.assertIn("/gone/old-profile", self.settings.read_text())
+        # in a guard event, another callback that runs a guard is refused, never shown
+        s["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": old}]})
+        self.settings.write_text(json.dumps(s))
+        code, out = self.cli("install-claude-settings", "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertNotIn("/gone/old-profile", out)
 
     def test_a_symlink_loop_in_an_unrelated_callback_does_not_abort(self):
         loop = self.tmp / "loop"
@@ -1603,10 +1617,35 @@ class ClaudeSettingsTests(Base):
             s["hooks"]["Stop"] = bad
             self.settings.write_text(json.dumps(s))
             self.assertEqual(self.cli("install-claude-settings")[0], wf.REFUSED)
-        (real / wf.OWNED_FILE).write_text(json.dumps({wf.COMMANDS_KEY: None}))
-        self.assertEqual(self.cli("install-claude-settings")[0], wf.REFUSED)
+        del s["hooks"]["Stop"]
+        self.settings.write_text(json.dumps(s))
+        for bad in ([], {wf.COMMANDS_KEY: None}, {wf.COMMANDS_KEY: [1]}):
+            (real / wf.OWNED_FILE).write_text(json.dumps(bad))
+            self.assertEqual(self.cli("install-claude-settings")[0], wf.REFUSED, bad)
 
-    def test_any_other_spelling_of_the_command_is_the_users(self):
+    def test_adopt_claims_a_first_installer_profile_and_events_are_scoped(self):
+        self.cli("install-claude-settings", "--apply")
+        d = self.home / ".claude" / "agent-workflow"
+        s = json.loads(self.settings.read_text())
+        mine = s["hooks"]["Stop"][-1]["hooks"][0]["command"]
+        del s["hooks"]["Stop"]
+        self.settings.write_text(json.dumps(s))
+        (d / wf.OWNED_FILE).unlink()                 # the first installer could leave no record
+        code, out = self.cli("install-claude-settings", "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("--adopt", out)
+        code, out = self.cli("install-claude-settings", "--apply", "--adopt")
+        self.assertEqual(code, wf.OK, out)
+        h = json.loads(self.settings.read_text())["hooks"]
+        for ev in ("PostToolUse", "UserPromptSubmit", "Stop"):
+            self.assertEqual(sum(x["command"] == mine for e in h[ev] for x in e["hooks"]), 1, ev)
+        # a copy of the command in an event the toolkit never installed is not ours
+        h["PreCompact"] = [{"hooks": [{"type": "command", "timeout": 5, "command": mine}]}]
+        self.settings.write_text(json.dumps({**json.loads(self.settings.read_text()), "hooks": h}))
+        self.cli("uninstall-claude-settings", "--apply")
+        self.assertIn(mine, json.dumps(json.loads(self.settings.read_text())["hooks"]["PreCompact"]))
+
+    def test_any_other_spelling_of_the_command_is_the_users_and_refuses_install(self):
         self.cli("install-claude-settings", "--apply")
         real = self.home / ".claude" / "agent-workflow"
         g = real / "context_guard.py"
@@ -1621,14 +1660,16 @@ class ClaudeSettingsTests(Base):
             s = json.loads(self.settings.read_text())
             s["hooks"]["Stop"] = [{"hooks": [{"type": "command", "command": form}]}]
             self.settings.write_text(json.dumps(s))
-            self.cli("install-claude-settings", "--apply")
-            stop = json.loads(self.settings.read_text())["hooks"]["Stop"]
-            self.assertEqual(len(stop), 2, form)
-            self.assertEqual(stop[0]["hooks"][0]["command"], form)
+            before = self.settings.read_text()
+            self.assertEqual(self.cli("install-claude-settings", "--apply")[0], wf.REFUSED, form)
+            self.assertEqual(self.settings.read_text(), before)
             self.cli("uninstall-claude-settings", "--apply")
             self.assertEqual(json.loads(self.settings.read_text())["hooks"]["Stop"][0]["hooks"][0]["command"],
                              form)
             self.assertTrue(g.is_file(), form)  # any mention keeps the script
+            self.cli("uninstall-claude-settings", "--apply")
+            s["hooks"]["Stop"] = []
+            self.settings.write_text(json.dumps(s))
             self.cli("install-claude-settings", "--apply")
         self.settings.write_text(json.dumps({"hooks": [1]}))
         self.assertNotEqual(self.cli("uninstall-claude-settings")[0], wf.REFUSED)

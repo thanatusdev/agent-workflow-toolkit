@@ -1918,6 +1918,7 @@ GUARD = "context_guard.py"
 GUARD_EVENTS = {"PostToolUse": "*", "UserPromptSubmit": None, "Stop": None}  # event -> matcher
 OWNED_FILE = "settings-owned.json"  # settings values this toolkit set, so uninstall removes only those
 COMPACT_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+EVENTS_KEY = "_hook_events"
 COMMANDS_KEY = "_hook_commands"  # in the owned file, next to the owned settings keys
 WORKFLOW_ENV = "AW_WORKFLOW_SCRIPT"  # where the guard finds `switch` for the automatic handoff
 LEGACY_GUARD_EVENTS = ("PreCompact",)  # hooks an earlier version installed; removed on every run
@@ -1996,9 +1997,16 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
     for top in ("hooks", "env"):
         if mode == "install" and top in settings and not isinstance(settings[top], dict):
             raise Refused(f"{settings_path}: '{top}' is not an object; fix it first")
-    owned = json.loads(owned_path.read_text("utf-8")) if owned_path.is_file() else {}
+    try:
+        owned = json.loads(owned_path.read_text("utf-8")) if owned_path.is_file() else {}
+    except ValueError:
+        owned = None
+    if not isinstance(owned, dict):
+        raise Refused(f"{owned_path} is not a JSON object; fix or delete it")
+    events_rec = owned.pop(EVENTS_KEY, None)  # the events the toolkit installed its command in
+    has_cmds = COMMANDS_KEY in owned
     cmds = owned.pop(COMMANDS_KEY, None)
-    if cmds is not None and not (isinstance(cmds, list) and all(isinstance(c, str) for c in cmds)):
+    if has_cmds and not (isinstance(cmds, list) and all(isinstance(c, str) for c in cmds)):
         raise Refused(f"{owned_path}: '{COMMANDS_KEY}' is not a list of commands; fix or delete the file")
     known = frozenset(cmds or [])  # hook commands earlier installs wrote
     new = json.loads(json.dumps(settings))
@@ -2008,24 +2016,37 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
     # The first installer recorded no commands: for the events it managed (not Stop), the exact
     # command in a profile that has its ownership file is ours.
     legacy_cmds = frozenset({command}) if owned_path.is_file() and cmds is None else frozenset()
+    adopted = frozenset({command}) if getattr(args, "adopt", False) else frozenset()
+
+    def known_in(event: str) -> frozenset:
+        """The commands that are the toolkit's own in this event, by the record it left."""
+        if isinstance(events_rec, list) and event not in events_rec:
+            return adopted if event in GUARD_EVENTS else frozenset()
+        return known | adopted | (frozenset() if event == "Stop" else legacy_cmds)
+
     if mode == "install":
         hooks_now = new.get("hooks") if isinstance(new.get("hooks"), dict) else {}
         for event in GUARD_EVENTS:
             if event in hooks_now and not isinstance(hooks_now[event], list):
                 raise Refused(f"{settings_path}: hooks.{event} is not a list; fix it first")
-            ek = known if event == "Stop" else known | legacy_cmds
             for e in hooks_now.get(event) or []:
-                # An identical callback we did not write cannot be told from ours.
-                if any(isinstance(h, dict) and h.get("command") == command and _pristine(h)
-                       and command not in ek for h in _hooks_of(e)):
-                    raise Refused(f"hook {event} already has this exact guard callback, but the toolkit "
-                                  "has no record of installing it; remove it by hand, then rerun")
+                for h in _hooks_of(e):
+                    c = str(h.get("command", "")) if isinstance(h, dict) else ""
+                    if GUARD not in c or c in known_in(event):
+                        continue  # not the guard, or ours
+                    # Another callback that runs the guard can take the once-per-step block
+                    # (an async one is ignored by Claude Code), so none may sit beside ours.
+                    if c == command and _pristine(h):
+                        hint = "the toolkit has no record of installing it; rerun with --adopt to claim it"
+                    else:
+                        hint = "remove it by hand, then rerun"
+                    raise Refused(f"hook {event} already has a callback that runs {GUARD}: {hint}")
     for event, matcher in {**GUARD_EVENTS, **dict.fromkeys(LEGACY_GUARD_EVENTS)}.items():
         groups = _get(new, f"hooks.{event}")
         if groups is not None and not isinstance(groups, list):
             continue  # not a list: not ours to touch
         groups = groups or []
-        known_ev = known if event == "Stop" else known | legacy_cmds
+        known_ev = known_in(event)
         if not any(_is_guard_entry(e, known_ev) for e in groups) and (
                 mode != "install" or event not in GUARD_EVENTS):
             continue  # nothing of ours here: leave it, even if empty
@@ -2068,7 +2089,7 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
             for h in _hooks_of(e):
                 c = str(h.get("command", "")) if isinstance(h, dict) else ""
                 if (re.search(rf"agent-workflow[/\\]{re.escape(GUARD)}", c) and c not in known and c != command
-                        and not _is_guard_command(h, known | legacy_cmds)):
+                        and not _is_guard_command(h, known_in(event))):
                     # Never print the command: it may hold private values.
                     lines.append(f"hook {event}: left alone, a callback runs a {GUARD} outside "
                                  "this profile; remove it by hand if it is stale")
@@ -2128,6 +2149,7 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
                                              "update" if src else "delete"))
     if mode == "install":
         new_owned[COMMANDS_KEY] = [command]
+        new_owned[EVENTS_KEY] = list(GUARD_EVENTS)
     owned_bytes = (json.dumps(new_owned, indent=2) + "\n").encode("utf-8") if new_owned else None
     old_owned = owned_path.read_bytes() if owned_path.is_file() else None
     if owned_bytes != old_owned:
@@ -2272,6 +2294,10 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--model", default="opusplan",
                            help="default model (default: opusplan, Opus to plan and Sonnet to "
                                 "execute; 'none' leaves it alone)")
+            if name == "install-claude-settings":
+                p.add_argument("--adopt", action="store_true",
+                               help="claim identical guard callbacks already in settings.json "
+                                    "(profiles from the first installer, which recorded nothing)")
             p.add_argument("--compact-window", type=int, default=200_000,
                            help=f"{COMPACT_ENV} in tokens (default: 200000; 0 leaves it alone)")
     p = common(sub.add_parser("install-extras", help="add third-party skills the workflow "
