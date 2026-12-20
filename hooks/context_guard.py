@@ -94,7 +94,7 @@ def block_message(tokens: int, root: str = "") -> str:
 
 def git_out(cwd: str, *args: str) -> str:
     try:
-        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=5)
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=1)
     except (OSError, subprocess.SubprocessError):
         return ""
     out = r.stdout if r.returncode == 0 else ""
@@ -161,31 +161,40 @@ def stop(event: dict, tokens: int, sid: str) -> int:
     if block <= 0 or step <= 0:
         return 0
     d = state_dir()
-    with locked(d / f"lock-{sid}"):  # two overlapping Stops must not both block
-        return stop_locked(event, tokens, sid, d, block, step)
+    with locked(d / f"lock-{sid}") as got:  # two overlapping Stops must not both block
+        return stop_locked(event, tokens, sid, d, block, step) if got else 0
 
 
 @contextlib.contextmanager
 def locked(path: Path):
-    """An exclusive lock on `path`: flock where there is one, else a lock file made atomically."""
+    """Hold an exclusive lock on `path` and yield True; yield False if it can't be had in time.
+    flock where there is one, else a lock file made atomically (a crashed holder's file goes
+    stale after 30 s)."""
     if fcntl:
         with open(path, "a") as fh:
             fcntl.flock(fh, fcntl.LOCK_EX)
-            yield
+            yield True
         return
-    deadline = time.monotonic() + 3
-    while True:
+    deadline, got = time.monotonic() + 3, False
+    while not got:
         try:
             os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            break
+            got = True
         except FileExistsError:
-            if time.monotonic() > deadline:  # a stale lock from a crash: take it over
+            try:
+                if time.time() - path.stat().st_mtime > 30:
+                    path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
+            if time.monotonic() > deadline:
                 break
             time.sleep(0.02)
     try:
-        yield
+        yield got  # never enter the critical section without the lock: stay silent instead
     finally:
-        path.unlink(missing_ok=True)
+        if got:
+            path.unlink(missing_ok=True)
 
 
 def stop_locked(event: dict, tokens: int, sid: str, d: Path, block: int, step: int) -> int:
@@ -200,11 +209,11 @@ def stop_locked(event: dict, tokens: int, sid: str, d: Path, block: int, step: i
     fire, new = decide(tokens, blocked_at, block, step, reset_below=block)
     if forced and fire:
         new = blocked_at  # the forced stop never blocks, so it must not use up the step
-    if new != blocked_at:
+    reason = block_message(tokens, task_root(event)) if fire and not forced else None
+    if new != blocked_at:  # recorded only once the reason is ready, so a timeout loses nothing
         state.write_text(str(new))
-    if fire and not forced:
-        root = task_root(event)
-        print(json.dumps({"decision": "block", "reason": block_message(tokens, root)}))
+    if reason:
+        print(json.dumps({"decision": "block", "reason": reason}))
     return 0
 
 

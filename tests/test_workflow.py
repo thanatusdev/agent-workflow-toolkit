@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import time
 import unittest
 from unittest import mock
@@ -1476,12 +1477,15 @@ class ClaudeSettingsTests(Base):
         old = "python3 /gone/old-profile/agent-workflow/context_guard.py"
         s = json.loads(self.settings.read_text())
         s["hooks"]["PreCompact"] = [{"hooks": [{"type": "command", "command":
-            "TOKEN=SECRET python3 /gone/old-profile/agent-workflow/context_guard.py"}]}]
+            "TOKEN=SECRET python3 /gone/old-profile/agent-workflow/context_guard.py"}]},
+            {"hooks": [{"type": "command", "command": r"python3 C:\\old\\agent-workflow\\context_guard.py --k=SECRET"}]}]
         s["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": old}]})
         self.settings.write_text(json.dumps(s))
         code, out = self.cli("install-claude-settings", "--apply")
-        self.assertIn("left alone, calls a guard script outside this profile", out)
+        self.assertIn("left alone, a callback runs a context_guard.py outside this profile", out)
         self.assertNotIn("SECRET", out)
+        self.assertNotIn("/gone/old-profile", out)
+        self.assertNotIn("C:", out)
         self.cli("uninstall-claude-settings", "--apply")
         self.assertIn(old, self.settings.read_text())
 
@@ -1724,7 +1728,8 @@ class ContextGuardTests(unittest.TestCase):
         lock, order = self.tmp / "lock-x", []
 
         def go(n):
-            with mod.locked(lock):
+            with mod.locked(lock) as got:
+                self.assertTrue(got)
                 order.append(("in", n))
                 time.sleep(0.05)
                 order.append(("out", n))
@@ -1736,6 +1741,22 @@ class ContextGuardTests(unittest.TestCase):
             t.join()
         self.assertEqual([k for k, _ in order], ["in", "out"] * 4)  # never interleaved
         self.assertFalse(lock.exists())
+
+    def test_a_lock_that_cannot_be_had_means_silence_not_a_second_block(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("guard_nolock2", GUARD_PATH)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.fcntl = None
+        lock = self.tmp / "lock-held"
+        lock.write_text("")  # held by a live Stop: fresh mtime
+        orig = mod.time.monotonic
+        t = [0.0]
+        mod.time = types.SimpleNamespace(monotonic=lambda: (t.__setitem__(0, t[0] + 2) or t[0]),
+                                         sleep=lambda s: None, time=mod.time.time)
+        with mod.locked(lock) as got:
+            self.assertFalse(got)
+        self.assertTrue(lock.exists())  # not deleted by the one that never held it
 
     def test_the_repo_root_keeps_a_trailing_space(self):
         d = self.tmp / "repo "

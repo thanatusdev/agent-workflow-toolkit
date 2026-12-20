@@ -2022,12 +2022,11 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
         for e in (g for g in groups if isinstance(g, dict)) if isinstance(groups, list) else []:
             for h in e.get("hooks") or []:
                 c = str(h.get("command", "")) if isinstance(h, dict) else ""
-                if (f"/agent-workflow/{GUARD}" in c and c not in known
+                if (re.search(rf"agent-workflow[/\\]{re.escape(GUARD)}", c) and c not in known
                         and not _is_guard_command(h, script, known)):
-                    # Name the script only: the rest of a command may hold private values.
-                    where = c.split()[-1][-120:] if c.split() else ""
-                    lines.append(f"hook {event}: left alone, calls a guard script outside this "
-                                 f"profile ({where}); remove it by hand if it is stale")
+                    # Never print the command: it may hold private values.
+                    lines.append(f"hook {event}: left alone, a callback runs a {GUARD} outside "
+                                 "this profile; remove it by hand if it is stale")
     if isinstance(new.get("hooks"), dict) and not new["hooks"]:
         new.pop("hooks")
 
