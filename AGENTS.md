@@ -13,7 +13,7 @@ Run these before reporting a task as done. Replace each TODO with the real, test
 - Test (all): `python3 -m unittest discover -s tests -q`
 - Test (single class or test): `python3 -m unittest tests.test_workflow.GlobalTests.test_claude_config_dir -q`
 - Lint / format / type check: none configured
-- After changing command output: `sh examples/run_demo.sh` regenerates `examples/demo-output.txt`; commit the diff
+- After changing command output: `sh examples/run_demo.sh > examples/demo-output.txt`, then commit the diff (backup ids and commit hashes always change)
 
 ## Conventions
 - Python 3.9+ standard library only; no dependencies, no network except `install-extras --apply`. Keep `from __future__ import annotations` so `str | None` hints work on 3.9.
