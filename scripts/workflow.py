@@ -1928,6 +1928,7 @@ def claude_config_dir(home: Path, env: dict) -> Path:
     return Path(cfg).expanduser().absolute() if cfg else home / ".claude"  # hooks need absolute paths
 
 
+_OWNED = [False]  # this profile has an ownership record (the toolkit installed here)
 _HOME = [None]  # the home directory `$HOME` and `~` expand to (set per command)
 
 
@@ -1938,7 +1939,8 @@ def _is_guard_command(h, script: Path, known: frozenset = frozenset()) -> bool:
     if not isinstance(h, dict):
         return False
     cmd = str(h.get("command", ""))
-    return cmd in known or cmd == f"python3 {shlex.quote(str(script))}"
+    # Without an ownership record in this profile, nothing is known to be ours.
+    return cmd in known or (_OWNED[0] and cmd == f"python3 {shlex.quote(str(script))}")
 
 
 def _hooks_of(entry) -> list:
@@ -1968,9 +1970,11 @@ def _runs_guard(h, script: Path, known: frozenset = frozenset()) -> bool:
         if not parts or not Path(parts[0]).name.startswith("python"):
             return False
         for t in parts[1:]:
-            if t in ("-c", "-m"):
-                return False  # the next word is code or a module, not our script
-            if not t.startswith("-"):  # the first non-flag word is the script python runs
+            if t in ("-B", "-u", "-E", "-s", "-S", "-I", "-O", "-OO", "-q"):
+                continue  # flags that don't change which script runs
+            if t.startswith("-"):
+                return False  # -c, -m, -V, -W x ...: not a plain run of our script
+            if True:  # the first non-flag word is the script python runs
                 return Path(_expand(t)).is_absolute() and Path(_expand(t)).resolve() == Path(script).resolve()
         return False
     except (ValueError, OSError, RuntimeError):
@@ -2033,6 +2037,7 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
         raise Refused(f"{settings_path} is not a JSON object")
     if mode == "install" and settings.get("hooks") is not None and not isinstance(settings["hooks"], dict):
         raise Refused(f"{settings_path}: 'hooks' is not an object; fix it first")
+    _OWNED[0] = owned_path.is_file()
     owned = json.loads(owned_path.read_text("utf-8")) if owned_path.is_file() else {}
     known = frozenset(owned.pop(COMMANDS_KEY, []))  # hook commands earlier installs wrote
     new = json.loads(json.dumps(settings))
@@ -2124,7 +2129,10 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
                         "new": (json.dumps(new, indent=2, ensure_ascii=False) + "\n").encode("utf-8")})
     src = (HOOKS_DIR / GUARD).read_bytes() if mode == "install" else None
     old_script = script.read_bytes() if script.is_file() else None
-    if mode != "install" and any(
+    if mode != "install" and not owned_path.is_file() and old_script is not None:
+        src = old_script  # no ownership record: this file is not ours to delete
+        lines.append(f"script {script}: kept, no ownership record here")
+    elif mode != "install" and any(
             _runs_guard(h, script) or GUARD in str(h.get("command", ""))  # any mention keeps it
             for g in (new["hooks"] if isinstance(new.get("hooks"), dict) else {}).values()
             if isinstance(g, list) for e in g for h in _hooks_of(e) if isinstance(h, dict)):
@@ -2167,6 +2175,7 @@ def cmd_claude_settings(args, env: dict, home: Path, mode: str) -> int:
 def claude_settings_status(home: Path, env: dict) -> str:
     _HOME[0] = home
     tool_dir = claude_config_dir(home, env) / "agent-workflow"
+    _OWNED[0] = (tool_dir / OWNED_FILE).is_file()
     if not (tool_dir / GUARD).is_file():
         return "not installed (optional: install-claude-settings)"
     if (tool_dir / GUARD).read_bytes() != (HOOKS_DIR / GUARD).read_bytes():
@@ -2182,8 +2191,8 @@ def claude_settings_status(home: Path, env: dict) -> str:
     if not all(any(_is_guard_entry(e, script) for e in listed(ev)) for ev in GUARD_EVENTS):
         return "modified (a context guard hook entry is missing; run install-claude-settings)"
     wf = _get(settings, f"env.{WORKFLOW_ENV}")
-    if not (isinstance(wf, str) and wf and Path(wf).is_file()):
-        return (f"modified ({WORKFLOW_ENV} is unset or points to a missing file, so the block "
+    if not (isinstance(wf, str) and wf and os.path.isabs(wf) and Path(wf).is_file()):
+        return (f"modified ({WORKFLOW_ENV} is unset, relative or points to a missing file, so the block "
                 "cannot start the fresh session itself; run install-claude-settings)")
     return "current"
 

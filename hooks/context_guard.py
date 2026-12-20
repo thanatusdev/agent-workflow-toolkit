@@ -73,7 +73,7 @@ def block_message(tokens: int, root: str = "") -> str:
             "stopping: write the handoff now (task-handoff skill). ")
     tail = "Do not continue the task in this session."
     script = os.environ.get("AW_WORKFLOW_SCRIPT") or ""
-    if script and os.path.isfile(script):
+    if script and os.path.isabs(script) and os.path.isfile(script):
         # Run from the task's worktree, so the takeover prompt comes from that checkout.
         top = shlex.quote(root) if root else '"$(git rev-parse --show-toplevel)"'
         sel = shlex.quote("path:" + root) if root else '"path:$(git rev-parse --show-toplevel)"'

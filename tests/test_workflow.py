@@ -1638,6 +1638,29 @@ class ClaudeSettingsTests(Base):
         self.assertNotEqual(self.cli("uninstall-claude-settings")[0], wf.REFUSED)
         self.assertEqual(self.cli("install-claude-settings")[0], wf.REFUSED)
 
+    def test_no_ownership_record_means_nothing_is_deleted(self):
+        d = self.home / ".claude" / "agent-workflow"
+        d.mkdir(parents=True)
+        g = d / "context_guard.py"
+        g.write_text("# mine\n")
+        before = {"hooks": {"Stop": [{"hooks": [{"type": "command", "timeout": 5,
+                                                 "command": f"python3 {g}"}]}]}}
+        self.settings.write_text(json.dumps(before))
+        self.cli("uninstall-claude-settings", "--apply")
+        self.assertEqual(json.loads(self.settings.read_text()), before)
+        self.assertEqual(g.read_text(), "# mine\n")
+
+    def test_python_flags_that_change_what_runs_do_not_count_as_the_guard(self):
+        self.cli("install-claude-settings", "--apply")
+        g = self.home / ".claude" / "agent-workflow" / "context_guard.py"
+        for form in (f"python3 -cpass {g}", f"python3 -V {g}", f"python3 -W error {g}"):
+            s = json.loads(self.settings.read_text())
+            s["hooks"]["Stop"] = [{"hooks": [{"type": "command", "command": form}]}]
+            self.settings.write_text(json.dumps(s))
+            self.cli("install-claude-settings", "--apply")
+            stop = json.loads(self.settings.read_text())["hooks"]["Stop"]
+            self.assertEqual(len(stop), 2, form)
+
     def test_status_notices_a_missing_workflow_script_setting(self):
         self.cli("install-claude-settings", "--apply")
         s = json.loads(self.settings.read_text())
@@ -1790,6 +1813,12 @@ class ContextGuardTests(unittest.TestCase):
                              AW_WORKFLOW_SCRIPT=str(self.tmp / "gone.py"))
         self.assertNotIn("switch <ID> claude", out["reason"])
         self.assertIn("give the user the exact command", out["reason"])
+
+    def test_a_relative_workflow_script_falls_back_to_telling_the_user(self):
+        self.write(190_000)
+        (self.tmp / "workflow.py").write_text("")
+        out = self.run_guard({"hook_event_name": "Stop"}, AW_WORKFLOW_SCRIPT="workflow.py")
+        self.assertNotIn("switch <ID> claude", out["reason"])
 
     def test_the_launch_targets_the_project_dir_even_with_spaces(self):
         self.write(190_000)
