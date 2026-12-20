@@ -1226,9 +1226,10 @@ class OrcaShortcutTests(Base):
         self.assertEqual(self.review_after_ci()[0], wf.OK)
         self.assertEqual(len(sleeps), 2)  # the second poll changed the inventory: wait again
 
-    def test_review_after_ci_requirement_needs_its_own_job_per_workflow(self):
+    def test_review_after_ci_requirement_needs_its_own_job_per_name(self):
         one = {**self.OK_RUN, "name": "test", "workflowName": "ci"}
         two = {**self.OK_RUN, "name": "test", "workflowName": "e2e"}
+        status = {"__typename": "StatusContext", "state": "SUCCESS", "context": "e2e:test"}
         # the same name twice needs two jobs: one reported job never satisfies both
         self.script_gh(self.pr(checks=[one]))
         clock = iter([0, 0, 61, 61])
@@ -1237,29 +1238,11 @@ class OrcaShortcutTests(Base):
                                                   "--require", "test")[0], wf.REFUSED)
         self.script_gh(self.pr(checks=[one, two]))
         self.assertEqual(self.review_after_ci("--require", "test", "--require", "test")[0], wf.OK)
-        # WORKFLOW:NAME names one job
-        self.script_gh(self.pr(checks=[one]))
-        clock = iter([0, 0, 61, 61])
-        with mock.patch.object(wf.time, "monotonic", side_effect=lambda: next(clock)):
-            self.assertEqual(self.review_after_ci("--wait", "1", "--require", "e2e:test")[0],
-                             wf.REFUSED)
-        self.script_gh(self.pr(checks=[one, two]))
-        self.assertEqual(self.review_after_ci("--require", "e2e:test")[0], wf.OK)
-
-    def test_review_after_ci_qualified_requirements_match_one_job_in_any_order(self):
-        def run(name, wf_name):
-            return {**self.OK_RUN, "name": name, "workflowName": wf_name}
-        lint, integ, other = run("test", "lint"), run("test", "integration"), run("lint:test", "other")
-        for flags in (("lint:test", "test"), ("test", "lint:test"),
-                      ("test", "integration:test"), ("integration:test", "test")):
-            self.assertEqual(wf._missing([lint, integ, other], list(flags)), [], flags)
-        # three requirements need three jobs; only two are named test
-        for flags in (("lint:test", "test", "integration:test"), ("test", "lint:test", "integration:test")):
-            self.assertEqual(len(wf._missing([lint, integ, other], list(flags))), 1, flags)
-        self.assertEqual(wf._missing([lint, integ, other], ["lint:test", "test", "other:lint:test"]), [])
-        # a job named e2e:test in another workflow is not workflow e2e's test job
-        self.assertEqual(wf._missing([run("e2e:test", "other")], ["e2e:test"]), ["e2e:test"])
-        self.assertEqual(wf._missing([run("e2e:test", "other")], ["other:e2e:test"]), [])
+        # names match exactly, in any order; a status context is its own name
+        for flags in (["test", "e2e:test"], ["e2e:test", "test"]):
+            self.assertEqual(wf._missing([one, status], flags), [], flags)
+        self.assertEqual(wf._missing([one, status], ["test", "test"]), ["test"])
+        self.assertEqual(wf._missing([status], ["ci:test"]), ["ci:test"])
 
     def test_review_after_ci_request_timeout_shrinks_to_the_deadline(self):
         self.script_gh(self.pr(checks=[self.RUNNING]))

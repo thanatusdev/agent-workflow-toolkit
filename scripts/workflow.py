@@ -1762,34 +1762,21 @@ def _check_names(rollup: list) -> tuple:
 
 
 def _missing(rollup: list, required: list[str]) -> list[str]:
-    """The required checks not (yet) reported on the PR head. A bare requirement is a check name;
-    one containing ':' is WORKFLOW:NAME (a status context is matched by its exact name). Each
-    requirement needs its own check, so repeating a name requires that many jobs. Matching is
-    a bipartite assignment, so the order of the flags never matters."""
-    keys = []
+    """The required checks not (yet) reported on the PR head. A requirement is an exact check
+    name (a job name or a status context); each one needs its own check, so repeating a name
+    requires that many jobs, which is how two same-named jobs in different workflows are
+    required."""
+    have: dict[str, int] = {}
     for c in rollup:
         name = str(c.get("name") or c.get("context"))
-        if c.get("__typename") == "StatusContext":
-            keys.append({name})
-        elif ":" in name:
-            keys.append({f"{c.get('workflowName') or ''}:{name}"})
+        have[name] = have.get(name, 0) + 1
+    missing = []
+    for n in required:
+        if have.get(n, 0):
+            have[n] -= 1
         else:
-            keys.append({name, f"{c.get('workflowName') or ''}:{name}"})
-    owner: dict[int, int] = {}  # check index -> requirement index
-
-    def place(r: int, seen: set) -> bool:
-        for i, k in enumerate(keys):
-            if required[r] in k and i not in seen:
-                seen.add(i)
-                if i not in owner or place(owner[i], seen):
-                    owner[i] = r
-                    return True
-        return False
-
-    for r in range(len(required)):
-        place(r, set())
-    placed = set(owner.values())
-    return [n for r, n in enumerate(required) if r not in placed]
+            missing.append(n)
+    return missing
 
 
 def wait_for_ci(env: dict, ref: str, timeout: float, required: list[str] | None = None) -> str:
