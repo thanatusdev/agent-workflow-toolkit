@@ -38,7 +38,7 @@ These rules apply to every repository. System, organization and repository instr
 
 ## Session hygiene
 - Start a fresh session for an unrelated task.
-- Stay in the smart zone, about the first 120k tokens of context. Near it, or when the next step won't fit, stop at a clean point: compact if you stay on the same task, or write the handoff so a fresh session continues. Keep the active constraints.
+- Stay in the smart zone, about the first 150k tokens of context. Near it, or when the next step won't fit, stop at a clean point: compact if you stay on the same task, or write the handoff so a fresh session continues. Keep the active constraints.
 
 ## Output economy
 - Read a file once, batch independent tool calls, and wait on events rather than polling.

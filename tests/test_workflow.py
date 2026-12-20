@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -1119,6 +1120,172 @@ class OrcaShortcutTests(Base):
         # A non-issue ID still needs a request.
         self.assertEqual(self.cli("start", "fix-1", "codex")[0], wf.REFUSED)
 
+    def script_gh(self, *views):
+        """Make `gh pr view` return the given PR infos in order (the last one repeats)."""
+        calls, queue = [], list(views)
+        timeouts = self.gh_timeouts = []
+
+        def fake(env, *args, **kw):
+            calls.append(args)
+            timeouts.append(kw.get("timeout"))
+            info = queue.pop(0) if len(queue) > 1 else queue[0]
+            return subprocess.CompletedProcess(args, 0, json.dumps(info), "")
+
+        sleeps = []
+        for target, repl in ((wf, ("_gh", fake)), (wf.time, ("sleep", sleeps.append))):
+            patcher = mock.patch.object(target, repl[0], repl[1])
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return calls, sleeps
+
+    @staticmethod
+    def pr(sha="aaa111", state="OPEN", checks=()):
+        return {"headRefOid": sha, "state": state, "statusCheckRollup": list(checks)}
+
+    OK_RUN = {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS"}
+    RUNNING = {"__typename": "CheckRun", "status": "IN_PROGRESS", "conclusion": ""}
+
+    def review_after_ci(self, *extra):
+        return self.cli("review", "42", "codex", "--after-ci", "--pr", "o/r#7", *extra)
+
+    def test_review_after_ci_launches_once_every_check_passed_on_one_head(self):
+        calls, sleeps = self.script_gh(
+            self.pr(checks=[]),                                    # not registered yet
+            self.pr(checks=[self.RUNNING, self.OK_RUN]),           # pending
+            self.pr(checks=[self.OK_RUN, {"__typename": "StatusContext", "state": "SUCCESS"},
+                            {**self.OK_RUN, "conclusion": "SKIPPED"}]),
+            self.pr(checks=[self.OK_RUN, {"__typename": "StatusContext", "state": "SUCCESS"},
+                            {**self.OK_RUN, "conclusion": "SKIPPED"}]))  # same set, again
+        code, out = self.review_after_ci()
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(len(sleeps), 3)
+        self.assertEqual(calls[0][:5], ("pr", "view", "7", "-R", "o/r"))
+        args = self.orca_args()
+        self.assertEqual(args[:2], ["agent", "launch"])
+        prompt = args[args.index("--prompt") + 1]
+        self.assertIn("CI passed on commit aaa111", prompt)
+        self.assertIn("`## Handoff` comment on issue #42", prompt)
+
+    def test_review_after_ci_refuses_when_ci_is_not_a_clean_pass(self):
+        cancelled = {**self.OK_RUN, "conclusion": "CANCELLED"}
+        cases = {
+            "cancelled": [self.pr(checks=[cancelled])],
+            "failed": [self.pr(checks=[self.RUNNING, {**self.OK_RUN, "conclusion": "FAILURE"}])],
+            "status error": [self.pr(checks=[{"__typename": "StatusContext", "state": "ERROR"}])],
+            "merged": [self.pr(state="MERGED", checks=[self.OK_RUN])],
+            "new push while pending": [self.pr(checks=[self.RUNNING]),
+                                       self.pr(sha="bbb222", checks=[self.OK_RUN])],
+            "no checks ever": [self.pr(checks=[])],
+            "too many checks": [self.pr(checks=[self.OK_RUN] * 100)],
+            "late job after a fast pass": [
+                self.pr(checks=[{**self.OK_RUN, "name": "lint"}]),
+                self.pr(checks=[{**self.OK_RUN, "name": "lint"}, {**self.RUNNING, "name": "test"}]),
+                self.pr(checks=[{**self.OK_RUN, "name": "lint"},
+                                {**self.OK_RUN, "name": "test"}, {**self.OK_RUN, "name": "e2e"}]),
+                self.pr(checks=[{**self.OK_RUN, "name": "lint"}, {**self.OK_RUN, "name": "test"},
+                                {**self.OK_RUN, "conclusion": "FAILURE", "name": "e2e"}])],
+        }
+        for name, views in cases.items():
+            with self.subTest(name):
+                self.script_gh(*views)
+                with mock.patch.object(wf, "CI_NO_CHECKS_GRACE", -1):
+                    self.assertEqual(self.review_after_ci()[0], wf.REFUSED)
+                self.assertFalse(self.log.exists())
+        # A pass that is confirmed only after the deadline does not launch.
+        self.script_gh(self.pr(checks=[self.OK_RUN]))
+        clock = iter([0, 0, 120])  # started, first pass seen, second pass seen after 2 minutes
+        with mock.patch.object(wf.time, "monotonic", side_effect=lambda: next(clock)):
+            self.assertEqual(self.review_after_ci("--wait", "1")[0], wf.REFUSED)
+        self.assertFalse(self.log.exists())
+
+    def test_review_after_ci_waits_for_required_checks_that_register_late(self):
+        lint = {**self.OK_RUN, "name": "lint"}
+        test = {**self.OK_RUN, "name": "test"}
+        status = {"__typename": "StatusContext", "state": "SUCCESS", "context": "ci/build"}
+        # lint passes on three polls, but the required jobs only appear on the fourth
+        calls, sleeps = self.script_gh(self.pr(checks=[lint]), self.pr(checks=[lint]),
+                                       self.pr(checks=[lint]), self.pr(checks=[lint, test, status]),
+                                       self.pr(checks=[lint, test, status]))
+        code, out = self.review_after_ci("--require", "test", "--require", "ci/build")
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(len(calls), 5)
+        # A required check that never registers means no reviewer, even when nothing is reported.
+        for views in ([self.pr(checks=[lint])], [self.pr(checks=[])]):
+            self.script_gh(*views)
+            clock = iter([0, 0, 61, 61])
+            with mock.patch.object(wf.time, "monotonic", side_effect=lambda: next(clock)):
+                self.assertEqual(self.review_after_ci("--wait", "1", "--require", "test")[0],
+                                 wf.REFUSED)
+        self.assertEqual(self.cli("review", "42", "codex", "--require", "test")[0], wf.REFUSED)
+
+    def test_review_after_ci_sees_same_named_jobs_from_two_workflows(self):
+        one = {**self.OK_RUN, "name": "test", "workflowName": "ci"}
+        two = {**self.OK_RUN, "name": "test", "workflowName": "e2e"}
+        calls, sleeps = self.script_gh(self.pr(checks=[one]), self.pr(checks=[one, two]),
+                                       self.pr(checks=[one, two]))
+        self.assertEqual(self.review_after_ci()[0], wf.OK)
+        self.assertEqual(len(sleeps), 2)  # the second poll changed the inventory: wait again
+
+    def test_review_after_ci_requirement_needs_its_own_job_per_name(self):
+        one = {**self.OK_RUN, "name": "test", "workflowName": "ci"}
+        two = {**self.OK_RUN, "name": "test", "workflowName": "e2e"}
+        status = {"__typename": "StatusContext", "state": "SUCCESS", "context": "e2e:test"}
+        # the same name twice needs two jobs: one reported job never satisfies both
+        self.script_gh(self.pr(checks=[one]))
+        clock = iter([0, 0, 61, 61])
+        with mock.patch.object(wf.time, "monotonic", side_effect=lambda: next(clock)):
+            self.assertEqual(self.review_after_ci("--wait", "1", "--require", "test",
+                                                  "--require", "test")[0], wf.REFUSED)
+        self.script_gh(self.pr(checks=[one, two]))
+        self.assertEqual(self.review_after_ci("--require", "test", "--require", "test")[0], wf.OK)
+        # names match exactly, in any order; a status context is its own name
+        for flags in (["test", "e2e:test"], ["e2e:test", "test"]):
+            self.assertEqual(wf._missing([one, status], flags), [], flags)
+        self.assertEqual(wf._missing([one, status], ["test", "test"]), ["test"])
+        self.assertEqual(wf._missing([status], ["ci:test"]), ["ci:test"])
+
+    def test_review_after_ci_request_timeout_shrinks_to_the_deadline(self):
+        self.script_gh(self.pr(checks=[self.RUNNING]))
+        clock = iter([0, 0, 50, 61])
+        with mock.patch.object(wf.time, "monotonic", side_effect=lambda: next(clock)):
+            self.assertEqual(self.review_after_ci("--wait", "1")[0], wf.REFUSED)
+        self.assertEqual(self.gh_timeouts, [70, 20, 10])  # budget from the real clock, never 120s at the deadline
+
+    def test_review_after_ci_never_sleeps_past_the_deadline(self):
+        _, sleeps = self.script_gh(self.pr(checks=[self.RUNNING]))
+        clock = iter([0, 0, 50, 61])
+        with mock.patch.object(wf.time, "monotonic", side_effect=lambda: next(clock)):
+            self.assertEqual(self.review_after_ci("--wait", "1")[0], wf.REFUSED)
+        self.assertEqual(sleeps, [30, 10])  # the second sleep stops at the 60s deadline
+
+    def test_review_after_ci_does_not_hang_on_a_stalled_gh(self):
+        (self.bin / "gh").write_text("#!/bin/sh\nexit 0\n")
+        (self.bin / "gh").chmod(0o755)
+        with mock.patch.object(wf.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired("gh", 120)):
+            self.assertEqual(self.review_after_ci()[0], wf.REFUSED)
+        self.assertFalse(self.log.exists())
+
+    def test_review_after_ci_argument_and_environment_checks(self):
+        no_gh = dict(self.env, PATH=str(self.tmp / "empty"))
+        self.assertEqual(self.cli("review", "42", "codex", "--after-ci", "--pr", "7",
+                                  env=no_gh)[0], wf.REFUSED)
+        code, out = self.cli("review", "42", "codex", "--after-ci", "--pr", "7", "--dry-run",
+                             env=no_gh)
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("gh pr view 7 --json", out)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.cli("review", "42", "codex", "--after-ci",
+                                  "--pr=--comments=false")[0], wf.REFUSED)
+        _, out = self.cli("review", "42", "codex", "--after-ci", "--dry-run", "--pr",
+                          "https://github.com/o/r/pull/7?a=1&b=2")
+        self.assertIn("'https://github.com/o/r/pull/7?a=1&b=2'", out)
+        self.script_gh(self.pr(checks=[self.RUNNING]))
+        self.assertEqual(self.review_after_ci("--effort", "high")[0], wf.REFUSED)
+        self.assertEqual(self.gh_timeouts, [])  # refused before any wait
+        for bad in (("--after-ci",), ("--pr", "o/r#7")):
+            self.assertEqual(self.cli("review", "42", "codex", *bad)[0], wf.REFUSED, bad)
+
     def test_start_grill_adds_the_interview_step(self):
         self.assertEqual(self.cli("start", "g1", "codex", "x")[0], wf.OK)
         self.assertNotIn("grilling", self.orca_args()[-1])
@@ -1355,19 +1522,21 @@ class ContextGuardTests(unittest.TestCase):
     def test_warns_once_per_step_and_resets_after_compaction(self):
         self.write(50_000)
         self.assertIsNone(self.run_guard())
-        self.write(50_000, 130_000, sidechain_last=True)
+        self.write(50_000, 155_000, sidechain_last=True)
         out = self.run_guard()
         ctx = out["hookSpecificOutput"]
         self.assertEqual(ctx["hookEventName"], "PostToolUse")
-        self.assertIn("about 130k tokens", ctx["additionalContext"])
+        self.assertIn("about 155k tokens", ctx["additionalContext"])
         self.assertIn("task-handoff", ctx["additionalContext"])
-        self.write(160_000)
+        self.write(180_000)
         self.assertIsNone(self.run_guard({"hook_event_name": "UserPromptSubmit"}))
-        self.write(185_000)
-        self.assertIn("185k", self.run_guard()["hookSpecificOutput"]["additionalContext"])
+        self.write(205_000)
+        self.assertIn("205k", self.run_guard()["hookSpecificOutput"]["additionalContext"])
         self.write(30_000)  # after /compact
         self.assertIsNone(self.run_guard())
         self.write(125_000)
+        self.assertIsNone(self.run_guard())
+        self.write(150_000)
         self.assertIsNotNone(self.run_guard())
 
     def test_thresholds_subagents_and_bad_input_stay_silent(self):

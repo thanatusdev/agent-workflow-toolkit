@@ -22,6 +22,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -1696,8 +1697,148 @@ def cmd_switch(args, env: dict, home: Path) -> int:
     return _relaunch(args, env, "takeover", SWITCH_NOTE)
 
 
+CI_POLL_SECONDS = 30
+CI_NO_CHECKS_GRACE = 300  # seconds to wait for the first check to be registered
+GH_TIMEOUT_SECONDS = 120
+MAX_CHECKS = 100  # gh pages beyond this, possibly across commits, so refuse instead
+
+
+def _gh_pr(ref: str) -> list[str]:
+    """gh arguments naming a pull request: owner/repo#N, a URL or a number."""
+    if ref.startswith("-"):
+        raise Refused(f"--pr {ref!r} is not a pull request reference")
+    m = re.fullmatch(r"([\w.-]+/[\w.-]+)#(\d+)", ref)
+    return [m.group(2), "-R", m.group(1)] if m else [ref]
+
+
+def _gh(env: dict, *args: str, timeout: float = GH_TIMEOUT_SECONDS) -> subprocess.CompletedProcess:
+    exe = shutil.which("gh", path=env.get("PATH", ""))
+    if not exe:
+        raise Refused("'gh' is not on PATH; --after-ci needs it to read the pull request")
+    try:
+        return subprocess.run([exe, *args], env=env, text=True, capture_output=True,
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Refused(f"'gh' did not answer within {int(timeout)}s") from None
+
+
+def _pr_info(env: dict, ref: str, timeout: float = GH_TIMEOUT_SECONDS) -> dict:
+    r = _gh(env, "pr", "view", *_gh_pr(ref), "--json", "headRefOid,state,statusCheckRollup",
+            timeout=timeout)
+    try:
+        info = json.loads(r.stdout)
+    except ValueError:
+        info = {}
+    if r.returncode != 0 or not info.get("headRefOid"):
+        raise Refused(f"cannot read pull request {ref}: {(r.stderr or '').strip()[:200]}")
+    return info
+
+
+def ci_state(rollup: list | None) -> str:
+    """pass, fail, pending or none, from the check results GitHub reports for the PR head."""
+    if not rollup:
+        return "none"
+    pending = False
+    for c in rollup:
+        if c.get("__typename") == "StatusContext":
+            st = c.get("state")
+            if st == "SUCCESS":
+                continue
+            if st in ("FAILURE", "ERROR"):
+                return "fail"
+            pending = True
+        elif c.get("status") != "COMPLETED":
+            pending = True
+        elif c.get("conclusion") not in ("SUCCESS", "NEUTRAL", "SKIPPED"):
+            return "fail"  # failed, cancelled, timed out, action required, ...
+    return "pending" if pending else "pass"
+
+
+def _check_names(rollup: list) -> tuple:
+    """The check inventory, as a sorted list so two same-named jobs from different workflows
+    are two entries."""
+    return tuple(sorted((str(c.get("__typename")), str(c.get("workflowName") or ""),
+                         str(c.get("name") or c.get("context"))) for c in rollup))
+
+
+def _missing(rollup: list, required: list[str]) -> list[str]:
+    """The required checks not (yet) reported on the PR head. A requirement is an exact check
+    name (a job name or a status context); each one needs its own check, so repeating a name
+    requires that many jobs, which is how two same-named jobs in different workflows are
+    required."""
+    have: dict[str, int] = {}
+    for c in rollup:
+        name = str(c.get("name") or c.get("context"))
+        have[name] = have.get(name, 0) + 1
+    missing = []
+    for n in required:
+        if have.get(n, 0):
+            have[n] -= 1
+        else:
+            missing.append(n)
+    return missing
+
+
+def wait_for_ci(env: dict, ref: str, timeout: float, required: list[str] | None = None) -> str:
+    """Poll one query that returns the head commit with its checks, so a result always belongs
+    to the commit it names. Returns that commit once the same set of checks has been seen
+    passing on two polls in a row (a fast first check must not hide jobs not yet registered),
+    with every `required` check name among them (a late job cannot be seen otherwise)."""
+    sha, started, passed = "", time.monotonic(), None
+    while True:
+        # A request may not run past the deadline (plus a short grace for the last poll).
+        elapsed = time.monotonic() - started
+        info = _pr_info(env, ref, min(GH_TIMEOUT_SECONDS, max(timeout - elapsed, 0) + 10))
+        rollup = info.get("statusCheckRollup") or []
+        if info.get("state") != "OPEN":
+            raise Refused(f"pull request {ref} is {info.get('state')}, not OPEN")
+        if sha and info["headRefOid"] != sha:
+            raise Refused("a new commit was pushed while waiting; rerun aw review --after-ci")
+        if len(rollup) >= MAX_CHECKS:
+            raise Refused(f"{len(rollup)} checks are too many to verify reliably; no reviewer "
+                          "launched")
+        if not sha:
+            sha = info["headRefOid"]
+            print(f"Waiting for CI on {ref} at {sha[:9]} (no agent is running; Ctrl-C to stop)")
+        state = ci_state(rollup)
+        if state == "fail":
+            raise Refused("CI did not pass on that commit; no reviewer launched")
+        if state == "pass" and _missing(rollup, required or []):
+            state = "pending"  # a required job has not registered yet
+        if state == "pass":
+            names = _check_names(rollup)
+            if passed == names and elapsed <= timeout:
+                return sha
+            passed = names
+        else:
+            passed = None
+            if state == "none" and not required and elapsed > CI_NO_CHECKS_GRACE:
+                raise Refused("no CI checks were reported for the pull request; no reviewer "
+                              "launched")
+        if elapsed > timeout:
+            raise Refused(f"CI had not finished after {int(timeout // 60)} minutes; "
+                          "rerun aw review --after-ci")
+        time.sleep(max(0, min(CI_POLL_SECONDS, timeout - elapsed)))
+
+
 def cmd_review(args, env: dict, home: Path) -> int:
-    return _relaunch(args, env, "reviewer", REVIEW_NOTE)
+    if not args.after_ci:
+        if args.pr or args.require:
+            raise Refused("--pr and --require only apply with --after-ci")
+        return _relaunch(args, env, "reviewer", REVIEW_NOTE)
+    if not args.pr:
+        raise Refused("--after-ci needs --pr REF (owner/repo#N, the pull request URL or its number)")
+    _launch_opts(args)  # refuse bad launch options before a long CI wait
+    if args.dry_run:
+        print(f"$ gh pr view {shlex.join(_gh_pr(args.pr))} --json headRefOid,state,"
+              f"statusCheckRollup   # polled every {CI_POLL_SECONDS}s, no agent running; the "
+              "reviewer launches only if every check passed")
+        sha = "<PR head commit>"
+    else:
+        sha = wait_for_ci(env, args.pr, args.wait * 60, args.require)
+    note = (REVIEW_NOTE + f"\nCI passed on commit {sha}. Review that commit: check it out and "
+            "confirm `git rev-parse HEAD` equals it before reading the diff.")
+    return _relaunch(args, env, "reviewer", note)
 
 
 # --------------------------------------------------------------------------- extra skills
@@ -2041,6 +2182,17 @@ def build_parser() -> argparse.ArgumentParser:
         p = launch_args(sub.add_parser(name, help=hlp))
         p.add_argument("--worktree", help="orca worktree selector (default: name:<ID>, or "
                                           "name:issue-<n>)")
+        if name == "review":
+            p.add_argument("--after-ci", action="store_true",
+                           help="wait for the pull request's CI (polls gh, no agent running) and "
+                                "launch the reviewer only if every check passes; needs --pr")
+            p.add_argument("--pr", help="pull request: owner/repo#N, its URL or number "
+                                        "(with --after-ci)")
+            p.add_argument("--require", action="append", default=[], metavar="NAME",
+                           help="a check name that must also be reported and pass (repeatable; "
+                                "with --after-ci), so a late-registering job cannot be missed")
+            p.add_argument("--wait", type=int, default=120, metavar="MINUTES",
+                           help="give up waiting for CI after this long (default: 120)")
     return ap
 
 

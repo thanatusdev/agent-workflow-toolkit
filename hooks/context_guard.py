@@ -2,7 +2,7 @@
 """agent-workflow context guard: a Claude Code hook (PostToolUse and UserPromptSubmit).
 
 Every API call re-reads the whole context, so a long session costs tokens on every turn.
-Once the context passes AW_CONTEXT_WARN tokens (default 120000), this hook tells the agent,
+Once the context passes AW_CONTEXT_WARN tokens (default 150000), this hook tells the agent,
 once, to finish the current step and hand off to a fresh session; it repeats every
 AW_CONTEXT_STEP tokens (default 50000) after that. Otherwise it prints nothing.
 
@@ -70,7 +70,7 @@ def main() -> int:
     tokens = context_tokens(transcript)
     if tokens is None:
         return 0
-    warn = int(os.environ.get("AW_CONTEXT_WARN") or 120_000)
+    warn = int(os.environ.get("AW_CONTEXT_WARN") or 150_000)
     step = int(os.environ.get("AW_CONTEXT_STEP") or 50_000)
     sid = re.sub(r"[^A-Za-z0-9_-]", "_", str(event.get("session_id") or transcript.stem))
     state = Path(tempfile.gettempdir()) / f"aw-context-guard-{sid}"

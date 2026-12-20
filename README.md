@@ -1,6 +1,6 @@
 # agent-workflow
 
-A small, provider-neutral workflow toolkit for coding agents (Claude Code, Codex CLI, Antigravity CLI `agy`, and Gemini CLI if you use it), with or without Orca. It is a few Markdown files and one standard-library Python script. There is no daemon, no telemetry and no dependency to install. Nothing touches the network except `install-extras --apply`, which you run yourself to download optional third-party skills.
+A small, provider-neutral workflow toolkit for coding agents (Claude Code, Codex CLI, Antigravity CLI `agy`, and Gemini CLI if you use it), with or without Orca. It is a few Markdown files and one standard-library Python script. There is no daemon, no telemetry and no dependency to install. Nothing touches the network except `install-extras --apply`, which you run yourself to download optional third-party skills, and `review --after-ci`, which asks GitHub through `gh` about one pull request.
 
 It does three things:
 
@@ -55,14 +55,14 @@ Useful flags:
 - `--follow-symlinks`
 - `--force-modified`
 - bootstrap only: `--adapters claude` (default) `|claude,gemini|none`, `--with-multi-agent`, `--tracker auto|github|local` (default `auto`: GitHub when a remote is on github.com), `--allow-non-git`
-- start, switch, review: `--dry-run` (print the `orca` command only), `--model ID --effort LEVEL` (start with `claude` defaults to `--model opusplan`); start also `--grill`, `--base REF` (default: the repo's base ref in Orca), `--branch`, `--repo`; switch and review also `--worktree SELECTOR` (default `name:<ID>`, or `name:issue-<n>`)
+- start, switch, review: `--dry-run` (print the `orca` command only), `--model ID --effort LEVEL` (start with `claude` defaults to `--model opusplan`); start also `--grill`, `--base REF` (default: the repo's base ref in Orca), `--branch`, `--repo`; switch and review also `--worktree SELECTOR` (default `name:<ID>`, or `name:issue-<n>`); review also `--after-ci --pr REF [--require NAME ...]` (`REF` is `owner/repo#N`, the PR URL or its number): polls `gh pr view` (needs `gh`; no agent runs while it waits; `--wait MINUTES`, default 120; a request already running at the deadline may finish up to about 10s late) and launches the reviewer only if the same set of checks on the PR head passed on two polls in a row, told to review that exact commit. `--require NAME` (repeatable; exact check name, and repeating a name requires that many jobs, e.g. `--require test --require test` for a `test` job in each of two workflows) also waits for those checks to be reported and pass, which catches a job that registers late; without it a job that registers more than about a minute after the others can be missed. It stays running in your terminal until then; close it and nothing launches. A cancelled or failed check, a closed PR, a new commit, no checks within 5 minutes (not with `--require`: that waits for `--wait`), 100 or more checks, or the timeout means no reviewer
 - install-extras: `--skill NAME` (repeatable; any skill from `mattpocock/skills`), `--targets`
 
 ## Context budget
 Every API call re-reads the whole context, so a long session pays for its history on every turn. In one project's logs (79 Claude Code sessions), 87% of cache-read tokens came from calls with more than 200k tokens of context and only 3% from calls under 120k, although the rules already asked agents to stay under 120k. Current Claude models default to a 1M-token window, so auto-compaction rarely triggers in time.
 
 `aw install-claude-settings --apply` adds three things to Claude Code's `settings.json` (in `$CLAUDE_CONFIG_DIR` when that is set, else `~/.claude`):
-- **Context guard hook** (`PostToolUse` and `UserPromptSubmit`): once the context passes 120k tokens, it tells the agent, in one line, to finish the current step, write the handoff and suggest a fresh session; it repeats every 50k. It reads the last usage record from the session transcript, prints nothing otherwise, and never fails a session. Tune it with `AW_CONTEXT_WARN` and `AW_CONTEXT_STEP` in `settings.json`'s `env`.
+- **Context guard hook** (`PostToolUse` and `UserPromptSubmit`): once the context passes 150k tokens, it tells the agent, in one line, to finish the current step, write the handoff and suggest a fresh session; it repeats every 50k. It reads the last usage record from the session transcript, prints nothing otherwise, and never fails a session. Tune it with `AW_CONTEXT_WARN` and `AW_CONTEXT_STEP` in `settings.json`'s `env`.
 - **`CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000`**: a hard ceiling. Compaction summarizes and loses detail, so the hook aims to hand off first. `--compact-window N` changes it; `0` leaves it alone.
 - **`model: opusplan`**: Opus in plan mode, Sonnet to execute. `--model ID` picks another; `none` leaves it alone. A `--model` flag on the `claude` command line (some launchers pass one) overrides this setting.
 
@@ -290,7 +290,7 @@ The `orca` flags come from `orca worktree create --help` and `orca agent launch 
 
 Without Orca, use plain `git worktree add` with the same prompts. Either way: one worktree and branch per task, and a `HANDOFF.md` before switching provider. Global rules exist only on hosts where you installed them.
 
-The toolkit calls no model, paid API or MCP. Only `start`, `switch` and `review` call Orca, one command each, when you run them. Only `install-extras --apply` touches the network. Without Orca the workflow is the same, with `git worktree add` and your terminals.
+The toolkit calls no model, paid API or MCP. Only `start`, `switch` and `review` call Orca, one command each, when you run them. Only `install-extras --apply` and `review --after-ci` (through `gh`) touch the network. Without Orca the workflow is the same, with `git worktree add` and your terminals.
 
 ## Tests and demo
 ```sh

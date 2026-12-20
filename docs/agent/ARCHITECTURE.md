@@ -3,7 +3,7 @@
 A map for agents and new contributors. Keep it to what the code layout doesn't make obvious. Link to detailed docs; don't copy them.
 
 ## System summary
-`scripts/workflow.py` is the whole CLI. It reads the canonical sources in this repo (`global/AGENT_RULES.md`, `skills/`, `templates/`) and writes them into user-level CLI files as hash-stamped managed blocks (`<!-- BEGIN agent-workflow:<id> v=… sha256=… -->`), or into a target repo as new files. Installed skills carry a `.agent-workflow.json` ownership marker. Backups go to the state dir (`AGENT_WORKFLOW_STATE_DIR`, else under the home directory). The Orca shortcuts (`start`, `switch`, `review`) only build and run one `orca` command each.
+`scripts/workflow.py` is the whole CLI. It reads the canonical sources in this repo (`global/AGENT_RULES.md`, `skills/`, `templates/`) and writes them into user-level CLI files as hash-stamped managed blocks (`<!-- BEGIN agent-workflow:<id> v=… sha256=… -->`), or into a target repo as new files. Installed skills carry a `.agent-workflow.json` ownership marker. Backups go to the state dir (`AGENT_WORKFLOW_STATE_DIR`, else under the home directory). The Orca shortcuts (`start`, `switch`, `review`) only build and run one `orca` command each; `review --after-ci` first polls `gh pr view` until the PR's checks pass.
 
 ## Components
 | Component | Path | Responsibility |
