@@ -932,11 +932,22 @@ def git(cwd: Path, *argv: str) -> str | None:
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+def git_toplevel(cwd: Path) -> str | None:
+    """The repository root, keeping spaces a directory name may end with."""
+    try:
+        r = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = r.stdout[:-1] if r.stdout.endswith("\n") else r.stdout
+    return out if r.returncode == 0 and out else None
+
+
 def project_root(path: str, allow_non_git: bool) -> Path:
     p = Path(path).expanduser().resolve()
     if not p.is_dir():
         raise Refused(f"{p} is not a directory")
-    top = git(p, "rev-parse", "--show-toplevel")
+    top = git_toplevel(p)
     if top:
         return Path(top).resolve()
     if allow_non_git:
@@ -1577,7 +1588,7 @@ def worktree_name(task_id: str) -> str:
 
 
 def cmd_prompt(args, env: dict, home: Path) -> int:
-    root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel") or ".")
+    root = Path(git_toplevel(Path.cwd()) or ".")
     prompts = launch_prompts(root)
     if args.role not in prompts:
         print(f"Refused: unknown role '{args.role}'; choose from {', '.join(prompts)}")
@@ -1683,7 +1694,7 @@ def _note_missing_grilling(agent: str, home: Path, env: dict) -> None:
 
 
 def _relaunch(args, env: dict, role: str, note: str) -> int:
-    root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel") or ".")
+    root = Path(git_toplevel(Path.cwd()) or ".")
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
     cmd = ["orca", "agent", "launch", "--worktree", selector, "--agent", args.agent,
@@ -1907,6 +1918,7 @@ GUARD = "context_guard.py"
 GUARD_EVENTS = {"PostToolUse": "*", "UserPromptSubmit": None, "Stop": None}  # event -> matcher
 OWNED_FILE = "settings-owned.json"  # settings values this toolkit set, so uninstall removes only those
 COMPACT_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+COMMANDS_KEY = "_hook_commands"  # in the owned file, next to the owned settings keys
 WORKFLOW_ENV = "AW_WORKFLOW_SCRIPT"  # where the guard finds `switch` for the automatic handoff
 LEGACY_GUARD_EVENTS = ("PreCompact",)  # hooks an earlier version installed; removed on every run
 
@@ -1916,21 +1928,24 @@ def claude_config_dir(home: Path, env: dict) -> Path:
     return Path(cfg).expanduser() if cfg else home / ".claude"
 
 
-def _is_guard_command(h, script: Path) -> bool:
-    """Exactly the command this profile's install writes: `python3 <script>`."""
+def _is_guard_command(h, script: Path, known: frozenset = frozenset()) -> bool:
+    """A command this toolkit wrote: `python3 <script>`, here (also through a symlinked path)
+    or recorded in the owned file (so a moved profile still cleans up its old entries)."""
     if not isinstance(h, dict):
         return False
+    cmd = str(h.get("command", ""))
+    if cmd in known:
+        return True
     try:
-        parts = shlex.split(str(h.get("command", "")))
-        # Resolved, so the same profile reached through a symlinked path still matches.
+        parts = shlex.split(cmd)
         return (len(parts) == 2 and parts[0] == "python3"
                 and Path(parts[1]).resolve() == Path(script).resolve())
     except ValueError:
         return False
 
 
-def _is_guard_entry(entry, script: Path) -> bool:
-    return isinstance(entry, dict) and any(_is_guard_command(h, script)
+def _is_guard_entry(entry, script: Path, known: frozenset = frozenset()) -> bool:
+    return isinstance(entry, dict) and any(_is_guard_command(h, script, known)
                                            for h in entry.get("hooks") or [])
 
 
@@ -1972,21 +1987,22 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
     if not isinstance(settings, dict):
         raise Refused(f"{settings_path} is not a JSON object")
     owned = json.loads(owned_path.read_text("utf-8")) if owned_path.is_file() else {}
+    known = frozenset(owned.pop(COMMANDS_KEY, []))  # hook commands earlier installs wrote
     new = json.loads(json.dumps(settings))
     lines, new_owned = [], {}
 
     command = f"python3 {shlex.quote(str(script))}"
     for event, matcher in {**GUARD_EVENTS, **dict.fromkeys(LEGACY_GUARD_EVENTS)}.items():
-        if not any(_is_guard_entry(e, script) for e in _get(new, f"hooks.{event}") or []) and (
+        if not any(_is_guard_entry(e, script, known) for e in _get(new, f"hooks.{event}") or []) and (
                 mode != "install" or event not in GUARD_EVENTS):
             continue  # nothing of ours here: leave it, even if empty
         entries, had = [], False
         for e in _get(new, f"hooks.{event}") or []:
-            if not _is_guard_entry(e, script):
+            if not _is_guard_entry(e, script, known):
                 entries.append(e)
                 continue
             had = True
-            rest = [h for h in e["hooks"] if not _is_guard_command(h, script)]
+            rest = [h for h in e["hooks"] if not _is_guard_command(h, script, known)]
             if rest:  # keep other callbacks the user grouped with ours
                 entries.append({**e, "hooks": rest})
         if mode == "install" and event in GUARD_EVENTS:
@@ -2046,6 +2062,8 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
     lines.append(f"script {script}: " + ("current" if src == old_script else
                                          "create" if old_script is None else
                                          "update" if src else "delete"))
+    if mode == "install":
+        new_owned[COMMANDS_KEY] = [command]
     owned_bytes = (json.dumps(new_owned, indent=2) + "\n").encode("utf-8") if new_owned else None
     old_owned = owned_path.read_bytes() if owned_path.is_file() else None
     if owned_bytes != old_owned:

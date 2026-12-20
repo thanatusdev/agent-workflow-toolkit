@@ -1467,6 +1467,19 @@ class ClaudeSettingsTests(Base):
                              env={**self.env, "CLAUDE_CONFIG_DIR": str(link)})
         self.assertNotIn("context_guard", self.settings.read_text())
 
+    def test_a_moved_profile_still_cleans_up_its_recorded_command(self):
+        self.cli("install-claude-settings", "--apply")
+        old = json.loads(self.settings.read_text())["hooks"]["Stop"][0]["hooks"][0]["command"]
+        moved = self.tmp / "moved"
+        shutil.copytree(self.home / ".claude", moved)
+        shutil.rmtree(self.home / ".claude")
+        env = {**self.env, "CLAUDE_CONFIG_DIR": str(moved)}
+        self.cli("install-claude-settings", "--apply", env=env)
+        s = (moved / "settings.json").read_text()
+        self.assertNotIn(old, s)
+        self.cli("uninstall-claude-settings", "--apply", env=env)
+        self.assertNotIn("context_guard", (moved / "settings.json").read_text())
+
     def test_uninstall_leaves_empty_arrays_of_a_profile_never_installed(self):
         s = json.loads(self.settings.read_text())
         s["hooks"]["Stop"] = []
@@ -1658,6 +1671,31 @@ class ContextGuardTests(unittest.TestCase):
         out = self.run_guard({"hook_event_name": "Stop", "cwd": str(other), "session_id": "o"},
                              AW_WORKFLOW_SCRIPT=str(script))  # no project dir: trailing space kept
         self.assertIn(f"'path:{other.resolve()}'", out["reason"])
+
+    def test_after_the_launch_the_old_session_takes_no_prompts_until_it_shrinks(self):
+        script = self.tmp / "workflow.py"
+        script.write_text("")
+        env = {"AW_WORKFLOW_SCRIPT": str(script)}
+        prompt = {"hook_event_name": "UserPromptSubmit"}
+        self.write(190_000)
+        self.assertNotIn("decision", self.run_guard({**prompt, "session_id": "p"}, **env) or {})
+        self.assertIsNotNone(self.run_guard({"hook_event_name": "Stop", "session_id": "p"}, **env))
+        out = self.run_guard({**prompt, "session_id": "p"}, **env)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("/compact", out["reason"])
+        self.write(40_000)  # compacted: the lock lifts for good
+        self.assertIsNone(self.run_guard({**prompt, "session_id": "p"}, **env))
+        self.write(190_000)
+        self.assertNotIn("decision", self.run_guard({**prompt, "session_id": "p"}, **env) or {})
+        # Without the path there is no automatic launch and so no lock.
+        self.assertIsNotNone(self.run_guard({"hook_event_name": "Stop", "session_id": "q"}))
+        self.assertNotIn("decision", self.run_guard({**prompt, "session_id": "q"}) or {})
+
+    def test_the_repo_root_keeps_a_trailing_space(self):
+        d = self.tmp / "repo "
+        d.mkdir()
+        subprocess.run(["git", "init", "-q", str(d)], check=True)
+        self.assertEqual(wf.git_toplevel(d), str(d.resolve()))
 
     def test_a_bad_warning_setting_stays_silent(self):
         self.write(190_000)
