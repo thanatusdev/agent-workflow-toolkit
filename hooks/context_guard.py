@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""agent-workflow context guard: a Claude Code hook (PostToolUse and UserPromptSubmit).
+"""agent-workflow context guard: a Claude Code hook (PostToolUse, UserPromptSubmit and Stop).
 
 Every API call re-reads the whole context, so a long session costs tokens on every turn.
 Once the context passes AW_CONTEXT_WARN tokens (default 150000), this hook tells the agent,
 once, to finish the current step and hand off to a fresh session; it repeats every
-AW_CONTEXT_STEP tokens (default 50000) after that. Otherwise it prints nothing.
+AW_CONTEXT_STEP tokens (default 50000) after that. On Stop, past AW_CONTEXT_BLOCK tokens
+(default 200000; 0 turns it off) it blocks the agent from ending its turn once per step, so it
+writes the handoff first; a stop already forced by a hook always passes. Otherwise it prints
+nothing.
 
 Reads the context size from the last main-thread API usage in the session transcript.
 Standard library only. Any error exits 0 silently: a hook must never break a session.
@@ -51,6 +54,13 @@ def message(tokens: int) -> str:
             "user to continue in a fresh session. Don't start new exploration in this one.")
 
 
+def block_message(tokens: int) -> str:
+    return (f"Context is about {tokens // 1000}k tokens, past the limit for this session. Before "
+            "stopping: write the handoff now (task-handoff skill), then give the user the exact "
+            "command to continue in a fresh session (`aw switch <ID> <agent>` or `aw start`). "
+            "Do not continue the task in this session.")
+
+
 def decide(tokens: int, warned_at: int, warn: int, step: int) -> tuple[bool, int]:
     """(should warn now, new warned_at). A drop below warned_at means /compact or /clear ran."""
     if tokens < warned_at:
@@ -58,6 +68,24 @@ def decide(tokens: int, warned_at: int, warn: int, step: int) -> tuple[bool, int
     if tokens >= warn and (warned_at == 0 or tokens >= warned_at + step):
         return True, tokens
     return False, warned_at
+
+
+def stop(event: dict, tokens: int, sid: str) -> int:
+    block = int(os.environ.get("AW_CONTEXT_BLOCK") or 200_000)
+    if block <= 0 or event.get("stop_hook_active"):
+        return 0  # off, or this stop was already forced by a hook: let the handoff finish
+    step = int(os.environ.get("AW_CONTEXT_STEP") or 50_000)
+    state = Path(tempfile.gettempdir()) / f"aw-context-block-{sid}"
+    try:
+        blocked_at = int(state.read_text())
+    except (OSError, ValueError):
+        blocked_at = 0
+    fire, new = decide(tokens, blocked_at, block, step)
+    if new != blocked_at:
+        state.write_text(str(new))
+    if fire:
+        print(json.dumps({"decision": "block", "reason": block_message(tokens)}))
+    return 0
 
 
 def main() -> int:
@@ -73,6 +101,8 @@ def main() -> int:
     warn = int(os.environ.get("AW_CONTEXT_WARN") or 150_000)
     step = int(os.environ.get("AW_CONTEXT_STEP") or 50_000)
     sid = re.sub(r"[^A-Za-z0-9_-]", "_", str(event.get("session_id") or transcript.stem))
+    if event.get("hook_event_name") == "Stop":
+        return stop(event, tokens, sid)
     state = Path(tempfile.gettempdir()) / f"aw-context-guard-{sid}"
     try:
         warned_at = int(state.read_text())

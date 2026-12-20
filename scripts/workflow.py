@@ -1904,7 +1904,7 @@ def cmd_install_extras(args, env: dict, home: Path) -> int:
 
 HOOKS_DIR = TOOLKIT_ROOT / "hooks"
 GUARD = "context_guard.py"
-GUARD_EVENTS = {"PostToolUse": "*", "UserPromptSubmit": None}  # event -> matcher
+GUARD_EVENTS = {"PostToolUse": "*", "UserPromptSubmit": None, "Stop": None}  # event -> matcher
 OWNED_FILE = "settings-owned.json"  # settings values this toolkit set, so uninstall removes only those
 COMPACT_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
 

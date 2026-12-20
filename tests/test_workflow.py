@@ -1393,6 +1393,7 @@ class ClaudeSettingsTests(Base):
         self.assertEqual(len(post), 2)
         self.assertIn("agent-workflow/context_guard.py", post[1]["hooks"][0]["command"])
         self.assertIn("UserPromptSubmit", s["hooks"])
+        self.assertIn("Stop", s["hooks"])
         script = self.home / ".claude" / "agent-workflow" / "context_guard.py"
         self.assertEqual(script.read_bytes(), GUARD_PATH.read_bytes())
         self.assertTrue(os.access(script, os.X_OK))
@@ -1425,6 +1426,7 @@ class ClaudeSettingsTests(Base):
         self.assertEqual(after["model"], "sonnet")
         self.assertEqual(after["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "150000")
         self.assertNotIn("UserPromptSubmit", after.get("hooks", {}))
+        self.assertNotIn("Stop", after.get("hooks", {}))
 
     def test_hand_edit_after_install_is_kept_on_uninstall(self):
         self.cli("install-claude-settings", "--apply")
@@ -1503,6 +1505,24 @@ class ContextGuardTests(unittest.TestCase):
         self.assertIsNone(self.run_guard())
         self.write(150_000)
         self.assertIsNotNone(self.run_guard())
+
+    def test_stop_blocks_once_past_the_line_and_lets_the_handoff_finish(self):
+        stop = {"hook_event_name": "Stop"}
+        self.write(180_000)
+        self.assertIsNone(self.run_guard(stop))
+        self.write(210_000)
+        out = self.run_guard(stop)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("task-handoff", out["reason"])
+        self.assertIn("210k", out["reason"])
+        self.assertIsNone(self.run_guard(stop))  # same step: no second block
+        self.write(215_000)
+        self.assertIsNone(self.run_guard({**stop, "stop_hook_active": True}))
+        self.write(262_000)
+        self.assertIsNotNone(self.run_guard(stop))  # next step
+        self.write(262_000)
+        self.assertIsNone(self.run_guard(stop, AW_CONTEXT_BLOCK="0"))
+        self.assertIsNone(self.run_guard({**stop, "agent_id": "a1"}))
 
     def test_thresholds_subagents_and_bad_input_stay_silent(self):
         self.write(90_000)
