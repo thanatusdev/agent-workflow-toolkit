@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -1474,10 +1475,13 @@ class ClaudeSettingsTests(Base):
         self.cli("install-claude-settings", "--apply")
         old = "python3 /gone/old-profile/agent-workflow/context_guard.py"
         s = json.loads(self.settings.read_text())
+        s["hooks"]["PreCompact"] = [{"hooks": [{"type": "command", "command":
+            "TOKEN=SECRET python3 /gone/old-profile/agent-workflow/context_guard.py"}]}]
         s["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": old}]})
         self.settings.write_text(json.dumps(s))
         code, out = self.cli("install-claude-settings", "--apply")
-        self.assertIn("left alone, calls another profile's guard", out)
+        self.assertIn("left alone, calls a guard script outside this profile", out)
+        self.assertNotIn("SECRET", out)
         self.cli("uninstall-claude-settings", "--apply")
         self.assertIn(old, self.settings.read_text())
 
@@ -1647,7 +1651,8 @@ class ContextGuardTests(unittest.TestCase):
         self.assertIn(f"{script} switch <ID> claude --worktree", out["reason"])
         self.assertIn('"path:$(git rev-parse --show-toplevel)"', out["reason"])  # survives spaces
         self.assertIn("in your chat reply", out["reason"])
-        self.assertIn("only digits", out["reason"])
+        self.assertIn("digits alone", out["reason"])
+        self.assertIn("`issue/<n>` means <n>", out["reason"])
         self.assertIn("issue/<n>", out["reason"])
         self.assertIn("do not retry", out["reason"])
         out = self.run_guard({**stop, "session_id": "b"},
@@ -1709,6 +1714,28 @@ class ContextGuardTests(unittest.TestCase):
         for t in threads:
             t.join()
         self.assertEqual(sum(r is not None for r in results), 1)
+
+    def test_the_lock_file_fallback_without_fcntl_is_exclusive(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("guard_nolock", GUARD_PATH)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.fcntl = None
+        lock, order = self.tmp / "lock-x", []
+
+        def go(n):
+            with mod.locked(lock):
+                order.append(("in", n))
+                time.sleep(0.05)
+                order.append(("out", n))
+
+        threads = [threading.Thread(target=go, args=(n,)) for n in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual([k for k, _ in order], ["in", "out"] * 4)  # never interleaved
+        self.assertFalse(lock.exists())
 
     def test_the_repo_root_keeps_a_trailing_space(self):
         d = self.tmp / "repo "

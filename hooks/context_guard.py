@@ -17,6 +17,7 @@ Installed by `workflow.py install-claude-settings`; edit it in the toolkit, not 
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -24,6 +25,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 try:
@@ -74,10 +76,11 @@ def block_message(tokens: int, root: str = "") -> str:
         sel = shlex.quote("path:" + root) if root else '"path:$(git rev-parse --show-toplevel)"'
         return head + (
             "Then start the fresh session yourself, with no need to ask the user: take <ID> from "
-            "the branch (`issue/<n>` means <n>, `task/<id>` means <id>, but an <id> of only digits cannot name a local task) and run with your Bash "
+            "the branch (`issue/<n>` means <n>; `task/<id>` means <id>, except that digits alone "
+            "name a GitHub issue, not a local task, so then there is no ID) and run with your Bash "
             f"tool `cd {top} && python3 {shlex.quote(script)} switch <ID> claude --worktree {sel}`. "
-            "If the branch is neither, or the "
-            "ID is only digits, there is no task ID to launch with: write the handoff in your chat reply (state, changed files, checks, next "
+            "If there is no ID (any other branch, or a `task/` branch of only digits), do not "
+            "launch: write the handoff in your chat reply (state, changed files, checks, next "
             "steps) and tell the user to continue in a fresh session with it. If the command "
             "fails (for example `orca` is not on PATH), do not retry: report the error and give "
             "the user the same command, with `--dry-run` removed, to run themselves. After a "
@@ -158,10 +161,31 @@ def stop(event: dict, tokens: int, sid: str) -> int:
     if block <= 0 or step <= 0:
         return 0
     d = state_dir()
-    with open(d / f"lock-{sid}", "a") as lock:
-        if fcntl:
-            fcntl.flock(lock, fcntl.LOCK_EX)  # two overlapping Stops must not both block
+    with locked(d / f"lock-{sid}"):  # two overlapping Stops must not both block
         return stop_locked(event, tokens, sid, d, block, step)
+
+
+@contextlib.contextmanager
+def locked(path: Path):
+    """An exclusive lock on `path`: flock where there is one, else a lock file made atomically."""
+    if fcntl:
+        with open(path, "a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            yield
+        return
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except FileExistsError:
+            if time.monotonic() > deadline:  # a stale lock from a crash: take it over
+                break
+            time.sleep(0.02)
+    try:
+        yield
+    finally:
+        path.unlink(missing_ok=True)
 
 
 def stop_locked(event: dict, tokens: int, sid: str, d: Path, block: int, step: int) -> int:
