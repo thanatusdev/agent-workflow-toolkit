@@ -936,10 +936,10 @@ def git_toplevel(cwd: Path) -> str | None:
     """The repository root, keeping spaces a directory name may end with."""
     try:
         r = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    out = r.stdout[:-1] if r.stdout.endswith("\n") else r.stdout
+    out = os.fsdecode(r.stdout[:-1] if r.stdout.endswith(b"\n") else r.stdout)  # no \r translation
     return out if r.returncode == 0 and out else None
 
 
@@ -1925,7 +1925,7 @@ LEGACY_GUARD_EVENTS = ("PreCompact",)  # hooks an earlier version installed; rem
 
 def claude_config_dir(home: Path, env: dict) -> Path:
     cfg = env.get("CLAUDE_CONFIG_DIR")
-    return Path(cfg).expanduser() if cfg else home / ".claude"
+    return Path(cfg).expanduser().absolute() if cfg else home / ".claude"  # hooks need absolute paths
 
 
 def _is_guard_command(h, script: Path, known: frozenset = frozenset()) -> bool:
@@ -1945,9 +1945,21 @@ def _is_guard_command(h, script: Path, known: frozenset = frozenset()) -> bool:
         return False
 
 
+def _hooks_of(entry) -> list:
+    """The callbacks of a hook group; anything malformed counts as none."""
+    hooks = entry.get("hooks") if isinstance(entry, dict) else None
+    return hooks if isinstance(hooks, list) else []
+
+
 def _is_guard_entry(entry, script: Path, known: frozenset = frozenset()) -> bool:
-    return isinstance(entry, dict) and any(_is_guard_command(h, script, known)
-                                           for h in entry.get("hooks") or [])
+    return any(_is_guard_command(h, script, known) for h in _hooks_of(entry))
+
+
+def _pristine(h) -> bool:
+    """A callback exactly as this toolkit writes it; a changed timeout or flag means the user
+    edited it, so it is theirs."""
+    return (isinstance(h, dict) and set(h) == {"type", "command", "timeout"}
+            and h["type"] == "command" and h["timeout"] == 5)
 
 
 def _guard_entry(command: str, matcher: str | None) -> dict:
@@ -2002,17 +2014,23 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
         if not any(_is_guard_entry(e, script, known) for e in _get(new, f"hooks.{event}") or []) and (
                 mode != "install" or event not in GUARD_EVENTS):
             continue  # nothing of ours here: leave it, even if empty
-        entries, had = [], False
+        entries, had, edited = [], False, False
         for e in _get(new, f"hooks.{event}") or []:
             if not _is_guard_entry(e, script, known):
                 entries.append(e)
                 continue
             had = True
-            rest = [h for h in e["hooks"] if not _is_guard_command(h, script, known)]
-            if rest:  # keep other callbacks the user grouped with ours
+            # Ours and unedited: replaced or removed. Edited by the user: kept as it is.
+            mine = [h for h in _hooks_of(e) if _is_guard_command(h, script, known) and _pristine(h)]
+            edited = edited or any(_is_guard_command(h, script, known) and not _pristine(h)
+                                   for h in _hooks_of(e))
+            rest = [h for h in _hooks_of(e) if not any(h is m for m in mine)]
+            if rest:  # keep edited and other callbacks the user grouped with ours
                 entries.append({**e, "hooks": rest})
-        if mode == "install" and event in GUARD_EVENTS:
+        if mode == "install" and event in GUARD_EVENTS and not edited:
             entries.append(_guard_entry(command, matcher))
+        if edited:
+            lines.append(f"hook {event}: context guard edited by hand, kept as it is")
         if entries:
             new.setdefault("hooks", {})[event] = entries
         elif isinstance(new.get("hooks"), dict):
@@ -2026,7 +2044,7 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
         lines.append(f"hook {event}: context guard, {state}")
     for event, groups in sorted((new.get("hooks") or {}).items() if isinstance(new.get("hooks"), dict) else []):
         for e in (g for g in groups if isinstance(g, dict)) if isinstance(groups, list) else []:
-            for h in e.get("hooks") or []:
+            for h in _hooks_of(e):
                 c = str(h.get("command", "")) if isinstance(h, dict) else ""
                 if (re.search(rf"agent-workflow[/\\]{re.escape(GUARD)}", c) and c not in known
                         and not _is_guard_command(h, script, known)):
@@ -2071,12 +2089,18 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
                         "new": (json.dumps(new, indent=2, ensure_ascii=False) + "\n").encode("utf-8")})
     src = (HOOKS_DIR / GUARD).read_bytes() if mode == "install" else None
     old_script = script.read_bytes() if script.is_file() else None
+    if mode != "install" and any(
+            str(script) in str(h.get("command", "")) for g in (new.get("hooks") or {}).values()
+            if isinstance(g, list) for e in g for h in _hooks_of(e) if isinstance(h, dict)):
+        src = old_script  # a callback you edited still runs it: keep the script
+        lines.append(f"script {script}: kept, a callback you edited still runs it")
     if src != old_script:
         changes.append({"name": "claude-hook", "path": script, "mode": 0o755 if src else None,
                         "old": old_script, "new": src, "prune": tool_dir})
-    lines.append(f"script {script}: " + ("current" if src == old_script else
-                                         "create" if old_script is None else
-                                         "update" if src else "delete"))
+    if not (mode != "install" and src is not None and src == old_script and old_script is not None):
+        lines.append(f"script {script}: " + ("current" if src == old_script else
+                                             "create" if old_script is None else
+                                             "update" if src else "delete"))
     if mode == "install":
         new_owned[COMMANDS_KEY] = [command]
     owned_bytes = (json.dumps(new_owned, indent=2) + "\n").encode("utf-8") if new_owned else None
@@ -2118,6 +2142,10 @@ def claude_settings_status(home: Path, env: dict) -> str:
     if not all(any(_is_guard_entry(e, script) for e in _get(settings, f"hooks.{ev}") or [])
                for ev in GUARD_EVENTS):
         return "modified (a context guard hook entry is missing; run install-claude-settings)"
+    wf = _get(settings, f"env.{WORKFLOW_ENV}")
+    if not (isinstance(wf, str) and wf and Path(wf).is_file()):
+        return (f"modified ({WORKFLOW_ENV} is unset or points to a missing file, so the block "
+                "cannot start the fresh session itself; run install-claude-settings)")
     return "current"
 
 

@@ -79,10 +79,11 @@ def block_message(tokens: int, root: str = "") -> str:
         sel = shlex.quote("path:" + root) if root else '"path:$(git rev-parse --show-toplevel)"'
         return head + (
             "Then start the fresh session yourself, with no need to ask the user: take <ID> from "
-            "the branch (`issue/<n>` means <n>; `task/<id>` means <id>, except that digits alone "
-            "name a GitHub issue, not a local task, so then there is no ID) and run with your Bash "
+            "the branch (`issue/<n>` means <n>; `task/<id>` means <id>, except that a number "
+            "without a leading zero and of at most 10 digits, like 42, names a GitHub issue, not a "
+            "local task, so then there is no ID) and run with your Bash "
             f"tool `cd {top} && python3 {shlex.quote(script)} switch <ID> claude --worktree {sel}`. "
-            "If there is no ID (any other branch, or a `task/` branch of only digits), do not "
+            "If there is no ID (any other branch, or a `task/` branch of such a number), do not "
             "launch: write the handoff in your chat reply (state, changed files, checks, next "
             "steps) and tell the user to continue in a fresh session with it. If the command "
             "fails (for example `orca` is not on PATH), do not retry: report the error and give "
@@ -97,11 +98,11 @@ def block_message(tokens: int, root: str = "") -> str:
 
 def git_out(cwd: str, *args: str) -> str:
     try:
-        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=1)
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, timeout=1)
     except (OSError, subprocess.SubprocessError):
         return ""
-    out = r.stdout if r.returncode == 0 else ""
-    return out[:-1] if out.endswith("\n") else out  # only the newline: names may end in spaces
+    out = r.stdout if r.returncode == 0 else b""  # bytes: no newline translation
+    return os.fsdecode(out[:-1] if out.endswith(b"\n") else out)  # names may end in spaces or \r
 
 
 def task_root(event: dict) -> str:

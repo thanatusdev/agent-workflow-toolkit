@@ -1419,7 +1419,7 @@ class ClaudeSettingsTests(Base):
     def test_old_precompact_entry_is_removed_on_reinstall_and_uninstall(self):
         self.cli("install-claude-settings", "--apply")
         s = json.loads(self.settings.read_text())
-        old = {"hooks": [{"type": "command", "command": f"python3 {self.home / '.claude' / 'agent-workflow' / 'context_guard.py'}"}]}
+        old = {"hooks": [{"type": "command", "timeout": 5, "command": f"python3 {self.home / '.claude' / 'agent-workflow' / 'context_guard.py'}"}]}
         s["hooks"]["PreCompact"] = [old, {"hooks": [{"type": "command", "command": "mine"}]}]
         self.settings.write_text(json.dumps(s))
         code, out = self.cli("install-claude-settings", "--apply")
@@ -1434,7 +1434,7 @@ class ClaudeSettingsTests(Base):
         s = json.loads(self.settings.read_text())
         team = {"type": "command", "command": "team-notify"}
         for ev in ("Stop", "PreCompact"):
-            entry = s["hooks"].get(ev, [{"hooks": [{"type": "command",
+            entry = s["hooks"].get(ev, [{"hooks": [{"type": "command", "timeout": 5,
                       "command": f"python3 {self.home / '.claude' / 'agent-workflow' / 'context_guard.py'}"}]}])[0]
             entry["hooks"].append(team)
             s["hooks"][ev] = [entry]
@@ -1547,6 +1547,52 @@ class ClaudeSettingsTests(Base):
         self.assertEqual(after["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "150000")
         self.assertNotIn("UserPromptSubmit", after.get("hooks", {}))
         self.assertNotIn("Stop", after.get("hooks", {}))
+
+    def test_edited_guard_callbacks_are_kept_and_their_script_stays(self):
+        self.cli("install-claude-settings", "--apply")
+        s = json.loads(self.settings.read_text())
+        stop = s["hooks"]["Stop"][-1]["hooks"][0]
+        stop["timeout"] = 45                                    # edited timeout
+        s["hooks"]["PostToolUse"][-1]["hooks"][0]["command"] = (
+            s["hooks"]["PostToolUse"][-1]["hooks"][0]["command"].replace("python3 ", "python3 -B "))
+        s["hooks"]["SessionStart"] = [{"hooks": 7}]            # unrelated and malformed
+        self.settings.write_text(json.dumps(s))
+        code, out = self.cli("install-claude-settings", "--apply")
+        self.assertIn("edited by hand", out)
+        after = json.loads(self.settings.read_text())
+        self.assertEqual(after["hooks"]["Stop"][-1]["hooks"][0]["timeout"], 45)
+        self.assertEqual(sum("context_guard" in h["command"] for g in after["hooks"]["Stop"]
+                             for h in g["hooks"]), 1, "no duplicate callback")
+        code, out = self.cli("uninstall-claude-settings", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        left = json.loads(self.settings.read_text())
+        self.assertEqual(left["hooks"]["Stop"][-1]["hooks"][0]["timeout"], 45)
+        self.assertEqual(left["hooks"]["SessionStart"], [{"hooks": 7}])
+        guard = self.home / ".claude" / "agent-workflow" / "context_guard.py"
+        self.assertTrue(guard.is_file(), "a kept callback must not lose its script")
+
+    def test_status_notices_a_missing_workflow_script_setting(self):
+        self.cli("install-claude-settings", "--apply")
+        s = json.loads(self.settings.read_text())
+        del s["env"]["AW_WORKFLOW_SCRIPT"]
+        self.settings.write_text(json.dumps(s))
+        out = self.cli("check-global", "--targets", "claude", "--skip-skills")[1]
+        self.assertIn("AW_WORKFLOW_SCRIPT is unset", out)
+
+    def test_relative_claude_config_dir_installs_absolute_commands(self):
+        alt = self.tmp / "relcfg"
+        alt.mkdir()
+        env = {**self.env, "CLAUDE_CONFIG_DIR": "relcfg"}
+        cwd = os.getcwd()
+        os.chdir(self.tmp)
+        try:
+            self.assertEqual(self.cli("install-claude-settings", "--apply", env=env)[0], wf.OK)
+            out = self.cli("check-global", "--targets", "claude", "--skip-skills", env=env)[1]
+        finally:
+            os.chdir(cwd)
+        cmd = json.loads((alt / "settings.json").read_text())["hooks"]["Stop"][0]["hooks"][0]["command"]
+        self.assertIn(str(alt.resolve()), cmd.replace("'", ""))
+        self.assertIn(": current", out.split("[claude settings]")[1])
 
     def test_hand_edit_after_install_is_kept_on_uninstall(self):
         self.cli("install-claude-settings", "--apply")
@@ -1667,7 +1713,7 @@ class ContextGuardTests(unittest.TestCase):
         self.assertIn(f"{script} switch <ID> claude --worktree", out["reason"])
         self.assertIn('"path:$(git rev-parse --show-toplevel)"', out["reason"])  # survives spaces
         self.assertIn("in your chat reply", out["reason"])
-        self.assertIn("digits alone", out["reason"])
+        self.assertIn("without a leading zero", out["reason"])
         self.assertIn("`issue/<n>` means <n>", out["reason"])
         self.assertIn("issue/<n>", out["reason"])
         self.assertIn("do not retry", out["reason"])
