@@ -1705,23 +1705,26 @@ MAX_CHECKS = 100  # gh pages beyond this, possibly across commits, so refuse ins
 
 def _gh_pr(ref: str) -> list[str]:
     """gh arguments naming a pull request: owner/repo#N, a URL or a number."""
+    if ref.startswith("-"):
+        raise Refused(f"--pr {ref!r} is not a pull request reference")
     m = re.fullmatch(r"([\w.-]+/[\w.-]+)#(\d+)", ref)
     return [m.group(2), "-R", m.group(1)] if m else [ref]
 
 
-def _gh(env: dict, *args: str) -> subprocess.CompletedProcess:
+def _gh(env: dict, *args: str, timeout: float = GH_TIMEOUT_SECONDS) -> subprocess.CompletedProcess:
     exe = shutil.which("gh", path=env.get("PATH", ""))
     if not exe:
         raise Refused("'gh' is not on PATH; --after-ci needs it to read the pull request")
     try:
         return subprocess.run([exe, *args], env=env, text=True, capture_output=True,
-                              timeout=GH_TIMEOUT_SECONDS)
+                              timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise Refused(f"'gh' did not answer within {GH_TIMEOUT_SECONDS}s") from None
+        raise Refused(f"'gh' did not answer within {int(timeout)}s") from None
 
 
-def _pr_info(env: dict, ref: str) -> dict:
-    r = _gh(env, "pr", "view", *_gh_pr(ref), "--json", "headRefOid,state,statusCheckRollup")
+def _pr_info(env: dict, ref: str, timeout: float = GH_TIMEOUT_SECONDS) -> dict:
+    r = _gh(env, "pr", "view", *_gh_pr(ref), "--json", "headRefOid,state,statusCheckRollup",
+            timeout=timeout)
     try:
         info = json.loads(r.stdout)
     except ValueError:
@@ -1759,9 +1762,20 @@ def _check_names(rollup: list) -> tuple:
 
 
 def _missing(rollup: list, required: list[str]) -> list[str]:
-    """The required check names not (yet) reported on the PR head."""
-    have = {str(c.get("name") or c.get("context")) for c in rollup}
-    return [n for n in required if n not in have]
+    """The required checks not (yet) reported on the PR head. A requirement is a check name or
+    WORKFLOW:NAME; each one needs its own check, so repeating a name requires that many jobs."""
+    keys = []
+    for c in rollup:
+        name = str(c.get("name") or c.get("context"))
+        keys.append({name, f"{c.get('workflowName')}:{name}"} if c.get("workflowName") else {name})
+    free, missing = list(range(len(keys))), []
+    for req in sorted(required, key=lambda r: sum(r in k for k in keys)):
+        hit = next((i for i in free if req in keys[i]), None)
+        if hit is None:
+            missing.append(req)
+        else:
+            free.remove(hit)
+    return missing
 
 
 def wait_for_ci(env: dict, ref: str, timeout: float, required: list[str] | None = None) -> str:
@@ -1769,9 +1783,10 @@ def wait_for_ci(env: dict, ref: str, timeout: float, required: list[str] | None 
     to the commit it names. Returns that commit once the same set of checks has been seen
     passing on two polls in a row (a fast first check must not hide jobs not yet registered),
     with every `required` check name among them (a late job cannot be seen otherwise)."""
-    sha, started, passed = "", time.monotonic(), None
+    sha, started, passed, used = "", time.monotonic(), None, 0.0
     while True:
-        info = _pr_info(env, ref)
+        # A request may not run past the deadline (plus a short grace for the last poll).
+        info = _pr_info(env, ref, min(GH_TIMEOUT_SECONDS, max(timeout - used, 0) + 10))
         rollup = info.get("statusCheckRollup") or []
         if info.get("state") != "OPEN":
             raise Refused(f"pull request {ref} is {info.get('state')}, not OPEN")
@@ -1801,7 +1816,9 @@ def wait_for_ci(env: dict, ref: str, timeout: float, required: list[str] | None 
         if elapsed > timeout:
             raise Refused(f"CI had not finished after {int(timeout // 60)} minutes; "
                           "rerun aw review --after-ci")
-        time.sleep(max(0, min(CI_POLL_SECONDS, timeout - elapsed)))
+        pause = max(0, min(CI_POLL_SECONDS, timeout - elapsed))
+        time.sleep(pause)
+        used = elapsed + pause
 
 
 def cmd_review(args, env: dict, home: Path) -> int:
