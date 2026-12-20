@@ -1294,6 +1294,12 @@ class OrcaShortcutTests(Base):
         self.assertFalse(self.log.exists())
         self.assertEqual(self.cli("review", "42", "codex", "--after-ci",
                                   "--pr=--comments=false")[0], wf.REFUSED)
+        _, out = self.cli("review", "42", "codex", "--after-ci", "--dry-run", "--pr",
+                          "https://github.com/o/r/pull/7?a=1&b=2")
+        self.assertIn("'https://github.com/o/r/pull/7?a=1&b=2'", out)
+        self.script_gh(self.pr(checks=[self.RUNNING]))
+        self.assertEqual(self.review_after_ci("--effort", "high")[0], wf.REFUSED)
+        self.assertEqual(self.gh_timeouts, [])  # refused before any wait
         for bad in (("--after-ci",), ("--pr", "o/r#7")):
             self.assertEqual(self.cli("review", "42", "codex", *bad)[0], wf.REFUSED, bad)
 

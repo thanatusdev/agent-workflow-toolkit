@@ -1841,8 +1841,9 @@ def cmd_review(args, env: dict, home: Path) -> int:
         return _relaunch(args, env, "reviewer", REVIEW_NOTE)
     if not args.pr:
         raise Refused("--after-ci needs --pr REF (owner/repo#N, the pull request URL or its number)")
+    _launch_opts(args)  # refuse bad launch options before a long CI wait
     if args.dry_run:
-        print(f"$ gh pr view {' '.join(_gh_pr(args.pr))} --json headRefOid,state,"
+        print(f"$ gh pr view {shlex.join(_gh_pr(args.pr))} --json headRefOid,state,"
               f"statusCheckRollup   # polled every {CI_POLL_SECONDS}s, no agent running; the "
               "reviewer launches only if every check passed")
         sha = "<PR head commit>"
