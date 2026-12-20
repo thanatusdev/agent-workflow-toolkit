@@ -1,0 +1,32 @@
+# Architecture overview
+
+A map for agents and new contributors. Keep it to what the code layout doesn't make obvious. Link to detailed docs; don't copy them.
+
+## System summary
+`scripts/workflow.py` is the whole CLI. It reads the canonical sources in this repo (`global/AGENT_RULES.md`, `skills/`, `templates/`) and writes them into user-level CLI files as hash-stamped managed blocks (`<!-- BEGIN agent-workflow:<id> v=… sha256=… -->`), or into a target repo as new files. Installed skills carry a `.agent-workflow.json` ownership marker. Backups go to the state dir (`AGENT_WORKFLOW_STATE_DIR`, else under the home directory). The Orca shortcuts (`start`, `switch`, `review`) only build and run one `orca` command each.
+
+## Components
+| Component | Path | Responsibility |
+|---|---|---|
+| Managed blocks | `scripts/workflow.py` (managed blocks) | Find, render, upsert and remove blocks; detect stale and hand-edited ones |
+| Safe file I/O | `scripts/workflow.py` (safe file I/O) | Atomic writes, symlink and hard-link refusal, backups, restore with rollback |
+| Global targets and skills | `scripts/workflow.py` (global targets, global skills) | Resolve each CLI's instruction file and skill dir (env vars, `@`-imports, shared files) |
+| Project docs and checks | `scripts/workflow.py` (project docs, check-project) | `bootstrap-project`, `new-task`, `check-project` |
+| Prompts and Orca | `scripts/workflow.py` (launch prompts, orca shortcuts) | `prompt`, `start`, `switch`, `review` |
+| Sources | `global/`, `skills/`, `templates/` | What gets installed; the only place to edit it |
+| Tests and demo | `tests/`, `examples/` | Unit tests; end-to-end demo against temp fixtures |
+
+## Invariants and contracts
+Rules that must hold across changes (API compatibility, data ownership, security boundaries, threading or state rules).
+- Never write outside a managed block in a file the user owns, and never write without `--apply`.
+- A managed block's recorded sha256 must match its body; a mismatch means a hand edit and is refused unless `--force-modified`.
+- One copy of the global block per CLI: Antigravity and Gemini share `~/.gemini/GEMINI.md`, and a Claude file that imports the block is not given a second copy.
+- Every `--apply` is undoable with `restore <backup id>`.
+
+## External dependencies
+- Optional at runtime: `orca` (Orca shortcuts), `gh` 2.94+ (GitHub tracker docs), `npx skills` (`install-extras`). None is needed for tests.
+
+## Decisions
+List durable decisions as one line each, linking to the ADR or PR that holds the detail.
+- One canonical rules file copied as identical managed blocks, not imports or symlinks, so CLIs can't drift. See README.md.
+- 2026-12-20: tasks live in GitHub issues when the repo has a GitHub remote, local files otherwise (commit 394d19d).
