@@ -19,6 +19,7 @@ Run these before reporting a task as done. Replace each TODO with the real, test
 - Python 3.9+ standard library only; no dependencies, no network except `install-extras --apply`. Keep `from __future__ import annotations` so `str | None` hints work on 3.9.
 - Every writing command is a dry run without `--apply`, backs up before writing, and leaves text outside managed blocks byte-for-byte untouched. Exit codes: 0 clean or done, 1 findings or pending changes, 2 refused. Unsafe or ambiguous targets raise `Refused`.
 - Tests touch only temp dirs and a fake HOME (`Base` in `tests/test_workflow.py`); never the real home or state dir.
+- `hooks/context_guard.py` runs on every Claude tool call: keep it standard-library only, fast (it reads only the transcript tail) and silent on any error (exit 0, no output).
 - `global/AGENT_RULES.md` and `skills/*/SKILL.md` load into agent sessions: keep them short (a test enforces word budgets) and edit them, never the installed copies. After changing them, run `install-global` (dry run, then `--apply`).
 - The Planner and Reviewer prompts in `skills/task-sizing/SKILL.md` must match `templates/MULTI_AGENT.md` exactly (tested).
 - Leave alone: `examples/demo-output.txt` except by regenerating it.

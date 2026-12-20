@@ -823,6 +823,10 @@ def cmd_check_global(args, env: dict, home: Path) -> int:
         for n in t["notes"]:
             print(f"  note: {n}")
         problems += status != "current"
+    if "claude" in names:
+        status = claude_settings_status(home, env)
+        print(f"[claude settings] {claude_config_dir(home, env) / 'settings.json'}: {status}")
+        problems += not (status == "current" or status.startswith("not installed"))
     if not args.skip_skills:
         args.follow_symlinks = args.force_modified = False
         for r in plan_skills(args, env, home, "install", check=True):
@@ -1769,6 +1773,165 @@ def cmd_install_extras(args, env: dict, home: Path) -> int:
     return OK
 
 
+# --------------------------------------------------------------------------- claude settings
+
+HOOKS_DIR = TOOLKIT_ROOT / "hooks"
+GUARD = "context_guard.py"
+GUARD_EVENTS = {"PostToolUse": "*", "UserPromptSubmit": None}  # event -> matcher
+OWNED_FILE = "settings-owned.json"  # settings values this toolkit set, so uninstall removes only those
+COMPACT_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+
+
+def claude_config_dir(home: Path, env: dict) -> Path:
+    cfg = env.get("CLAUDE_CONFIG_DIR")
+    return Path(cfg).expanduser() if cfg else home / ".claude"
+
+
+def _is_guard_entry(entry) -> bool:
+    return isinstance(entry, dict) and any(
+        isinstance(h, dict) and f"agent-workflow/{GUARD}" in str(h.get("command", ""))
+        for h in entry.get("hooks") or [])
+
+
+def _guard_entry(command: str, matcher: str | None) -> dict:
+    entry = {"hooks": [{"type": "command", "command": command, "timeout": 5}]}
+    return {"matcher": matcher, **entry} if matcher else entry
+
+
+def _get(d: dict, key: str):
+    for part in key.split("."):
+        if not isinstance(d, dict) or part not in d:
+            return None
+        d = d[part]
+    return d
+
+
+def _set(d: dict, key: str, value) -> None:
+    *parents, last = key.split(".")
+    for part in parents:
+        d = d.setdefault(part, {})
+    if value is None:
+        d.pop(last, None)
+    else:
+        d[last] = value
+
+
+def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[dict], list[str]]:
+    """File changes and one line per setting for install or uninstall."""
+    base = claude_config_dir(home, env)
+    if not base.is_dir():
+        raise Refused(f"{base} does not exist; start Claude Code once first")
+    tool_dir = base / "agent-workflow"
+    script, owned_path, settings_path = tool_dir / GUARD, tool_dir / OWNED_FILE, base / "settings.json"
+    real, old_text, fmode = read_target(settings_path)
+    try:
+        settings = json.loads(old_text) if old_text and old_text.strip() else {}
+    except ValueError as exc:
+        raise Refused(f"{settings_path} is not valid JSON ({exc}); fix it first") from None
+    if not isinstance(settings, dict):
+        raise Refused(f"{settings_path} is not a JSON object")
+    owned = json.loads(owned_path.read_text("utf-8")) if owned_path.is_file() else {}
+    new = json.loads(json.dumps(settings))
+    lines, new_owned = [], {}
+
+    command = f"python3 {shlex.quote(str(script))}"
+    for event, matcher in GUARD_EVENTS.items():
+        entries = [e for e in _get(new, f"hooks.{event}") or [] if not _is_guard_entry(e)]
+        had = len(entries) != len(_get(new, f"hooks.{event}") or [])
+        if mode == "install":
+            entries.append(_guard_entry(command, matcher))
+        if entries:
+            new.setdefault("hooks", {})[event] = entries
+        elif isinstance(new.get("hooks"), dict):
+            new["hooks"].pop(event, None)
+        before = _get(settings, f"hooks.{event}")
+        state = "unchanged" if before == _get(new, f"hooks.{event}") else (
+            "add" if mode == "install" and not had else "update" if mode == "install" else "remove")
+        lines.append(f"hook {event}: context guard, {state}")
+    if isinstance(new.get("hooks"), dict) and not new["hooks"]:
+        new.pop("hooks")
+
+    wanted = {}
+    if mode == "install":
+        if args.compact_window:
+            wanted[f"env.{COMPACT_ENV}"] = str(args.compact_window)
+        if args.model and args.model != "none":
+            wanted["model"] = args.model
+    for key in sorted(set(wanted) | set(owned)):
+        cur, want, mine = _get(new, key), wanted.get(key), owned.get(key)
+        if cur is not None and mine is None and cur != want:
+            lines.append(f"{key}: kept your value {cur!r}" + (f" (wanted {want!r})" if want else ""))
+        elif cur is not None and mine is not None and cur != mine:
+            lines.append(f"{key}: kept {cur!r}, changed by hand since the toolkit set it")
+        elif want is None:
+            if cur is not None:
+                _set(new, key, None)
+                lines.append(f"{key}: remove {cur!r}")
+        else:
+            if cur != want:
+                _set(new, key, want)
+                lines.append(f"{key}: set {want!r}")
+            else:
+                lines.append(f"{key}: {want!r}, unchanged")
+            if cur is None or mine is not None:
+                new_owned[key] = want
+    if isinstance(new.get("env"), dict) and not new["env"] and settings.get("env") != {}:
+        new.pop("env")
+
+    changes = []
+    if new != settings:
+        changes.append({"name": "claude-settings", "path": real, "mode": fmode,
+                        "old": None if old_text is None else old_text.encode("utf-8"),
+                        "new": (json.dumps(new, indent=2, ensure_ascii=False) + "\n").encode("utf-8")})
+    src = (HOOKS_DIR / GUARD).read_bytes() if mode == "install" else None
+    old_script = script.read_bytes() if script.is_file() else None
+    if src != old_script:
+        changes.append({"name": "claude-hook", "path": script, "mode": 0o755 if src else None,
+                        "old": old_script, "new": src, "prune": tool_dir})
+    lines.append(f"script {script}: " + ("current" if src == old_script else
+                                         "create" if old_script is None else
+                                         "update" if src else "delete"))
+    owned_bytes = (json.dumps(new_owned, indent=2) + "\n").encode("utf-8") if new_owned else None
+    old_owned = owned_path.read_bytes() if owned_path.is_file() else None
+    if owned_bytes != old_owned:
+        changes.append({"name": "claude-hook", "path": owned_path, "mode": None,
+                        "old": old_owned, "new": owned_bytes, "prune": tool_dir})
+    return changes, [f"[claude settings] {settings_path}"] + [f"  {ln}" for ln in lines]
+
+
+def cmd_claude_settings(args, env: dict, home: Path, mode: str) -> int:
+    changes, lines = plan_claude_settings(args, env, home, mode)
+    print("\n".join(lines))
+    if not changes:
+        print("\nNothing to do.")
+        return OK
+    if not args.apply:
+        print(f"\nDry run: nothing written. Rerun with --apply to {mode} ({len(changes)} file(s)).")
+        return CHANGES
+    bdir = write_with_backup(changes, home, env, f"{mode}-claude-settings")
+    print(f"\nApplied to {len(changes)} file(s). Backup id: {bdir.name}")
+    print(f"Undo with: python3 {Path(__file__)} restore {bdir.name} --apply")
+    if mode == "install":
+        print("Start a new Claude Code session for the settings to take effect.")
+    return OK
+
+
+def claude_settings_status(home: Path, env: dict) -> str:
+    tool_dir = claude_config_dir(home, env) / "agent-workflow"
+    if not (tool_dir / GUARD).is_file():
+        return "not installed (optional: install-claude-settings)"
+    if (tool_dir / GUARD).read_bytes() != (HOOKS_DIR / GUARD).read_bytes():
+        return "stale (run install-claude-settings)"
+    try:
+        settings = json.loads((claude_config_dir(home, env) / "settings.json").read_text("utf-8"))
+    except (OSError, ValueError):
+        return "error: settings.json is missing or not valid JSON"
+    if not all(any(_is_guard_entry(e) for e in _get(settings, f"hooks.{ev}") or [])
+               for ev in GUARD_EVENTS):
+        return "modified (a context guard hook entry is missing; run install-claude-settings)"
+    return "current"
+
+
 # --------------------------------------------------------------------------- CLI
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1850,6 +2013,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--branch", help="branch name (default: task/<ID>, or issue/<n>)")
     p.add_argument("--grill", action="store_true",
                    help="the agent interviews you (grilling skill) before sizing or coding")
+    for name, hlp in (("install-claude-settings", "add the context-guard hook, an auto-compact "
+                                                  "window and a default model to Claude Code"),
+                      ("uninstall-claude-settings", "remove only what install-claude-settings "
+                                                    "added")):
+        p = common(sub.add_parser(name, help=hlp), targets=False)
+        p.add_argument("--apply", action="store_true", help="write changes (default: dry run)")
+        if name.startswith("install"):
+            p.add_argument("--model", default="opusplan",
+                           help="default model (default: opusplan, Opus to plan and Sonnet to "
+                                "execute; 'none' leaves it alone)")
+            p.add_argument("--compact-window", type=int, default=200_000,
+                           help=f"{COMPACT_ENV} in tokens (default: 200000; 0 leaves it alone)")
     p = common(sub.add_parser("install-extras", help="add third-party skills the workflow "
                                                      "uses (default: grilling and the GitHub issue skills)"))
     p.add_argument("--skill", action="append",
@@ -1876,6 +2051,10 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
             return cmd_global_change(args, env, home, "install")
         if args.cmd == "uninstall-global":
             return cmd_global_change(args, env, home, "uninstall")
+        if args.cmd in ("install-claude-settings", "uninstall-claude-settings"):
+            if args.cmd.startswith("install") and 0 < args.compact_window < 100_000:
+                raise Refused("--compact-window must be 0 or at least 100000")
+            return cmd_claude_settings(args, env, home, args.cmd.split("-")[0])
         handler = {"check-global": cmd_check_global, "backups": cmd_backups,
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
