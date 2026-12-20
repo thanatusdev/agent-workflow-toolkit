@@ -1938,7 +1938,8 @@ def _is_guard_command(h, script: Path, known: frozenset = frozenset()) -> bool:
         return True
     try:
         parts = shlex.split(cmd)
-        return (len(parts) == 2 and parts[0] == "python3"
+        # Absolute only: a relative path depends on the session's directory, not on ours.
+        return (len(parts) == 2 and parts[0] == "python3" and Path(parts[1]).is_absolute()
                 and Path(parts[1]).resolve() == Path(script).resolve())
     except (ValueError, OSError, RuntimeError):  # RuntimeError: a symlink loop on Python 3.9
         return False
@@ -1970,6 +1971,11 @@ def _set(d: dict, key: str, value) -> None:
         d.pop(last, None)
     else:
         d[last] = value
+
+
+def _shown(key: str, value) -> str:
+    """A value for the report; the workflow-script path may be someone else's, so keep it out."""
+    return "<hidden>" if key == f"env.{WORKFLOW_ENV}" else repr(value)
 
 
 def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[dict], list[str]]:
@@ -2040,9 +2046,9 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
     for key in sorted(set(wanted) | set(owned)):
         cur, want, mine = _get(new, key), wanted.get(key), owned.get(key)
         if cur is not None and mine is None and cur != want:
-            lines.append(f"{key}: kept your value {cur!r}" + (f" (wanted {want!r})" if want else ""))
+            lines.append(f"{key}: kept your value {_shown(key, cur)}" + (f" (wanted {want!r})" if want else ""))
         elif cur is not None and mine is not None and cur != mine:
-            lines.append(f"{key}: kept {cur!r}, changed by hand since the toolkit set it")
+            lines.append(f"{key}: kept {_shown(key, cur)}, changed by hand since the toolkit set it")
         elif want is None:
             if cur is not None:
                 _set(new, key, None)

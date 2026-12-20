@@ -1472,6 +1472,18 @@ class ClaudeSettingsTests(Base):
                              env={**self.env, "CLAUDE_CONFIG_DIR": str(link)})
         self.assertNotIn("context_guard", self.settings.read_text())
 
+    def test_a_relative_guard_path_and_a_private_script_value_are_not_ours_nor_shown(self):
+        s = json.loads(self.settings.read_text())
+        s["hooks"]["Stop"] = [{"hooks": [{"type": "command",
+                                         "command": "python3 agent-workflow/context_guard.py"}]}]
+        s.setdefault("env", {})["AW_WORKFLOW_SCRIPT"] = "/private/PLACE/workflow.py"
+        self.settings.write_text(json.dumps(s))
+        code, out = self.cli("install-claude-settings", "--apply")
+        self.assertNotIn("PLACE", out)
+        self.assertIn("python3 agent-workflow/context_guard.py", self.settings.read_text())
+        self.cli("uninstall-claude-settings", "--apply")
+        self.assertIn("python3 agent-workflow/context_guard.py", self.settings.read_text())
+
     def test_a_dangling_guard_command_of_unknown_origin_is_left_alone_with_a_note(self):
         self.cli("install-claude-settings", "--apply")
         old = "python3 /gone/old-profile/agent-workflow/context_guard.py"
@@ -1719,44 +1731,43 @@ class ContextGuardTests(unittest.TestCase):
             t.join()
         self.assertEqual(sum(r is not None for r in results), 1)
 
-    def test_the_lock_file_fallback_without_fcntl_is_exclusive(self):
+    def _guard_module(self, name):
         import importlib.util
-        spec = importlib.util.spec_from_file_location("guard_nolock", GUARD_PATH)
+        spec = importlib.util.spec_from_file_location(name, GUARD_PATH)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        mod.fcntl = None
-        lock, order = self.tmp / "lock-x", []
+        return mod
 
-        def go(n):
-            with mod.locked(lock) as got:
-                self.assertTrue(got)
-                order.append(("in", n))
-                time.sleep(0.05)
-                order.append(("out", n))
+    def test_windows_locking_is_used_without_fcntl_and_failure_means_silence(self):
+        mod = self._guard_module("guard_win")
+        calls = []
 
-        threads = [threading.Thread(target=go, args=(n,)) for n in range(4)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        self.assertEqual([k for k, _ in order], ["in", "out"] * 4)  # never interleaved
-        self.assertFalse(lock.exists())
+        class FakeMsvcrt:
+            LK_LOCK, LK_UNLCK, fail = 1, 0, False
 
-    def test_a_lock_that_cannot_be_had_means_silence_not_a_second_block(self):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("guard_nolock2", GUARD_PATH)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        mod.fcntl = None
-        lock = self.tmp / "lock-held"
-        lock.write_text("")  # held by a live Stop: fresh mtime
-        orig = mod.time.monotonic
-        t = [0.0]
-        mod.time = types.SimpleNamespace(monotonic=lambda: (t.__setitem__(0, t[0] + 2) or t[0]),
-                                         sleep=lambda s: None, time=mod.time.time)
-        with mod.locked(lock) as got:
-            self.assertFalse(got)
-        self.assertTrue(lock.exists())  # not deleted by the one that never held it
+            def locking(self, fd, mode, n):
+                calls.append(mode)
+                if self.fail and mode == self.LK_LOCK:
+                    raise OSError("busy")
+
+        mod.fcntl, mod.msvcrt = None, FakeMsvcrt()
+        with mod.locked(self.tmp / "l1") as got:
+            self.assertTrue(got)
+        self.assertEqual(calls, [1, 0])  # locked, then unlocked
+        mod.msvcrt.fail = True
+        with mod.locked(self.tmp / "l1") as got:
+            self.assertFalse(got)  # the caller stays silent
+
+    def test_a_failed_common_dir_lookup_is_not_a_match(self):
+        mod = self._guard_module("guard_git")
+        a, b = self.tmp / "a", self.tmp / "b"
+        for d in (a, b):
+            d.mkdir()
+            subprocess.run(["git", "init", "-q", str(d)], check=True)
+        mod.git_out = lambda cwd, *args: "" if "--git-common-dir" in args else str(cwd)
+        os.environ["CLAUDE_PROJECT_DIR"] = str(a)
+        self.addCleanup(os.environ.pop, "CLAUDE_PROJECT_DIR", None)
+        self.assertEqual(mod.task_root({"cwd": str(b)}), str(a))  # the project dir, not b
 
     def test_the_repo_root_keeps_a_trailing_space(self):
         d = self.tmp / "repo "

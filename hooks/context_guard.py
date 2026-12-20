@@ -25,13 +25,16 @@ import shlex
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 try:
-    import fcntl  # not on Windows: no lock there
-except ImportError:
+    import fcntl
+except ImportError:  # Windows
     fcntl = None
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
 
 TAIL_BYTES = 2_000_000  # the last usage record is near the end; never read a whole transcript
 
@@ -108,10 +111,13 @@ def task_root(event: dict) -> str:
     cwd = str(event.get("cwd") or "")
     if cwd and os.path.isdir(cwd):
         top = git_out(cwd, "rev-parse", "--show-toplevel")
-        if top and (not project or not os.path.isdir(project) or
-                    git_out(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir") ==
-                    git_out(project, "rev-parse", "--path-format=absolute", "--git-common-dir")):
-            return top  # the same repository (or no project dir to compare with)
+        if top:
+            if not project or not os.path.isdir(project):
+                return top  # no project dir to compare with
+            common = git_out(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            if common and common == git_out(project, "rev-parse", "--path-format=absolute",
+                                            "--git-common-dir"):
+                return top  # the same repository; a failed lookup never counts as a match
     return git_out(project, "rev-parse", "--show-toplevel") or project if project else ""
 
 
@@ -167,34 +173,29 @@ def stop(event: dict, tokens: int, sid: str) -> int:
 
 @contextlib.contextmanager
 def locked(path: Path):
-    """Hold an exclusive lock on `path` and yield True; yield False if it can't be had in time.
-    flock where there is one, else a lock file made atomically (a crashed holder's file goes
-    stale after 30 s)."""
-    if fcntl:
-        with open(path, "a") as fh:
-            fcntl.flock(fh, fcntl.LOCK_EX)
-            yield True
+    """Hold an exclusive OS lock on `path` and yield True; yield False if it can't be had, so the
+    caller stays silent rather than risk a second block. Without any locking, yield True."""
+    if not (fcntl or msvcrt):
+        yield True
         return
-    deadline, got = time.monotonic() + 3, False
-    while not got:
+    with open(path, "a+") as fh:
+        got = True
         try:
-            os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-            got = True
-        except FileExistsError:
-            try:
-                if time.time() - path.stat().st_mtime > 30:
-                    path.unlink(missing_ok=True)
-                    continue
-            except OSError:
-                pass
-            if time.monotonic() > deadline:
-                break
-            time.sleep(0.02)
-    try:
-        yield got  # never enter the critical section without the lock: stay silent instead
-    finally:
-        if got:
-            path.unlink(missing_ok=True)
+            if fcntl:
+                fcntl.flock(fh, fcntl.LOCK_EX)
+            else:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)  # retries for about 10 s, then raises
+        except OSError:
+            got = False
+        try:
+            yield got
+        finally:
+            if got and msvcrt and not fcntl:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
 
 
 def stop_locked(event: dict, tokens: int, sid: str, d: Path, block: int, step: int) -> int:
