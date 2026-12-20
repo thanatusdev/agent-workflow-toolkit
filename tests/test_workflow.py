@@ -1394,6 +1394,7 @@ class ClaudeSettingsTests(Base):
         self.assertIn("agent-workflow/context_guard.py", post[1]["hooks"][0]["command"])
         self.assertIn("UserPromptSubmit", s["hooks"])
         self.assertIn("Stop", s["hooks"])
+        self.assertNotIn("PreCompact", s["hooks"])
         script = self.home / ".claude" / "agent-workflow" / "context_guard.py"
         self.assertEqual(script.read_bytes(), GUARD_PATH.read_bytes())
         self.assertTrue(os.access(script, os.X_OK))
@@ -1528,42 +1529,24 @@ class ContextGuardTests(unittest.TestCase):
         self.write(185_000)
         self.assertIsNotNone(self.run_guard(stop))
 
-    def test_stop_sees_a_turn_that_crossed_the_line_and_compacted(self):
-        pre = {"hook_event_name": "PreCompact", "trigger": "auto"}
-        stop = {"hook_event_name": "Stop"}
-        self.write(204_000)
-        self.assertIsNone(self.run_guard(pre))  # PreCompact itself prints nothing
-        self.write(204_000, 42_000)  # compaction happened before the turn ended
-        out = self.run_guard(stop)
-        self.assertIn("204k", out["reason"])
-        self.assertIsNone(self.run_guard(stop))  # once only
-        self.write(60_000)
-        self.assertIsNone(self.run_guard(stop))  # the next turn is small
-        # Manual /compact, a compaction below the line, and a forced stop never block.
-        self.write(204_000)
-        self.assertIsNone(self.run_guard({**pre, "trigger": "manual", "session_id": "m"}))
-        self.write(100_000, 40_000)
-        self.assertIsNone(self.run_guard({**stop, "session_id": "m"}))
-        self.write(150_000)
-        self.assertIsNone(self.run_guard(pre | {"session_id": "n"}))
-        self.write(60_000)
-        self.assertIsNone(self.run_guard({**stop, "session_id": "n"}))
-        self.write(204_000)
-        self.assertIsNone(self.run_guard(pre | {"session_id": "f"}))
-        self.write(40_000)
-        self.assertIsNone(self.run_guard({**stop, "session_id": "f", "stop_hook_active": True}))
-        self.assertIsNone(self.run_guard({**stop, "session_id": "f"}))  # pending was consumed
-
-    def test_compaction_after_a_block_in_the_same_step_does_not_block_again(self):
+    def test_a_forced_stop_below_the_line_resets_the_step(self):
         stop = {"hook_event_name": "Stop"}
         self.write(190_000)
         self.assertIsNotNone(self.run_guard(stop))
-        self.write(204_000)
-        self.run_guard({"hook_event_name": "PreCompact", "trigger": "auto"})
-        self.write(204_000, 42_000)
-        self.assertIsNone(self.run_guard(stop))
-        self.write(190_000)  # regrowth: the step was reset by the small Stop? no: by this one
+        self.write(204_000, 42_000)  # compacted, then a forced stop
+        self.assertIsNone(self.run_guard({**stop, "stop_hook_active": True}))
+        self.write(190_000)
         self.assertIsNotNone(self.run_guard(stop))
+
+    def test_state_lives_in_a_private_directory(self):
+        self.write(190_000)
+        self.run_guard({"hook_event_name": "Stop"})
+        d = self.tmp / f"aw-context-{os.getuid()}"
+        self.assertEqual(d.stat().st_mode & 0o777, 0o700)
+        shutil.rmtree(d)
+        d.symlink_to(self.tmp)  # a planted link must stop the hook, not be followed
+        self.assertIsNone(self.run_guard({"hook_event_name": "Stop"}))
+        self.assertEqual([p.name for p in self.tmp.glob("block-*")], [])
 
     def test_a_bad_setting_does_not_disable_the_others(self):
         self.write(190_000)
@@ -1574,6 +1557,9 @@ class ContextGuardTests(unittest.TestCase):
         self.write(300_000)  # a malformed block setting itself keeps the block silent
         self.assertIsNone(self.run_guard({"hook_event_name": "Stop", "session_id": "z"},
                                          AW_CONTEXT_BLOCK="oops"))
+        for bad in ("oops", "0", "-5"):  # a bad step keeps the block silent too
+            self.assertIsNone(self.run_guard({"hook_event_name": "Stop", "session_id": "q" + bad},
+                                             AW_CONTEXT_STEP=bad))
 
     def test_warning_restarts_after_a_small_compaction(self):
         self.write(170_000)

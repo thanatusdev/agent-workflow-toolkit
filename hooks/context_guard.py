@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""agent-workflow context guard: a Claude Code hook (PostToolUse, UserPromptSubmit, PreCompact and Stop).
+"""agent-workflow context guard: a Claude Code hook (PostToolUse, UserPromptSubmit and Stop).
 
 Every API call re-reads the whole context, so a long session costs tokens on every turn.
 Once the context passes AW_CONTEXT_WARN tokens (default 150000), this hook tells the agent,
@@ -88,48 +88,33 @@ def read_int(path: Path) -> int:
         return 0
 
 
-def block_setting() -> int:
-    """AW_CONTEXT_BLOCK; a malformed value raises, so the block stays silent (main exits 0)."""
-    return int(os.environ.get("AW_CONTEXT_BLOCK") or 180_000)
+def state_dir() -> Path:
+    """A private per-user directory for the step markers; anything unexpected raises."""
+    d = Path(tempfile.gettempdir()) / f"aw-context-{os.getuid()}"
+    d.mkdir(mode=0o700, exist_ok=True)
+    st = d.lstat()
+    if d.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o022:
+        raise OSError("unsafe state directory")
+    return d
+
+
+def strict_int(name: str, default: int) -> int:
+    """A malformed value raises, so the block stays silent (main exits 0)."""
+    return int(os.environ.get(name) or default)
 
 
 def stop(event: dict, tokens: int, sid: str) -> int:
-    block = block_setting()
-    tmp = Path(tempfile.gettempdir())
-    pending, state = tmp / f"aw-context-compacted-{sid}", tmp / f"aw-context-block-{sid}"
-    compacted_at = read_int(pending)  # set by PreCompact when the turn compacted over the line
-    pending.unlink(missing_ok=True)
-    if block <= 0 or event.get("stop_hook_active"):
-        return 0  # off, or this stop was already forced by a hook: let the handoff finish
-    if compacted_at:
-        print(json.dumps({"decision": "block", "reason": block_message(compacted_at)}))
+    block, step = strict_int("AW_CONTEXT_BLOCK", 180_000), strict_int("AW_CONTEXT_STEP", 50_000)
+    if block <= 0 or step <= 0:
         return 0
+    state = state_dir() / f"block-{sid}"
     blocked_at = read_int(state)
     # Only a drop below the line itself counts as /compact; a dip above it is jitter.
-    fire, new = decide(tokens, blocked_at, block, env_int("AW_CONTEXT_STEP", 50_000),
-                       reset_below=block)
+    fire, new = decide(tokens, blocked_at, block, step, reset_below=block)
     if new != blocked_at:
         state.write_text(str(new))
-    if fire:
+    if fire and not event.get("stop_hook_active"):  # a stop a hook already forced always passes
         print(json.dumps({"decision": "block", "reason": block_message(tokens)}))
-    return 0
-
-
-def pre_compact(event: dict, tokens: int, sid: str) -> int:
-    """Auto-compaction is about to shrink the context. If it is over the line, a Stop that sees
-    only the small result would miss it, so remember it for the turn's Stop."""
-    block = block_setting()
-    if block <= 0 or event.get("trigger") == "manual":
-        return 0  # a manual /compact is the user's own decision
-    tmp = Path(tempfile.gettempdir())
-    state = tmp / f"aw-context-block-{sid}"
-    blocked_at = read_int(state)
-    fire, new = decide(tokens, blocked_at, block, env_int("AW_CONTEXT_STEP", 50_000),
-                       reset_below=block)
-    if new != blocked_at:
-        state.write_text(str(new))
-    if fire:
-        (tmp / f"aw-context-compacted-{sid}").write_text(str(tokens))
     return 0
 
 
@@ -147,10 +132,8 @@ def main() -> int:
     kind = event.get("hook_event_name")
     if kind == "Stop":
         return stop(event, tokens, sid)
-    if kind == "PreCompact":
-        return pre_compact(event, tokens, sid)
     warn, step = env_int("AW_CONTEXT_WARN", 150_000), env_int("AW_CONTEXT_STEP", 50_000)
-    state = Path(tempfile.gettempdir()) / f"aw-context-guard-{sid}"
+    state = state_dir() / f"warn-{sid}"
     warned_at = read_int(state)
     fire, new = decide(tokens, warned_at, warn, step)
     if new != warned_at:
