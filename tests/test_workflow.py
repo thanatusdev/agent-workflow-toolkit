@@ -207,6 +207,8 @@ class GlobalTests(Base):
         self.assertEqual(code, 0, out)
         self.assertIn(f"{self.claude}: current", out)
         self.assertNotIn("CLAUDE_CONFIG_DIR is set", out)
+        self.assertIn("  note: the managed block is in", out)
+        self.assertNotIn("warning", out)
         # install neither duplicates the block into the importing file nor changes anything
         code, out = self.cli("install-global", "--targets", "claude", "--skip-skills",
                              "--apply", env=env)
@@ -540,6 +542,9 @@ class GitHubTrackerTests(ProjectTests):
         self.assertFalse((root / "docs/agent/templates").exists())
         agents = (root / "AGENTS.md").read_text()
         self.assertIn("- Tasks: GitHub issues on this repo", agents)
+        state = (root / "docs/agent/PROJECT_STATE.md").read_text()
+        self.assertIn("Per-task progress lives on the task's GitHub issue.", state)
+        self.assertNotIn("{{", state)
         self.assertIn("## Agent skills", agents)
         self.assertIn(f"See [{wf.ISSUE_TRACKER_DOC}]({wf.ISSUE_TRACKER_DOC}).", agents)
         self.assertNotIn("docs/agent/tasks", agents)
@@ -588,6 +593,8 @@ class GitHubTrackerTests(ProjectTests):
         self.assertIn("tasks: docs/agent/tasks/ files (no GitHub remote", out)
         self.assertFalse((root / "docs/agents").exists())
         self.assertEqual(wf.repo_tracker(root), "local")
+        self.assertIn("Per-task progress lives in `docs/agent/tasks/<TASK-ID>/`.",
+                      (root / "docs/agent/PROJECT_STATE.md").read_text())
 
 
 class AntigravityAndPromptTests(Base):

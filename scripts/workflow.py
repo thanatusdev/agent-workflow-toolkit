@@ -261,7 +261,7 @@ def gemini_context_names(settings: Path) -> list[str] | None:
 
 
 def resolve_target(name: str, home: Path, env: dict, gemini_file: str | None = None) -> dict:
-    t = {"name": name, "path": None, "error": None, "warnings": []}
+    t = {"name": name, "path": None, "error": None, "warnings": [], "notes": []}
     if not shutil.which(CLIS[name], path=env.get("PATH", "")):
         t["warnings"].append(f"'{CLIS[name]}' not found on PATH; loading behavior is not "
                              "verified on this host")
@@ -279,7 +279,7 @@ def resolve_target(name: str, home: Path, env: dict, gemini_file: str | None = N
             t["warnings"] = [w for w in t["warnings"] if not w.startswith("CLAUDE_CONFIG_DIR")]
         holder = global_block_holder(t["path"], imported)
         if holder is not None:
-            t["warnings"].append(f"the managed block is in {holder}, which {t['path'].name} "
+            t["notes"].append(f"the managed block is in {holder}, which {t['path'].name} "
                                  "imports; it is managed there")
             t["path"] = holder
         for policy in (Path("/Library/Application Support/ClaudeCode/CLAUDE.md"),
@@ -734,6 +734,8 @@ def print_plan(plans: list[dict], notes: list[str]) -> None:
             print(f"  resolves to: {p['real']}")
         for w in p["warnings"]:
             print(f"  warning: {w}")
+        for n in p["notes"]:
+            print(f"  note: {n}")
         if p["error"]:
             print(f"  REFUSED: {p['error']}")
             continue
@@ -818,6 +820,8 @@ def cmd_check_global(args, env: dict, home: Path) -> int:
         print(f"[{name}] {t['path']}: {status}")
         for w in t["warnings"]:
             print(f"  warning: {w}")
+        for n in t["notes"]:
+            print(f"  note: {n}")
         problems += status != "current"
     if not args.skip_skills:
         args.follow_symlinks = args.force_modified = False
@@ -1177,7 +1181,10 @@ def plan_bootstrap(root: Path, adapters: list[str], with_multi_agent: bool,
         notes.append("Adapters skipped: they import AGENTS.md, which does not exist yet")
 
     # 3. Agent docs (never overwritten).
-    create("docs/agent/PROJECT_STATE.md", render("PROJECT_STATE.md", {"DATE": today}),
+    progress = ("on the task's GitHub issue" if tracker == "github"
+                else "in `docs/agent/tasks/<TASK-ID>/`")
+    create("docs/agent/PROJECT_STATE.md",
+           render("PROJECT_STATE.md", {"DATE": today, "TASK_PROGRESS": progress}),
            "milestone-level state")
     if info["arch"]:
         notes.append(f"Architecture: reusing {info['arch']}")

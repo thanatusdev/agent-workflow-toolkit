@@ -1,6 +1,6 @@
 # Project state
 
-Milestone-level integration state only. Update it when a milestone lands on the integration branch, not per task. Per-task progress lives in `docs/agent/tasks/<TASK-ID>/`.
+Milestone-level integration state only. Update it when a milestone lands on the integration branch, not per task. Per-task progress lives {{TASK_PROGRESS}}.
 
 Last updated: {{DATE}} (TODO(agent-workflow): update at each milestone)
 
