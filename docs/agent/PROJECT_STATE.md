@@ -10,6 +10,7 @@ Last updated: 2026-12-20
 ## Recently landed
 - GitHub issues as the task tracker, with local files as fallback (394d19d).
 - Claude `@`-import detection in `check-global`/`install-global`; trimmed rules and skills (~20% fewer words).
+- Context budget: `install-claude-settings` (context-guard hook, 200k auto-compact window, `opusplan`).
 - CI: unit tests and the demo on Python 3.9 and 3.13 (Linux) and 3.12 (macOS).
 
 ## Known issues and risks

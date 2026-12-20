@@ -12,6 +12,7 @@ A map for agents and new contributors. Keep it to what the code layout doesn't m
 | Safe file I/O | `scripts/workflow.py` (safe file I/O) | Atomic writes, symlink and hard-link refusal, backups, restore with rollback |
 | Global targets and skills | `scripts/workflow.py` (global targets, global skills) | Resolve each CLI's instruction file and skill dir (env vars, `@`-imports, shared files) |
 | Project docs and checks | `scripts/workflow.py` (project docs, check-project) | `bootstrap-project`, `new-task`, `check-project` |
+| Claude settings | `scripts/workflow.py` (claude settings), `hooks/context_guard.py` | Merge the context-guard hook, compact window and model into Claude's `settings.json`; `settings-owned.json` records what the toolkit set |
 | Prompts and Orca | `scripts/workflow.py` (launch prompts, orca shortcuts) | `prompt`, `start`, `switch`, `review` |
 | Sources | `global/`, `skills/`, `templates/` | What gets installed; the only place to edit it |
 | Tests and demo | `tests/`, `examples/` | Unit tests; end-to-end demo against temp fixtures |
@@ -22,6 +23,7 @@ Rules that must hold across changes (API compatibility, data ownership, security
 - A managed block's recorded sha256 must match its body; a mismatch means a hand edit and is refused unless `--force-modified`.
 - One copy of the global block per CLI: Antigravity and Gemini share `~/.gemini/GEMINI.md`, and a Claude file that imports the block is not given a second copy.
 - Every `--apply` is undoable with `restore <backup id>`.
+- In `settings.json`, change only the toolkit's own hook entries and values it recorded as set; keep every other key and any value the user set or edited.
 
 ## External dependencies
 - Optional at runtime: `orca` (Orca shortcuts), `gh` 2.94+ (GitHub tracker docs), `npx skills` (`install-extras`). None is needed for tests.

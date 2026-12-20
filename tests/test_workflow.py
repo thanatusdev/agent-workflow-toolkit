@@ -1208,3 +1208,162 @@ class SafetyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --------------------------------------------------------------------------- claude settings and hook
+
+GUARD_PATH = wf.HOOKS_DIR / wf.GUARD
+
+
+def usage_line(tokens: int, sidechain: bool = False) -> str:
+    return json.dumps({"type": "assistant", "isSidechain": sidechain, "message": {
+        "role": "assistant", "usage": {"input_tokens": 10, "cache_creation_input_tokens": 0,
+                                       "cache_read_input_tokens": tokens - 10,
+                                       "output_tokens": 5}}}) + "\n"
+
+
+class ClaudeSettingsTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.settings = self.home / ".claude" / "settings.json"
+        self.settings.write_text(json.dumps({"theme": "dark", "env": {"KEEP": "1"}, "hooks": {
+            "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command",
+                                                        "command": "orca-hook post"}]}]}},
+            indent=2) + "\n")
+
+    def test_install_merges_without_touching_other_settings_and_uninstall_restores(self):
+        before = json.loads(self.settings.read_text())
+        code, out = self.cli("install-claude-settings")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("hook PostToolUse: context guard, add", out)
+        self.assertIn("model: set 'opusplan'", out)
+        self.assertEqual(json.loads(self.settings.read_text()), before, "dry run wrote")
+        code, out = self.cli("install-claude-settings", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        s = json.loads(self.settings.read_text())
+        self.assertEqual(s["theme"], "dark")
+        self.assertEqual(s["env"], {"KEEP": "1", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200000"})
+        self.assertEqual(s["model"], "opusplan")
+        post = s["hooks"]["PostToolUse"]
+        self.assertEqual(post[0]["hooks"][0]["command"], "orca-hook post")
+        self.assertEqual(len(post), 2)
+        self.assertIn("agent-workflow/context_guard.py", post[1]["hooks"][0]["command"])
+        self.assertIn("UserPromptSubmit", s["hooks"])
+        script = self.home / ".claude" / "agent-workflow" / "context_guard.py"
+        self.assertEqual(script.read_bytes(), GUARD_PATH.read_bytes())
+        self.assertTrue(os.access(script, os.X_OK))
+        # idempotent, and check-global sees it
+        self.assertIn("Nothing to do", self.cli("install-claude-settings", "--apply")[1])
+        code, out = self.cli("check-global", "--targets", "claude", "--skip-skills")
+        self.assertIn("[claude settings]", out)
+        self.assertIn(": current", out.split("[claude settings]")[1])
+        # uninstall returns the file to its original content
+        code, out = self.cli("uninstall-claude-settings", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(json.loads(self.settings.read_text()), before)
+        self.assertFalse((self.home / ".claude" / "agent-workflow").exists())
+        code, out = self.cli("check-global", "--targets", "claude", "--skip-skills")
+        self.assertIn("not installed (optional", out)
+
+    def test_user_values_are_kept_and_never_removed(self):
+        s = json.loads(self.settings.read_text())
+        s["model"] = "sonnet"
+        s["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = "150000"
+        self.settings.write_text(json.dumps(s))
+        code, out = self.cli("install-claude-settings", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("model: kept your value 'sonnet'", out)
+        after = json.loads(self.settings.read_text())
+        self.assertEqual(after["model"], "sonnet")
+        self.assertEqual(after["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "150000")
+        self.cli("uninstall-claude-settings", "--apply")
+        after = json.loads(self.settings.read_text())
+        self.assertEqual(after["model"], "sonnet")
+        self.assertEqual(after["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "150000")
+        self.assertNotIn("UserPromptSubmit", after.get("hooks", {}))
+
+    def test_hand_edit_after_install_is_kept_on_uninstall(self):
+        self.cli("install-claude-settings", "--apply")
+        s = json.loads(self.settings.read_text())
+        s["model"] = "opus"
+        self.settings.write_text(json.dumps(s))
+        code, out = self.cli("uninstall-claude-settings", "--apply")
+        self.assertIn("changed by hand", out)
+        self.assertEqual(json.loads(self.settings.read_text())["model"], "opus")
+
+    def test_options_config_dir_and_refusals(self):
+        alt = self.tmp / "cfg"
+        alt.mkdir()
+        env = {**self.env, "CLAUDE_CONFIG_DIR": str(alt)}
+        code, out = self.cli("install-claude-settings", "--apply", "--model", "none",
+                             "--compact-window", "0", env=env)
+        self.assertEqual(code, wf.OK, out)
+        s = json.loads((alt / "settings.json").read_text())
+        self.assertEqual(set(s), {"hooks"})
+        self.assertIn(str(alt / "agent-workflow" / "context_guard.py"),
+                      s["hooks"]["PostToolUse"][0]["hooks"][0]["command"].replace("'", ""))
+        self.assertEqual(self.cli("install-claude-settings", "--compact-window", "5000")[0],
+                         wf.REFUSED)
+        self.settings.write_text("{not json")
+        code, out = self.cli("install-claude-settings", "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("not valid JSON", out)
+
+    def test_backup_restores_settings(self):
+        before = self.settings.read_bytes()
+        code, out = self.cli("install-claude-settings", "--apply")
+        bid = re.search(r"Backup id: (\S+)", out).group(1)
+        code, out = self.cli("restore", bid, "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertFalse((self.home / ".claude" / "agent-workflow" / "context_guard.py").exists())
+
+
+class ContextGuardTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="aw-guard-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.transcript = self.tmp / "t.jsonl"
+
+    def run_guard(self, event=None, **env):
+        ev = {"session_id": "s1", "transcript_path": str(self.transcript),
+              "hook_event_name": "PostToolUse", **(event or {})}
+        r = subprocess.run([sys.executable, "-I", str(GUARD_PATH)], input=json.dumps(ev),
+                           capture_output=True, text=True,
+                           env={"PATH": os.environ.get("PATH", ""), "TMPDIR": str(self.tmp), **env})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout) if r.stdout.strip() else None
+
+    def write(self, *tokens, sidechain_last=False):
+        lines = ['{"cut line\n'] + [usage_line(t) for t in tokens]
+        if sidechain_last:
+            lines.append(usage_line(900_000, sidechain=True))
+        self.transcript.write_text("".join(lines) + '{"type": "user"}\n')
+
+    def test_warns_once_per_step_and_resets_after_compaction(self):
+        self.write(50_000)
+        self.assertIsNone(self.run_guard())
+        self.write(50_000, 130_000, sidechain_last=True)
+        out = self.run_guard()
+        ctx = out["hookSpecificOutput"]
+        self.assertEqual(ctx["hookEventName"], "PostToolUse")
+        self.assertIn("about 130k tokens", ctx["additionalContext"])
+        self.assertIn("task-handoff", ctx["additionalContext"])
+        self.write(160_000)
+        self.assertIsNone(self.run_guard({"hook_event_name": "UserPromptSubmit"}))
+        self.write(185_000)
+        self.assertIn("185k", self.run_guard()["hookSpecificOutput"]["additionalContext"])
+        self.write(30_000)  # after /compact
+        self.assertIsNone(self.run_guard())
+        self.write(125_000)
+        self.assertIsNotNone(self.run_guard())
+
+    def test_thresholds_subagents_and_bad_input_stay_silent(self):
+        self.write(90_000)
+        self.assertIsNotNone(self.run_guard(AW_CONTEXT_WARN="80000"))
+        self.write(500_000)
+        self.assertIsNone(self.run_guard({"agent_id": "a1"}))
+        self.assertIsNone(self.run_guard({"transcript_path": str(self.tmp / "missing")}))
+        r = subprocess.run([sys.executable, "-I", str(GUARD_PATH)], input="not json",
+                           capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))

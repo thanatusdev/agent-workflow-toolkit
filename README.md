@@ -14,6 +14,7 @@ Global files hold behavior that applies everywhere. Project knowledge (commands,
 ```
 global/AGENT_RULES.md       canonical global rules (the only source of the global block)
 skills/                     task-sizing and task-handoff (SKILL.md each), installed by install-global
+hooks/context_guard.py      Claude Code hook that warns when context grows, installed by install-claude-settings
 templates/                  AGENTS, PROJECT_STATE, ARCHITECTURE, TASK, HANDOFF, REVIEW_CHECKLIST, MULTI_AGENT,
                             issue-tracker-github, triage-labels
 scripts/workflow.py         the CLI (Python 3.9+, standard library only)
@@ -40,6 +41,8 @@ W="python3 /path/to/agent-workflow-toolkit/scripts/workflow.py"   # adjust to wh
 | `$W start TASK-ID AGENT "request"` | runs one `orca worktree create` | New Orca worktree on branch `task/<ID>` with the agent working on the request; for an issue number, branch `issue/<n>`, worktree `issue-<n>`, and the request is optional; `--grill` makes it interview you first |
 | `$W switch TASK-ID AGENT` | runs one `orca agent launch` | Hand the task's worktree to another agent with the takeover prompt |
 | `$W review TASK-ID AGENT` | runs one `orca agent launch` | Launch an independent reviewer in the task's worktree |
+| `$W install-claude-settings [--apply]` | only with `--apply` | Claude Code only: add the context-guard hook, `CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000` and `model: opusplan` to its `settings.json`, keeping values you set yourself. See [Context budget](#context-budget) |
+| `$W uninstall-claude-settings [--apply]` | only with `--apply` | Remove only what `install-claude-settings` added, and only values nobody changed since |
 | `$W install-extras [--apply]` | only with `--apply`, through `npx skills add` | Download the optional third-party skills the workflow uses (default `grilling`, `grill-me` and the GitHub issue skills `to-spec`, `to-tickets`, `triage`, `implement`, `setup-matt-pocock-skills`) where they are missing |
 
 Exit codes: `0` = clean or done, `1` = findings or pending changes, `2` = refused.
@@ -54,6 +57,16 @@ Useful flags:
 - bootstrap only: `--adapters claude` (default) `|claude,gemini|none`, `--with-multi-agent`, `--tracker auto|github|local` (default `auto`: GitHub when a remote is on github.com), `--allow-non-git`
 - start, switch, review: `--dry-run` (print the `orca` command only), `--model ID --effort LEVEL`; start also `--grill`, `--base REF` (default: the repo's base ref in Orca), `--branch`, `--repo`; switch and review also `--worktree SELECTOR` (default `name:<ID>`, or `name:issue-<n>`)
 - install-extras: `--skill NAME` (repeatable; any skill from `mattpocock/skills`), `--targets`
+
+## Context budget
+Every API call re-reads the whole context, so a long session pays for its history on every turn. In one project's logs (79 Claude Code sessions), 87% of cache-read tokens came from calls with more than 200k tokens of context and only 3% from calls under 120k, although the rules already asked agents to stay under 120k. Current Claude models default to a 1M-token window, so auto-compaction rarely triggers in time.
+
+`aw install-claude-settings --apply` adds three things to Claude Code's `settings.json` (in `$CLAUDE_CONFIG_DIR` when that is set, else `~/.claude`):
+- **Context guard hook** (`PostToolUse` and `UserPromptSubmit`): once the context passes 120k tokens, it tells the agent, in one line, to finish the current step, write the handoff and suggest a fresh session; it repeats every 50k. It reads the last usage record from the session transcript, prints nothing otherwise, and never fails a session. Tune it with `AW_CONTEXT_WARN` and `AW_CONTEXT_STEP` in `settings.json`'s `env`.
+- **`CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000`**: a hard ceiling. Compaction summarizes and loses detail, so the hook aims to hand off first. `--compact-window N` changes it; `0` leaves it alone.
+- **`model: opusplan`**: Opus in plan mode, Sonnet to execute. `--model ID` picks another; `none` leaves it alone. A `--model` flag on the `claude` command line (some launchers pass one) overrides this setting.
+
+Values you already set are kept and reported. Start a new session for the settings to take effect.
 
 ## Daily use
 Most days you run no toolkit command at all. The global rules and skills load on their own in every Claude, Codex and Antigravity session. When you ask for a code change, the agent sizes it with the `task-sizing` skill and tells you the lane in one line: small tasks it just does; normal ones get a `TASK.md`; risky ones get a `TASK.md` with a plan and a **proposed** planner or reviewer, with the exact command, which runs only if you say yes. The table below is what the skill follows, and what you do by hand when you want to steer. Below, `aw` is an alias for `python3 /path/to/agent-workflow-toolkit/scripts/workflow.py`.
@@ -90,7 +103,7 @@ Start a fresh session for each unrelated task.
 **At milestones or weekly:**
 - When something meaningful lands, update `docs/agent/PROJECT_STATE.md`.
 - Skim the metrics line in recent handoffs. Route away from a provider that keeps needing rework on a kind of task, comparing similar tasks only.
-- After upgrading a CLI, run `aw check-global`. After editing `global/AGENT_RULES.md`, run `aw plan-global` then `aw install-global --apply`.
+- After upgrading a CLI, run `aw check-global` (it also reports the Claude settings). After editing `global/AGENT_RULES.md`, run `aw plan-global` then `aw install-global --apply`.
 
 **Rules of thumb:**
 - Default to one agent. Add a planner or reviewer only when you can name the risk it guards against.

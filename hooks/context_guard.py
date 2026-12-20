@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""agent-workflow context guard: a Claude Code hook (PostToolUse and UserPromptSubmit).
+
+Every API call re-reads the whole context, so a long session costs tokens on every turn.
+Once the context passes AW_CONTEXT_WARN tokens (default 120000), this hook tells the agent,
+once, to finish the current step and hand off to a fresh session; it repeats every
+AW_CONTEXT_STEP tokens (default 50000) after that. Otherwise it prints nothing.
+
+Reads the context size from the last main-thread API usage in the session transcript.
+Standard library only. Any error exits 0 silently: a hook must never break a session.
+Installed by `workflow.py install-claude-settings`; edit it in the toolkit, not in place.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+TAIL_BYTES = 2_000_000  # the last usage record is near the end; never read a whole transcript
+
+
+def context_tokens(transcript: Path) -> int | None:
+    """Input-side tokens of the last main-thread API call recorded in the transcript."""
+    with transcript.open("rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        fh.seek(max(0, fh.tell() - TAIL_BYTES))
+        lines = fh.read().splitlines()
+    for raw in reversed(lines):
+        if b'"usage"' not in raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue  # the first line of the tail is usually cut
+        msg = entry.get("message")
+        if entry.get("type") != "assistant" or entry.get("isSidechain") or not isinstance(msg, dict):
+            continue
+        usage = msg.get("usage") or {}
+        if usage:
+            return sum(int(usage.get(k) or 0) for k in
+                       ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+    return None
+
+
+def message(tokens: int) -> str:
+    return (f"Context is now about {tokens // 1000}k tokens, and every call re-reads all of it. "
+            "Finish the current step, then write the handoff (task-handoff skill) and tell the "
+            "user to continue in a fresh session. Don't start new exploration in this one.")
+
+
+def decide(tokens: int, warned_at: int, warn: int, step: int) -> tuple[bool, int]:
+    """(should warn now, new warned_at). A drop below warned_at means /compact or /clear ran."""
+    if tokens < warned_at:
+        warned_at = 0
+    if tokens >= warn and (warned_at == 0 or tokens >= warned_at + step):
+        return True, tokens
+    return False, warned_at
+
+
+def main() -> int:
+    event = json.load(sys.stdin)
+    if event.get("agent_id"):
+        return 0  # subagents are short-lived; their context is not the session's
+    transcript = Path(event.get("transcript_path") or "")
+    if not transcript.is_file():
+        return 0
+    tokens = context_tokens(transcript)
+    if tokens is None:
+        return 0
+    warn = int(os.environ.get("AW_CONTEXT_WARN") or 120_000)
+    step = int(os.environ.get("AW_CONTEXT_STEP") or 50_000)
+    sid = re.sub(r"[^A-Za-z0-9_-]", "_", str(event.get("session_id") or transcript.stem))
+    state = Path(tempfile.gettempdir()) / f"aw-context-guard-{sid}"
+    try:
+        warned_at = int(state.read_text())
+    except (OSError, ValueError):
+        warned_at = 0
+    fire, new = decide(tokens, warned_at, warn, step)
+    if new != warned_at:
+        state.write_text(str(new))
+    if fire:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": event.get("hook_event_name") or "PostToolUse",
+            "additionalContext": message(tokens)}}))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception:  # noqa: BLE001 - never break the session
+        sys.exit(0)
