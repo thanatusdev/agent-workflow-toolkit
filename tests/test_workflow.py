@@ -820,6 +820,19 @@ class SkillContentTests(unittest.TestCase):
         for op in ("--add-sub-issue", "--add-blocked-by", "--add-assignee @me", "## Handoff"):
             self.assertIn(op, tracker)
 
+    def test_always_loaded_text_stays_within_word_budgets(self):
+        # These load into agent sessions (the rules every session, a skill on each use),
+        # so every word costs tokens. Raise a budget only deliberately.
+        budgets = {wf.RULES_FILE: 650,
+                   wf.SKILLS_DIR / "task-sizing" / "SKILL.md": 1100,
+                   wf.SKILLS_DIR / "task-handoff" / "SKILL.md": 650}
+        for path, budget in budgets.items():
+            words = len(path.read_text(encoding="utf-8").split())
+            self.assertLessEqual(words, budget, f"{path.name}: {words} words")
+        for name, files in wf.toolkit_skills().items():  # descriptions load in every session
+            words = len(frontmatter(files["SKILL.md"].decode("utf-8"))["description"].split())
+            self.assertLessEqual(words, 70, f"{name} description: {words} words")
+
     def test_full_context_hands_off_to_a_fresh_session(self):
         hygiene = RULES.split("## Session hygiene")[1].split("##")[0]
         self.assertIn("smart zone", hygiene)
