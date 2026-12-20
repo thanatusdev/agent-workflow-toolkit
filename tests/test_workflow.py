@@ -1416,7 +1416,7 @@ class ClaudeSettingsTests(Base):
     def test_old_precompact_entry_is_removed_on_reinstall_and_uninstall(self):
         self.cli("install-claude-settings", "--apply")
         s = json.loads(self.settings.read_text())
-        old = {"hooks": [{"type": "command", "command": "python3 /x/agent-workflow/context_guard.py"}]}
+        old = {"hooks": [{"type": "command", "command": f"python3 {self.home / '.claude' / 'agent-workflow' / 'context_guard.py'}"}]}
         s["hooks"]["PreCompact"] = [old, {"hooks": [{"type": "command", "command": "mine"}]}]
         self.settings.write_text(json.dumps(s))
         code, out = self.cli("install-claude-settings", "--apply")
@@ -1432,7 +1432,7 @@ class ClaudeSettingsTests(Base):
         team = {"type": "command", "command": "team-notify"}
         for ev in ("Stop", "PreCompact"):
             entry = s["hooks"].get(ev, [{"hooks": [{"type": "command",
-                      "command": "python3 /x/agent-workflow/context_guard.py"}]}])[0]
+                      "command": f"python3 {self.home / '.claude' / 'agent-workflow' / 'context_guard.py'}"}]}])[0]
             entry["hooks"].append(team)
             s["hooks"][ev] = [entry]
         self.settings.write_text(json.dumps(s))
@@ -1445,19 +1445,26 @@ class ClaudeSettingsTests(Base):
                 self.assertEqual(sum("context_guard" in c for c in cmds),
                                  1 if cmd.startswith("install") and ev == "Stop" else 0)
 
-    def test_other_commands_that_mention_the_guard_path_are_not_ours(self):
+    def test_another_profiles_guard_and_empty_arrays_are_not_ours(self):
         self.cli("install-claude-settings", "--apply")
         s = json.loads(self.settings.read_text())
         s["hooks"]["Stop"].append({"hooks": [{"type": "command",
-                                             "command": "echo agent-workflow/context_guard.py"}]})
+                                             "command": "python3 /another-profile/agent-workflow/context_guard.py"}]})
         s["hooks"]["PreCompact"] = []
         self.settings.write_text(json.dumps(s))
         for cmd in ("install-claude-settings", "uninstall-claude-settings"):
             self.cli(cmd, "--apply")
             h = json.loads(self.settings.read_text())["hooks"]
-            self.assertIn("echo agent-workflow/context_guard.py",
+            self.assertIn("python3 /another-profile/agent-workflow/context_guard.py",
                           [x["command"] for e in h["Stop"] for x in e["hooks"]], cmd)
             self.assertEqual(h["PreCompact"], [], cmd)
+
+    def test_uninstall_leaves_empty_arrays_of_a_profile_never_installed(self):
+        s = json.loads(self.settings.read_text())
+        s["hooks"]["Stop"] = []
+        self.settings.write_text(json.dumps(s))
+        self.cli("uninstall-claude-settings", "--apply")
+        self.assertEqual(json.loads(self.settings.read_text())["hooks"]["Stop"], [])
 
     def test_user_values_are_kept_and_never_removed(self):
         s = json.loads(self.settings.read_text())
@@ -1610,6 +1617,23 @@ class ContextGuardTests(unittest.TestCase):
         out = self.run_guard({"hook_event_name": "Stop"}, AW_WORKFLOW_SCRIPT=str(script),
                              CLAUDE_PROJECT_DIR="/work/My Project")
         self.assertIn("--worktree 'path:/work/My Project'", out["reason"])
+        self.assertIn("cd '/work/My Project' && python3", out["reason"])
+        self.assertIn("make no more tool calls", out["reason"])
+
+    def test_the_launch_targets_the_git_root_of_the_current_directory(self):
+        repo = self.tmp / "other wt" / "sub"
+        repo.mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo.parent)], check=True)
+        script = self.tmp / "workflow.py"
+        script.write_text("")
+        self.write(190_000)
+        env = {"AW_WORKFLOW_SCRIPT": str(script), "CLAUDE_PROJECT_DIR": "/start/dir"}
+        out = self.run_guard({"hook_event_name": "Stop", "cwd": str(repo)}, **env)
+        top = str(repo.parent.resolve())
+        self.assertIn(f"--worktree 'path:{top}'", out["reason"])  # not the start dir
+        out = self.run_guard({"hook_event_name": "Stop", "cwd": str(self.tmp / "nogit"),
+                              "session_id": "n"}, **env)
+        self.assertIn("--worktree path:/start/dir", out["reason"])  # not a repo: project dir
 
     def test_a_bad_warning_setting_stays_silent(self):
         self.write(190_000)
@@ -1628,7 +1652,7 @@ class ContextGuardTests(unittest.TestCase):
         stop = {"hook_event_name": "Stop"}
         self.write(190_000)
         self.assertIsNotNone(self.run_guard(stop))
-        marker = next((self.tmp / f"aw-context-{os.getuid()}").glob("block-*"))
+        marker = next((self.tmp / f"aw-context-{getattr(os, 'getuid', lambda: 'user')()}").glob("block-*"))
         marker.write_text("x1")
         self.assertIsNone(self.run_guard(stop))
         self.assertIsNotNone(self.run_guard(stop))
@@ -1636,7 +1660,7 @@ class ContextGuardTests(unittest.TestCase):
     def test_state_lives_in_a_private_directory(self):
         self.write(190_000)
         self.run_guard({"hook_event_name": "Stop"})
-        d = self.tmp / f"aw-context-{os.getuid()}"
+        d = self.tmp / f"aw-context-{getattr(os, 'getuid', lambda: 'user')()}"
         self.assertEqual(d.stat().st_mode & 0o777, 0o700)
         shutil.rmtree(d)
         d.symlink_to(self.tmp)  # a planted link must stop the hook, not be followed

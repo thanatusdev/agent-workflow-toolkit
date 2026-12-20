@@ -1916,20 +1916,19 @@ def claude_config_dir(home: Path, env: dict) -> Path:
     return Path(cfg).expanduser() if cfg else home / ".claude"
 
 
-def _is_guard_command(h) -> bool:
-    """Our own hook command: `python3 <path>/agent-workflow/context_guard.py`, nothing else."""
+def _is_guard_command(h, script: Path) -> bool:
+    """Exactly the command this profile's install writes: `python3 <script>`."""
     if not isinstance(h, dict):
         return False
     try:
-        parts = shlex.split(str(h.get("command", "")))
+        return shlex.split(str(h.get("command", ""))) == ["python3", str(script)]
     except ValueError:
         return False
-    return (len(parts) == 2 and parts[0] == "python3"
-            and parts[1].endswith(f"/agent-workflow/{GUARD}"))
 
 
-def _is_guard_entry(entry) -> bool:
-    return isinstance(entry, dict) and any(_is_guard_command(h) for h in entry.get("hooks") or [])
+def _is_guard_entry(entry, script: Path) -> bool:
+    return isinstance(entry, dict) and any(_is_guard_command(h, script)
+                                           for h in entry.get("hooks") or [])
 
 
 def _guard_entry(command: str, matcher: str | None) -> dict:
@@ -1975,15 +1974,16 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
 
     command = f"python3 {shlex.quote(str(script))}"
     for event, matcher in {**GUARD_EVENTS, **dict.fromkeys(LEGACY_GUARD_EVENTS)}.items():
-        if event not in GUARD_EVENTS and not any(_is_guard_entry(e) for e in _get(new, f"hooks.{event}") or []):
-            continue  # a legacy event we never wrote to: leave it, even if empty
+        if not any(_is_guard_entry(e, script) for e in _get(new, f"hooks.{event}") or []) and (
+                mode != "install" or event not in GUARD_EVENTS):
+            continue  # nothing of ours here: leave it, even if empty
         entries, had = [], False
         for e in _get(new, f"hooks.{event}") or []:
-            if not _is_guard_entry(e):
+            if not _is_guard_entry(e, script):
                 entries.append(e)
                 continue
             had = True
-            rest = [h for h in e["hooks"] if not _is_guard_command(h)]
+            rest = [h for h in e["hooks"] if not _is_guard_command(h, script)]
             if rest:  # keep other callbacks the user grouped with ours
                 entries.append({**e, "hooks": rest})
         if mode == "install" and event in GUARD_EVENTS:
@@ -2078,7 +2078,8 @@ def claude_settings_status(home: Path, env: dict) -> str:
         settings = json.loads((claude_config_dir(home, env) / "settings.json").read_text("utf-8"))
     except (OSError, ValueError):
         return "error: settings.json is missing or not valid JSON"
-    if not all(any(_is_guard_entry(e) for e in _get(settings, f"hooks.{ev}") or [])
+    script = tool_dir / GUARD
+    if not all(any(_is_guard_entry(e, script) for e in _get(settings, f"hooks.{ev}") or [])
                for ev in GUARD_EVENTS):
         return "modified (a context guard hook entry is missing; run install-claude-settings)"
     return "current"

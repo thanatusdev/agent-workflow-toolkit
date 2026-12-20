@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -63,20 +64,39 @@ def block_message(tokens: int, root: str = "") -> str:
     tail = "Do not continue the task in this session."
     script = os.environ.get("AW_WORKFLOW_SCRIPT") or ""
     if script and os.path.isfile(script):
+        # Run from the task's worktree, so the takeover prompt comes from that checkout.
+        top = shlex.quote(root) if root else '"$(git rev-parse --show-toplevel)"'
+        sel = shlex.quote("path:" + root) if root else '"path:$(git rev-parse --show-toplevel)"'
         return head + (
             "Then start the fresh session yourself, with no need to ask the user: take <ID> from "
             "the branch (`issue/<n>` means <n>, `task/<id>` means <id>) and run with your Bash "
-            f"tool `python3 {shlex.quote(script)} switch <ID> claude --worktree "
-            f"{shlex.quote('path:' + root) if root else chr(34) + 'path:$(git rev-parse --show-toplevel)' + chr(34)}`. If the branch is neither, there is no "
+            f"tool `cd {top} && python3 {shlex.quote(script)} switch <ID> claude --worktree {sel}`. "
+            "If the branch is neither, there is no "
             "task ID: write the handoff in your chat reply (state, changed files, checks, next "
             "steps) and tell the user to continue in a fresh session with it. If the command "
             "fails (for example `orca` is not on PATH), do not retry: report the error and give "
-            "the user the same command, with `--dry-run` removed, to run themselves. Then stop; "
-            "the new session continues the task. " + tail)
+            "the user the same command, with `--dry-run` removed, to run themselves. After a "
+            "successful launch the new session owns the worktree: make no more tool calls, end "
+            "your turn with one line, and ignore further requests in this session. " + tail)
     return head + (
         "Then give the user the exact command to continue in a fresh session (`aw switch <ID> "
         "<agent>` for the same task, or `aw start <ID> <agent> \"<request>\"`), or, with no task "
         "ID, the handoff in your chat reply. " + tail)
+
+
+def task_root(event: dict) -> str:
+    """The git root of the directory the agent is in now (it may have entered a worktree), else
+    the session's project directory."""
+    cwd = str(event.get("cwd") or "")
+    if cwd and os.path.isdir(cwd):
+        try:
+            r = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+                               capture_output=True, text=True, timeout=5)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return os.environ.get("CLAUDE_PROJECT_DIR") or ""
 
 
 def decide(tokens: int, warned_at: int, warn: int, step: int,
@@ -138,7 +158,7 @@ def stop(event: dict, tokens: int, sid: str) -> int:
     if new != blocked_at:
         state.write_text(str(new))
     if fire and not forced:
-        root = os.environ.get("CLAUDE_PROJECT_DIR") or str(event.get("cwd") or "")
+        root = task_root(event)
         print(json.dumps({"decision": "block", "reason": block_message(tokens, root)}))
     return 0
 
