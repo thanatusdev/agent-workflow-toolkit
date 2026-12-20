@@ -1621,6 +1621,9 @@ def _run_orca(cmd: list[str], env: dict, dry_run: bool) -> int:
     return OK
 
 
+START_MODELS = {"claude": "opusplan"}  # start's default when no --model: plan on Opus, build on Sonnet
+
+
 def _launch_opts(args) -> list[str]:
     opts = []
     if args.model:
@@ -1647,6 +1650,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
         raise Refused("say what the task is, e.g. aw start fix-login codex \"login fails on ...\", "
                       "or give a GitHub issue number: aw start 42 codex")
     name = worktree_name(args.task_id)
+    args.model = args.model or START_MODELS.get(args.agent)
     cmd = ["orca", "worktree", "create", "--repo", f"path:{repo}", "--name", name,
            "--branch", branch]
     if args.base:
