@@ -1762,20 +1762,34 @@ def _check_names(rollup: list) -> tuple:
 
 
 def _missing(rollup: list, required: list[str]) -> list[str]:
-    """The required checks not (yet) reported on the PR head. A requirement is a check name or
-    WORKFLOW:NAME; each one needs its own check, so repeating a name requires that many jobs."""
+    """The required checks not (yet) reported on the PR head. A bare requirement is a check name;
+    one containing ':' is WORKFLOW:NAME (a status context is matched by its exact name). Each
+    requirement needs its own check, so repeating a name requires that many jobs. Matching is
+    a bipartite assignment, so the order of the flags never matters."""
     keys = []
     for c in rollup:
         name = str(c.get("name") or c.get("context"))
-        keys.append({name, f"{c.get('workflowName')}:{name}"} if c.get("workflowName") else {name})
-    free, missing = list(range(len(keys))), []
-    for req in sorted(required, key=lambda r: sum(r in k for k in keys)):
-        hit = next((i for i in free if req in keys[i]), None)
-        if hit is None:
-            missing.append(req)
+        if c.get("__typename") == "StatusContext":
+            keys.append({name})
+        elif ":" in name:
+            keys.append({f"{c.get('workflowName') or ''}:{name}"})
         else:
-            free.remove(hit)
-    return missing
+            keys.append({name, f"{c.get('workflowName') or ''}:{name}"})
+    owner: dict[int, int] = {}  # check index -> requirement index
+
+    def place(r: int, seen: set) -> bool:
+        for i, k in enumerate(keys):
+            if required[r] in k and i not in seen:
+                seen.add(i)
+                if i not in owner or place(owner[i], seen):
+                    owner[i] = r
+                    return True
+        return False
+
+    for r in range(len(required)):
+        place(r, set())
+    placed = set(owner.values())
+    return [n for r, n in enumerate(required) if r not in placed]
 
 
 def wait_for_ci(env: dict, ref: str, timeout: float, required: list[str] | None = None) -> str:
@@ -1783,10 +1797,11 @@ def wait_for_ci(env: dict, ref: str, timeout: float, required: list[str] | None 
     to the commit it names. Returns that commit once the same set of checks has been seen
     passing on two polls in a row (a fast first check must not hide jobs not yet registered),
     with every `required` check name among them (a late job cannot be seen otherwise)."""
-    sha, started, passed, used = "", time.monotonic(), None, 0.0
+    sha, started, passed = "", time.monotonic(), None
     while True:
         # A request may not run past the deadline (plus a short grace for the last poll).
-        info = _pr_info(env, ref, min(GH_TIMEOUT_SECONDS, max(timeout - used, 0) + 10))
+        elapsed = time.monotonic() - started
+        info = _pr_info(env, ref, min(GH_TIMEOUT_SECONDS, max(timeout - elapsed, 0) + 10))
         rollup = info.get("statusCheckRollup") or []
         if info.get("state") != "OPEN":
             raise Refused(f"pull request {ref} is {info.get('state')}, not OPEN")
@@ -1798,7 +1813,7 @@ def wait_for_ci(env: dict, ref: str, timeout: float, required: list[str] | None 
         if not sha:
             sha = info["headRefOid"]
             print(f"Waiting for CI on {ref} at {sha[:9]} (no agent is running; Ctrl-C to stop)")
-        state, elapsed = ci_state(rollup), time.monotonic() - started
+        state = ci_state(rollup)
         if state == "fail":
             raise Refused("CI did not pass on that commit; no reviewer launched")
         if state == "pass" and _missing(rollup, required or []):
@@ -1816,9 +1831,7 @@ def wait_for_ci(env: dict, ref: str, timeout: float, required: list[str] | None 
         if elapsed > timeout:
             raise Refused(f"CI had not finished after {int(timeout // 60)} minutes; "
                           "rerun aw review --after-ci")
-        pause = max(0, min(CI_POLL_SECONDS, timeout - elapsed))
-        time.sleep(pause)
-        used = elapsed + pause
+        time.sleep(max(0, min(CI_POLL_SECONDS, timeout - elapsed)))
 
 
 def cmd_review(args, env: dict, home: Path) -> int:

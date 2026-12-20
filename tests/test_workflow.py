@@ -1246,12 +1246,27 @@ class OrcaShortcutTests(Base):
         self.script_gh(self.pr(checks=[one, two]))
         self.assertEqual(self.review_after_ci("--require", "e2e:test")[0], wf.OK)
 
+    def test_review_after_ci_qualified_requirements_match_one_job_in_any_order(self):
+        def run(name, wf_name):
+            return {**self.OK_RUN, "name": name, "workflowName": wf_name}
+        lint, integ, other = run("test", "lint"), run("test", "integration"), run("lint:test", "other")
+        for flags in (("lint:test", "test"), ("test", "lint:test"),
+                      ("test", "integration:test"), ("integration:test", "test")):
+            self.assertEqual(wf._missing([lint, integ, other], list(flags)), [], flags)
+        # three requirements need three jobs; only two are named test
+        for flags in (("lint:test", "test", "integration:test"), ("test", "lint:test", "integration:test")):
+            self.assertEqual(len(wf._missing([lint, integ, other], list(flags))), 1, flags)
+        self.assertEqual(wf._missing([lint, integ, other], ["lint:test", "test", "other:lint:test"]), [])
+        # a job named e2e:test in another workflow is not workflow e2e's test job
+        self.assertEqual(wf._missing([run("e2e:test", "other")], ["e2e:test"]), ["e2e:test"])
+        self.assertEqual(wf._missing([run("e2e:test", "other")], ["other:e2e:test"]), [])
+
     def test_review_after_ci_request_timeout_shrinks_to_the_deadline(self):
         self.script_gh(self.pr(checks=[self.RUNNING]))
         clock = iter([0, 0, 50, 61])
         with mock.patch.object(wf.time, "monotonic", side_effect=lambda: next(clock)):
             self.assertEqual(self.review_after_ci("--wait", "1")[0], wf.REFUSED)
-        self.assertEqual(self.gh_timeouts, [70, 40, 10])  # never 120s at the deadline
+        self.assertEqual(self.gh_timeouts, [70, 20, 10])  # budget from the real clock, never 120s at the deadline
 
     def test_review_after_ci_never_sleeps_past_the_deadline(self):
         _, sleeps = self.script_gh(self.pr(checks=[self.RUNNING]))
