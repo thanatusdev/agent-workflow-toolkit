@@ -1132,6 +1132,10 @@ class OrcaShortcutTests(Base):
         prompt = args[args.index("--prompt") + 1]
         self.assertIn("`## Handoff` comment on issue #42", prompt)
         self.assertIn("Review only once CI has passed", prompt)
+        self.assertIn("Re-create the wait first", prompt)
+        self.assertIn("orca automations watch-pr 'o/r#7' --bot ranger --agent codex --model m1 "
+                      "--runs-in new --prompt '<this whole prompt>'", prompt)
+        self.assertIn("`git rev-parse HEAD` equals `gh pr view --json headRefOid`", prompt)
         for bad in (("--after-ci",), ("--after-ci", "--bot", "b"),
                     ("--after-ci", "--bot", "b", "--pr", "o/r#7", "--worktree", "name:x"),
                     ("--bot", "b"), ("--pr", "o/r#7")):

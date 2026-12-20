@@ -1696,10 +1696,19 @@ def cmd_switch(args, env: dict, home: Path) -> int:
     return _relaunch(args, env, "takeover", SWITCH_NOTE)
 
 
-CI_NOTE = ("\nYou were woken by an event on the pull request, not necessarily by CI passing. "
-           "First read the pull request and its checks. If CI has failed or is still running, "
-           "or the event is a deadline, a merge or a close, do not review: say what you found "
-           "and stop. Review only once CI has passed.")
+def ci_note(rearm: str) -> str:
+    return ("\nYou were woken by an event on the pull request, not necessarily by CI passing, "
+            "and that wait is now used up. First read the pull request and its checks "
+            "(`gh pr view`, `gh pr checks`).\n"
+            f"- If CI has not passed yet (still running or failed) and the PR is open, do not "
+            f"review. Re-create the wait first, with this same prompt unchanged: `{rearm}`. "
+            "Then say what you found and stop.\n"
+            "- If the PR is merged or closed, or the deadline came with CI not passed, do not "
+            "review and do not re-create the wait; say so and stop.\n"
+            "- If CI has passed, review the PR's head commit, not whatever this folder has "
+            "checked out: use `gh pr diff` or check out the head (`gh pr checkout`), confirm "
+            "`git rev-parse HEAD` equals `gh pr view --json headRefOid`, and use the PR's "
+            "base for <base>. Review only once CI has passed.")
 
 
 def cmd_review(args, env: dict, home: Path) -> int:
@@ -1713,9 +1722,12 @@ def cmd_review(args, env: dict, home: Path) -> int:
     if args.worktree:
         raise Refused("--worktree does not apply with --after-ci; the wait starts a new run")
     root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel") or ".")
-    prompt = fill_prompt(launch_prompts(root)["reviewer"], args.task_id) + REVIEW_NOTE + CI_NOTE
-    cmd = ["orca", "automations", "watch-pr", args.pr, "--bot", args.bot, "--agent", args.agent,
-           *_launch_opts(args), "--runs-in", "new", "--prompt", prompt]
+    base = ["orca", "automations", "watch-pr", args.pr, "--bot", args.bot, "--agent", args.agent,
+            *_launch_opts(args), "--runs-in", "new"]
+    rearm = " ".join(shlex.quote(c) for c in base) + " --prompt '<this whole prompt>'"
+    prompt = (fill_prompt(launch_prompts(root)["reviewer"], args.task_id) + REVIEW_NOTE
+              + ci_note(rearm))
+    cmd = [*base, "--prompt", prompt]
     return _run_orca(cmd, env, args.dry_run)
 
 
