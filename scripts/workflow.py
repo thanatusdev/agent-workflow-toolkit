@@ -1928,21 +1928,17 @@ def claude_config_dir(home: Path, env: dict) -> Path:
     return Path(cfg).expanduser().absolute() if cfg else home / ".claude"  # hooks need absolute paths
 
 
+_HOME = [None]  # the home directory `$HOME` and `~` expand to (set per command)
+
+
 def _is_guard_command(h, script: Path, known: frozenset = frozenset()) -> bool:
-    """A command this toolkit wrote: `python3 <script>`, here (also through a symlinked path)
-    or recorded in the owned file (so a moved profile still cleans up its old entries)."""
+    """A command this toolkit wrote, character for character: `python3 <script>` for this
+    profile, or one recorded in the owned file (so a moved or symlinked profile still cleans up
+    its own entries). Any other spelling is the user's."""
     if not isinstance(h, dict):
         return False
     cmd = str(h.get("command", ""))
-    if cmd in known:
-        return True
-    try:
-        parts = shlex.split(cmd)
-        # Absolute only: a relative path depends on the session's directory, not on ours.
-        return (len(parts) == 2 and parts[0] == "python3" and Path(parts[1]).is_absolute()
-                and Path(parts[1]).resolve() == Path(script).resolve())
-    except (ValueError, OSError, RuntimeError):  # RuntimeError: a symlink loop on Python 3.9
-        return False
+    return cmd in known or cmd == f"python3 {shlex.quote(str(script))}"
 
 
 def _hooks_of(entry) -> list:
@@ -1951,15 +1947,28 @@ def _hooks_of(entry) -> list:
     return hooks if isinstance(hooks, list) else []
 
 
+def _expand(token: str) -> str:
+    home = str(_HOME[0]) if _HOME[0] else os.path.expanduser("~")
+    for var in ("${HOME}", "$HOME", "~"):
+        if token == var or token.startswith(var + "/"):
+            return home + token[len(var):]
+    return token
+
+
 def _runs_guard(h, script: Path, known: frozenset = frozenset()) -> bool:
-    """A callback that runs our guard in any form: extra flags, another path to the same file."""
+    """A callback that runs our guard: our exact command, or a `python*` launcher given a path
+    that is this profile's guard (flags, a symlink alias, `$HOME` or `~` are fine). A callback that
+    only mentions the file, like `test -f`, does not run it."""
     if _is_guard_command(h, script, known):
         return True
     if not isinstance(h, dict):
         return False
     try:
-        return any(Path(t).is_absolute() and Path(t).resolve() == Path(script).resolve()
-                   for t in shlex.split(str(h.get("command", ""))))
+        parts = shlex.split(str(h.get("command", "")))
+        if not parts or not Path(parts[0]).name.startswith("python"):
+            return False
+        return any(Path(_expand(t)).is_absolute() and Path(_expand(t)).resolve() == Path(script).resolve()
+                   for t in parts[1:])
     except (ValueError, OSError, RuntimeError):
         return False
 
@@ -2005,6 +2014,7 @@ def _shown(key: str, value) -> str:
 
 def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[dict], list[str]]:
     """File changes and one line per setting for install or uninstall."""
+    _HOME[0] = home
     base = claude_config_dir(home, env)
     if not base.is_dir():
         raise Refused(f"{base} does not exist; start Claude Code once first")
@@ -2017,6 +2027,8 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
         raise Refused(f"{settings_path} is not valid JSON ({exc}); fix it first") from None
     if not isinstance(settings, dict):
         raise Refused(f"{settings_path} is not a JSON object")
+    if mode == "install" and settings.get("hooks") is not None and not isinstance(settings["hooks"], dict):
+        raise Refused(f"{settings_path}: 'hooks' is not an object; fix it first")
     owned = json.loads(owned_path.read_text("utf-8")) if owned_path.is_file() else {}
     known = frozenset(owned.pop(COMMANDS_KEY, []))  # hook commands earlier installs wrote
     new = json.loads(json.dumps(settings))
@@ -2109,8 +2121,9 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
     src = (HOOKS_DIR / GUARD).read_bytes() if mode == "install" else None
     old_script = script.read_bytes() if script.is_file() else None
     if mode != "install" and any(
-            _runs_guard(h, script) for g in (new.get("hooks") or {}).values()
-            if isinstance(g, list) for e in g for h in _hooks_of(e)):
+            _runs_guard(h, script) or str(script) in str(h.get("command", ""))
+            for g in (new["hooks"] if isinstance(new.get("hooks"), dict) else {}).values()
+            if isinstance(g, list) for e in g for h in _hooks_of(e) if isinstance(h, dict)):
         src = old_script  # a callback you edited still runs it: keep the script
         lines.append(f"script {script}: kept, a callback you edited still runs it")
     if src != old_script:
@@ -2148,6 +2161,7 @@ def cmd_claude_settings(args, env: dict, home: Path, mode: str) -> int:
 
 
 def claude_settings_status(home: Path, env: dict) -> str:
+    _HOME[0] = home
     tool_dir = claude_config_dir(home, env) / "agent-workflow"
     if not (tool_dir / GUARD).is_file():
         return "not installed (optional: install-claude-settings)"

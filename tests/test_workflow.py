@@ -1596,6 +1596,36 @@ class ClaudeSettingsTests(Base):
         self.assertTrue((real / "context_guard.py").is_file())
         self.assertEqual(json.loads(self.settings.read_text())["hooks"]["SessionEnd"], 7)
 
+    def test_alias_home_form_file_checks_and_list_hooks(self):
+        self.cli("install-claude-settings", "--apply")
+        real = self.home / ".claude" / "agent-workflow"
+        alias = self.tmp / "alias"
+        alias.symlink_to(real)
+        s = json.loads(self.settings.read_text())
+        # only the path is edited, to an alias: still the user's callback
+        s["hooks"]["Stop"][-1]["hooks"][0]["command"] = f"python3 {alias / 'context_guard.py'}"
+        # the $HOME spelling of the same file
+        s["hooks"]["UserPromptSubmit"][-1]["hooks"][0]["command"] = (
+            "python3 $HOME/.claude/agent-workflow/context_guard.py")
+        self.settings.write_text(json.dumps(s))
+        code, out = self.cli("uninstall-claude-settings", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        left = json.loads(self.settings.read_text())["hooks"]
+        self.assertEqual(len(left["Stop"]), 1)
+        self.assertEqual(len(left["UserPromptSubmit"]), 1)
+        self.assertTrue((real / "context_guard.py").is_file())
+        # a callback that only tests for the file does not count as running it
+        s["hooks"]["Stop"] = [{"hooks": [{"type": "command",
+                                          "command": f"test -f {real / 'context_guard.py'}"}]}]
+        self.settings.write_text(json.dumps(s))
+        self.cli("install-claude-settings", "--apply")
+        stop = json.loads(self.settings.read_text())["hooks"]["Stop"]
+        self.assertEqual(len(stop), 2)
+        # a list where the hooks object belongs aborts nothing
+        self.settings.write_text(json.dumps({"hooks": [1]}))
+        self.assertNotEqual(self.cli("uninstall-claude-settings")[0], wf.REFUSED)
+        self.assertEqual(self.cli("install-claude-settings")[0], wf.REFUSED)
+
     def test_status_notices_a_missing_workflow_script_setting(self):
         self.cli("install-claude-settings", "--apply")
         s = json.loads(self.settings.read_text())
@@ -1738,8 +1768,9 @@ class ContextGuardTests(unittest.TestCase):
         self.assertIn(f"{script} switch <ID> claude --worktree", out["reason"])
         self.assertIn('"path:$(git rev-parse --show-toplevel)"', out["reason"])  # survives spaces
         self.assertIn("in your chat reply", out["reason"])
-        self.assertIn("without a leading zero", out["reason"])
-        self.assertIn("`issue/<n>` means <n>", out["reason"])
+        self.assertIn("no leading zero", out["reason"])
+        self.assertIn("`issue/abc`, `task/#42`", out["reason"])
+        self.assertIn("`issue/<n>` with <n> a plain number", out["reason"])
         self.assertIn("issue/<n>", out["reason"])
         self.assertIn("do not retry", out["reason"])
         out = self.run_guard({**stop, "session_id": "b"},
