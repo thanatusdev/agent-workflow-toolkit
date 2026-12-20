@@ -1196,6 +1196,26 @@ class OrcaShortcutTests(Base):
             self.assertEqual(self.review_after_ci("--wait", "1")[0], wf.REFUSED)
         self.assertFalse(self.log.exists())
 
+    def test_review_after_ci_waits_for_required_checks_that_register_late(self):
+        lint = {**self.OK_RUN, "name": "lint"}
+        test = {**self.OK_RUN, "name": "test"}
+        status = {"__typename": "StatusContext", "state": "SUCCESS", "context": "ci/build"}
+        # lint passes on three polls, but the required jobs only appear on the fourth
+        calls, sleeps = self.script_gh(self.pr(checks=[lint]), self.pr(checks=[lint]),
+                                       self.pr(checks=[lint]), self.pr(checks=[lint, test, status]),
+                                       self.pr(checks=[lint, test, status]))
+        code, out = self.review_after_ci("--require", "test", "--require", "ci/build")
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(len(calls), 5)
+        # A required check that never registers means no reviewer, even when nothing is reported.
+        for views in ([self.pr(checks=[lint])], [self.pr(checks=[])]):
+            self.script_gh(*views)
+            clock = iter([0, 0, 61, 61])
+            with mock.patch.object(wf.time, "monotonic", side_effect=lambda: next(clock)):
+                self.assertEqual(self.review_after_ci("--wait", "1", "--require", "test")[0],
+                                 wf.REFUSED)
+        self.assertEqual(self.cli("review", "42", "codex", "--require", "test")[0], wf.REFUSED)
+
     def test_review_after_ci_sees_same_named_jobs_from_two_workflows(self):
         one = {**self.OK_RUN, "name": "test", "workflowName": "ci"}
         two = {**self.OK_RUN, "name": "test", "workflowName": "e2e"}

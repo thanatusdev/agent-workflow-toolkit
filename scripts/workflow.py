@@ -1758,10 +1758,17 @@ def _check_names(rollup: list) -> tuple:
                          str(c.get("name") or c.get("context"))) for c in rollup))
 
 
-def wait_for_ci(env: dict, ref: str, timeout: float) -> str:
+def _missing(rollup: list, required: list[str]) -> list[str]:
+    """The required check names not (yet) reported on the PR head."""
+    have = {str(c.get("name") or c.get("context")) for c in rollup}
+    return [n for n in required if n not in have]
+
+
+def wait_for_ci(env: dict, ref: str, timeout: float, required: list[str] | None = None) -> str:
     """Poll one query that returns the head commit with its checks, so a result always belongs
     to the commit it names. Returns that commit once the same set of checks has been seen
-    passing on two polls in a row (a fast first check must not hide jobs not yet registered)."""
+    passing on two polls in a row (a fast first check must not hide jobs not yet registered),
+    with every `required` check name among them (a late job cannot be seen otherwise)."""
     sha, started, passed = "", time.monotonic(), None
     while True:
         info = _pr_info(env, ref)
@@ -1779,6 +1786,8 @@ def wait_for_ci(env: dict, ref: str, timeout: float) -> str:
         state, elapsed = ci_state(rollup), time.monotonic() - started
         if state == "fail":
             raise Refused("CI did not pass on that commit; no reviewer launched")
+        if state == "pass" and _missing(rollup, required or []):
+            state = "pending"  # a required job has not registered yet
         if state == "pass":
             names = _check_names(rollup)
             if passed == names and elapsed <= timeout:
@@ -1786,7 +1795,7 @@ def wait_for_ci(env: dict, ref: str, timeout: float) -> str:
             passed = names
         else:
             passed = None
-            if state == "none" and elapsed > CI_NO_CHECKS_GRACE:
+            if state == "none" and not required and elapsed > CI_NO_CHECKS_GRACE:
                 raise Refused("no CI checks were reported for the pull request; no reviewer "
                               "launched")
         if elapsed > timeout:
@@ -1797,8 +1806,8 @@ def wait_for_ci(env: dict, ref: str, timeout: float) -> str:
 
 def cmd_review(args, env: dict, home: Path) -> int:
     if not args.after_ci:
-        if args.pr:
-            raise Refused("--pr only applies with --after-ci")
+        if args.pr or args.require:
+            raise Refused("--pr and --require only apply with --after-ci")
         return _relaunch(args, env, "reviewer", REVIEW_NOTE)
     if not args.pr:
         raise Refused("--after-ci needs --pr REF (owner/repo#N, the pull request URL or its number)")
@@ -1808,7 +1817,7 @@ def cmd_review(args, env: dict, home: Path) -> int:
               "reviewer launches only if every check passed")
         sha = "<PR head commit>"
     else:
-        sha = wait_for_ci(env, args.pr, args.wait * 60)
+        sha = wait_for_ci(env, args.pr, args.wait * 60, args.require)
     note = (REVIEW_NOTE + f"\nCI passed on commit {sha}. Review that commit: check it out and "
             "confirm `git rev-parse HEAD` equals it before reading the diff.")
     return _relaunch(args, env, "reviewer", note)
@@ -2161,6 +2170,9 @@ def build_parser() -> argparse.ArgumentParser:
                                 "launch the reviewer only if every check passes; needs --pr")
             p.add_argument("--pr", help="pull request: owner/repo#N, its URL or number "
                                         "(with --after-ci)")
+            p.add_argument("--require", action="append", default=[], metavar="NAME",
+                           help="a check name that must also be reported and pass (repeatable; "
+                                "with --after-ci), so a late-registering job cannot be missed")
             p.add_argument("--wait", type=int, default=120, metavar="MINUTES",
                            help="give up waiting for CI after this long (default: 120)")
     return ap
