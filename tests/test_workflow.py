@@ -1426,6 +1426,25 @@ class ClaudeSettingsTests(Base):
         self.cli("uninstall-claude-settings", "--apply")
         self.assertNotIn("AW_WORKFLOW_SCRIPT", json.loads(self.settings.read_text()).get("env", {}))
 
+    def test_other_callbacks_grouped_with_the_guard_survive(self):
+        self.cli("install-claude-settings", "--apply")
+        s = json.loads(self.settings.read_text())
+        team = {"type": "command", "command": "team-notify"}
+        for ev in ("Stop", "PreCompact"):
+            entry = s["hooks"].get(ev, [{"hooks": [{"type": "command",
+                      "command": "python3 /x/agent-workflow/context_guard.py"}]}])[0]
+            entry["hooks"].append(team)
+            s["hooks"][ev] = [entry]
+        self.settings.write_text(json.dumps(s))
+        for cmd in ("install-claude-settings", "uninstall-claude-settings"):
+            self.cli(cmd, "--apply")
+            h = json.loads(self.settings.read_text())["hooks"]
+            for ev in ("Stop", "PreCompact"):
+                cmds = [x["command"] for e in h[ev] for x in e["hooks"]]
+                self.assertIn("team-notify", cmds, (cmd, ev))
+                self.assertEqual(sum("context_guard" in c for c in cmds),
+                                 1 if cmd.startswith("install") and ev == "Stop" else 0)
+
     def test_user_values_are_kept_and_never_removed(self):
         s = json.loads(self.settings.read_text())
         s["model"] = "sonnet"
@@ -1561,6 +1580,8 @@ class ContextGuardTests(unittest.TestCase):
         script.write_text("")
         out = self.run_guard(stop, AW_WORKFLOW_SCRIPT=str(script))
         self.assertIn(f"{script} switch <ID> claude --worktree", out["reason"])
+        self.assertIn('"path:$(git rev-parse --show-toplevel)"', out["reason"])  # survives spaces
+        self.assertIn("in your chat reply", out["reason"])
         self.assertIn("issue/<n>", out["reason"])
         self.assertIn("do not retry", out["reason"])
         out = self.run_guard({**stop, "session_id": "b"},

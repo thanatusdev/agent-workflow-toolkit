@@ -60,20 +60,23 @@ def message(tokens: int) -> str:
 def block_message(tokens: int) -> str:
     head = (f"Context is about {tokens // 1000}k tokens, past the limit for this session. Before "
             "stopping: write the handoff now (task-handoff skill). ")
+    tail = "Do not continue the task in this session."
     script = os.environ.get("AW_WORKFLOW_SCRIPT") or ""
     if script and os.path.isfile(script):
         return head + (
             "Then start the fresh session yourself, with no need to ask the user: take <ID> from "
             "the branch (`issue/<n>` means <n>, `task/<id>` means <id>) and run with your Bash "
             f"tool `python3 {shlex.quote(script)} switch <ID> claude --worktree "
-            "path:$(git rev-parse --show-toplevel)`. If the branch is neither, or the command "
-            "fails (for example `orca` is not on PATH), do not retry: say so and tell the user "
-            "to continue in a fresh session. Then stop; the new session continues the task. "
-            "Do not continue the task in this session.")
+            "\"path:$(git rev-parse --show-toplevel)\"`. If the branch is neither, there is no "
+            "task ID: write the handoff in your chat reply (state, changed files, checks, next "
+            "steps) and tell the user to continue in a fresh session with it. If the command "
+            "fails (for example `orca` is not on PATH), do not retry: report the error and give "
+            "the user the same command, with `--dry-run` removed, to run themselves. Then stop; "
+            "the new session continues the task. " + tail)
     return head + (
         "Then give the user the exact command to continue in a fresh session (`aw switch <ID> "
-        "<agent>` for the same task, or `aw start <ID> <agent> \"<request>\"`). "
-        "Do not continue the task in this session.")
+        "<agent>` for the same task, or `aw start <ID> <agent> \"<request>\"`), or, with no task "
+        "ID, the handoff in your chat reply. " + tail)
 
 
 def decide(tokens: int, warned_at: int, warn: int, step: int,

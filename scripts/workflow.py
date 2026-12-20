@@ -1916,10 +1916,12 @@ def claude_config_dir(home: Path, env: dict) -> Path:
     return Path(cfg).expanduser() if cfg else home / ".claude"
 
 
+def _is_guard_command(h) -> bool:
+    return isinstance(h, dict) and f"agent-workflow/{GUARD}" in str(h.get("command", ""))
+
+
 def _is_guard_entry(entry) -> bool:
-    return isinstance(entry, dict) and any(
-        isinstance(h, dict) and f"agent-workflow/{GUARD}" in str(h.get("command", ""))
-        for h in entry.get("hooks") or [])
+    return isinstance(entry, dict) and any(_is_guard_command(h) for h in entry.get("hooks") or [])
 
 
 def _guard_entry(command: str, matcher: str | None) -> dict:
@@ -1965,8 +1967,15 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
 
     command = f"python3 {shlex.quote(str(script))}"
     for event, matcher in {**GUARD_EVENTS, **dict.fromkeys(LEGACY_GUARD_EVENTS)}.items():
-        entries = [e for e in _get(new, f"hooks.{event}") or [] if not _is_guard_entry(e)]
-        had = len(entries) != len(_get(new, f"hooks.{event}") or [])
+        entries, had = [], False
+        for e in _get(new, f"hooks.{event}") or []:
+            if not _is_guard_entry(e):
+                entries.append(e)
+                continue
+            had = True
+            rest = [h for h in e["hooks"] if not _is_guard_command(h)]
+            if rest:  # keep other callbacks the user grouped with ours
+                entries.append({**e, "hooks": rest})
         if mode == "install" and event in GUARD_EVENTS:
             entries.append(_guard_entry(command, matcher))
         if entries:
