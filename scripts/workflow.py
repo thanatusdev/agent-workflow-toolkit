@@ -2003,7 +2003,10 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
         owned = None
     if not isinstance(owned, dict):
         raise Refused(f"{owned_path} is not a JSON object; fix or delete it")
+    has_events = EVENTS_KEY in owned
     events_rec = owned.pop(EVENTS_KEY, None)  # the events the toolkit installed its command in
+    if has_events and not (isinstance(events_rec, list) and all(isinstance(e, str) for e in events_rec)):
+        raise Refused(f"{owned_path}: '{EVENTS_KEY}' is not a list of events; fix or delete the file")
     has_cmds = COMMANDS_KEY in owned
     cmds = owned.pop(COMMANDS_KEY, None)
     if has_cmds and not (isinstance(cmds, list) and all(isinstance(c, str) for c in cmds)):
@@ -2022,7 +2025,8 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
         """The commands that are the toolkit's own in this event, by the record it left."""
         if isinstance(events_rec, list) and event not in events_rec:
             return adopted if event in GUARD_EVENTS else frozenset()
-        return known | adopted | (frozenset() if event == "Stop" else legacy_cmds)
+        extra = adopted | (frozenset() if event == "Stop" else legacy_cmds)
+        return known | (extra if event in GUARD_EVENTS else frozenset())  # only these were ever claimed
 
     if mode == "install":
         hooks_now = new.get("hooks") if isinstance(new.get("hooks"), dict) else {}
@@ -2194,7 +2198,10 @@ def claude_settings_status(home: Path, env: dict) -> str:
         return isinstance(e, dict) and e.get("matcher") == matcher and any(
             isinstance(h, dict) and h.get("command") == expected and _pristine(h)
             for h in _hooks_of(e))
-    if not all(any(working(e, m) for e in listed(ev)) for ev, m in GUARD_EVENTS.items()):
+    stray = any(isinstance(h, dict) and GUARD in str(h.get("command", "")) and
+                not (h.get("command") == expected and _pristine(h))
+                for ev in GUARD_EVENTS for e in listed(ev) for h in _hooks_of(e))
+    if stray or not all(any(working(e, m) for e in listed(ev)) for ev, m in GUARD_EVENTS.items()):
         return "modified (a context guard hook entry is missing or edited; run install-claude-settings)"
     wf = _get(settings, f"env.{WORKFLOW_ENV}")
     if not (isinstance(wf, str) and wf and os.path.isabs(wf) and Path(wf).is_file()):

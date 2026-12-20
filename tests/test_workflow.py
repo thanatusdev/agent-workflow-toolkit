@@ -1639,6 +1639,18 @@ class ClaudeSettingsTests(Base):
         h = json.loads(self.settings.read_text())["hooks"]
         for ev in ("PostToolUse", "UserPromptSubmit", "Stop"):
             self.assertEqual(sum(x["command"] == mine for e in h[ev] for x in e["hooks"]), 1, ev)
+        # a record without an event list (older install) still only claims the events it managed
+        o = json.loads((d / wf.OWNED_FILE).read_text()); o.pop(wf.EVENTS_KEY); o.pop(wf.COMMANDS_KEY)
+        (d / wf.OWNED_FILE).write_text(json.dumps(o))
+        s = json.loads(self.settings.read_text())
+        s["hooks"]["PreCompact"] = [{"hooks": [{"type": "command", "timeout": 5, "command": mine}]}]
+        self.settings.write_text(json.dumps(s))
+        self.assertEqual(self.cli("install-claude-settings", "--apply", "--adopt")[0], wf.OK)
+        self.assertIn(mine, json.dumps(json.loads(self.settings.read_text())["hooks"]["PreCompact"]))
+        (d / wf.OWNED_FILE).write_text(json.dumps({wf.EVENTS_KEY: None}))
+        self.assertEqual(self.cli("uninstall-claude-settings", "--apply")[0], wf.REFUSED)
+        self.assertIn(mine, json.dumps(json.loads(self.settings.read_text())["hooks"]["PreCompact"]))
+        self.cli("install-claude-settings", "--apply", "--adopt")
         # a copy of the command in an event the toolkit never installed is not ours
         h["PreCompact"] = [{"hooks": [{"type": "command", "timeout": 5, "command": mine}]}]
         self.settings.write_text(json.dumps({**json.loads(self.settings.read_text()), "hooks": h}))
@@ -1694,6 +1706,14 @@ class ClaudeSettingsTests(Base):
         (d / wf.OWNED_FILE).write_text(json.dumps({"model": "opusplan"}))
         self.cli("uninstall-claude-settings", "--apply")
         self.assertEqual(json.loads(self.settings.read_text())["hooks"], before["hooks"])
+
+    def test_status_reports_a_stray_guard_callback_as_modified(self):
+        self.cli("install-claude-settings", "--apply")
+        s = json.loads(self.settings.read_text())
+        s["hooks"]["Stop"].append({"hooks": [{"type": "command", "async": True,
+                                              "command": "python3 -B context_guard.py"}]})
+        self.settings.write_text(json.dumps(s))
+        self.assertIn("modified", self.cli("check-global", "--targets", "claude", "--skip-skills")[1])
 
     def test_status_notices_a_missing_workflow_script_setting(self):
         self.cli("install-claude-settings", "--apply")
