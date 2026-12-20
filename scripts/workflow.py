@@ -274,6 +274,14 @@ def resolve_target(name: str, home: Path, env: dict, gemini_file: str | None = N
             t["warnings"].append(f"CLAUDE_CONFIG_DIR is set and {default} also exists; recent "
                                  "Claude Code versions may stop loading it (add "
                                  "'@~/.claude/CLAUDE.md' to the configured file if you rely on it)")
+        imported = claude_imports(t["path"], home)
+        if default.resolve() in imported:
+            t["warnings"] = [w for w in t["warnings"] if not w.startswith("CLAUDE_CONFIG_DIR")]
+        holder = global_block_holder(t["path"], imported)
+        if holder is not None:
+            t["warnings"].append(f"the managed block is in {holder}, which {t['path'].name} "
+                                 "imports; it is managed there")
+            t["path"] = holder
         for policy in (Path("/Library/Application Support/ClaudeCode/CLAUDE.md"),
                        Path("/etc/claude-code/CLAUDE.md")):
             if policy.exists():
@@ -314,6 +322,44 @@ def resolve_target(name: str, home: Path, env: dict, gemini_file: str | None = N
         elif names and len(names) > 1:
             t["warnings"].append(f"Gemini also loads {[n for n in names if n != 'GEMINI.md']}")
     return t
+
+
+def claude_imports(path: Path, home: Path) -> list[Path]:
+    """Files that `path` pulls in through Claude Code @-imports, transitively, in load order."""
+    seen, out, frontier = {Path(os.path.realpath(path))}, [], [path]
+    for _ in range(MAX_IMPORT_HOPS):
+        nxt = []
+        for f in frontier:
+            try:
+                text = f.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            for imp in imports_of(text):
+                p = _resolve_import(imp, f.parent, home)
+                if p not in seen and p.is_file():
+                    seen.add(p)
+                    out.append(p)
+                    nxt.append(p)
+        frontier = nxt
+    return out
+
+
+GLOBAL_BEGIN_RE = re.compile(r"^\ufeff?\s*<!-- BEGIN agent-workflow:global\b", re.M)
+
+
+def global_block_holder(path: Path, imported: list[Path]) -> Path | None:
+    """The imported file holding the global block, when `path` itself has none.
+
+    Installing into `path` too would load the rules twice in every session.
+    """
+    def has_block(f: Path) -> bool:
+        try:
+            return bool(GLOBAL_BEGIN_RE.search(f.read_text(encoding="utf-8")))
+        except (OSError, UnicodeDecodeError):
+            return False
+    if has_block(path):
+        return None
+    return next((f for f in imported if has_block(f)), None)
 
 
 def select_targets(spec: str | None, env: dict) -> tuple[list[str], list[str]]:
@@ -1271,7 +1317,7 @@ def cmd_new_task(args, env: dict, home: Path) -> int:
 # --------------------------------------------------------------------------- check-project
 
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
-IMPORT_RE = re.compile(r"(?:^|\s)@((?:~|\.{1,2})?/?[A-Za-z0-9_][\w./-]*)")
+IMPORT_RE = re.compile(r"(?:^|\s)@((?:~|\.{1,2})?/?\.?[A-Za-z0-9_][\w./-]*)")
 LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
 DOC_EXT = re.compile(r"\.(md|markdown|txt)$", re.I)
 PLACEHOLDER_RE = re.compile(r"\{\{[A-Z_]+\}\}")

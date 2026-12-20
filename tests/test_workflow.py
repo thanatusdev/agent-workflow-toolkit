@@ -77,6 +77,10 @@ class BlockTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(removed, original)
 
+    def test_imports_include_hidden_directories(self):
+        self.assertEqual(wf.imports_of("@~/.claude/CLAUDE.md\n@.github/x.md and a@b.com\n"),
+                         ["~/.claude/CLAUDE.md", ".github/x.md"])
+
     def test_crlf_preserved(self):
         original = "line one\r\nline two\r\n"
         text, _ = wf.upsert_block(original, "global", "a\nb")
@@ -190,6 +194,47 @@ class GlobalTests(Base):
         code, out = self.cli("plan-global", "--targets", "claude", env=env)
         self.assertIn(str(alt / "CLAUDE.md"), out)
         self.assertIn("CLAUDE_CONFIG_DIR is set", out)
+
+    def test_claude_config_dir_importing_the_default_file(self):
+        alt = self.tmp / "claude-cfg"
+        alt.mkdir()
+        cfg = alt / "CLAUDE.md"
+        cfg.write_text("@~/.claude/CLAUDE.md\n")
+        env = {**self.env, "CLAUDE_CONFIG_DIR": str(alt)}
+        self.assertEqual(self.cli("install-global", "--targets", "claude", "--skip-skills",
+                                  "--apply", env={**self.env})[0], 0)
+        code, out = self.cli("check-global", "--targets", "claude", "--skip-skills", env=env)
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"{self.claude}: current", out)
+        self.assertNotIn("CLAUDE_CONFIG_DIR is set", out)
+        # install neither duplicates the block into the importing file nor changes anything
+        code, out = self.cli("install-global", "--targets", "claude", "--skip-skills",
+                             "--apply", env=env)
+        self.assertEqual(code, 0, out)
+        self.assertIn("Nothing to do", out)
+        self.assertEqual(cfg.read_text(), "@~/.claude/CLAUDE.md\n")
+        # a stale imported block is updated where it lives
+        self.claude.write_text(self.claude.read_text().replace("sha256=", "sha256=0", 1)
+                               .replace("sha256=0", "sha256=", 1).replace("# Global", "# Old", 1))
+        code, out = self.cli("check-global", "--targets", "claude", "--skip-skills", env=env)
+        self.assertIn("modified", out)
+        # uninstall removes it there too
+        code, out = self.cli("uninstall-global", "--targets", "claude", "--skip-skills",
+                             "--apply", "--force-modified", env=env)
+        self.assertEqual(code, 0, out)
+        self.assertFalse(self.claude.exists())
+        self.assertEqual(cfg.read_text(), "@~/.claude/CLAUDE.md\n")
+
+    def test_claude_import_without_block_installs_into_configured_file(self):
+        alt = self.tmp / "claude-cfg"
+        alt.mkdir()
+        (alt / "CLAUDE.md").write_text("@~/.claude/CLAUDE.md\n")
+        self.claude.write_text("my own notes\n")
+        env = {**self.env, "CLAUDE_CONFIG_DIR": str(alt)}
+        self.assertEqual(self.cli("install-global", "--targets", "claude", "--skip-skills",
+                                  "--apply", env=env)[0], 0)
+        self.assertIn("BEGIN agent-workflow:global", (alt / "CLAUDE.md").read_text())
+        self.assertEqual(self.claude.read_text(), "my own notes\n")
 
     def test_gemini_resolution(self):
         code, out = self.cli("plan-global", "--targets", "gemini")
