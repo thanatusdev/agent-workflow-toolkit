@@ -1196,6 +1196,21 @@ class OrcaShortcutTests(Base):
             self.assertEqual(self.review_after_ci("--wait", "1")[0], wf.REFUSED)
         self.assertFalse(self.log.exists())
 
+    def test_review_after_ci_sees_same_named_jobs_from_two_workflows(self):
+        one = {**self.OK_RUN, "name": "test", "workflowName": "ci"}
+        two = {**self.OK_RUN, "name": "test", "workflowName": "e2e"}
+        calls, sleeps = self.script_gh(self.pr(checks=[one]), self.pr(checks=[one, two]),
+                                       self.pr(checks=[one, two]))
+        self.assertEqual(self.review_after_ci()[0], wf.OK)
+        self.assertEqual(len(sleeps), 2)  # the second poll changed the inventory: wait again
+
+    def test_review_after_ci_never_sleeps_past_the_deadline(self):
+        _, sleeps = self.script_gh(self.pr(checks=[self.RUNNING]))
+        clock = iter([0, 0, 50, 61])
+        with mock.patch.object(wf.time, "monotonic", side_effect=lambda: next(clock)):
+            self.assertEqual(self.review_after_ci("--wait", "1")[0], wf.REFUSED)
+        self.assertEqual(sleeps, [30, 10])  # the second sleep stops at the 60s deadline
+
     def test_review_after_ci_does_not_hang_on_a_stalled_gh(self):
         (self.bin / "gh").write_text("#!/bin/sh\nexit 0\n")
         (self.bin / "gh").chmod(0o755)

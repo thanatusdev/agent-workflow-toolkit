@@ -1751,8 +1751,11 @@ def ci_state(rollup: list | None) -> str:
     return "pending" if pending else "pass"
 
 
-def _check_names(rollup: list) -> frozenset:
-    return frozenset((c.get("__typename"), c.get("name") or c.get("context")) for c in rollup)
+def _check_names(rollup: list) -> tuple:
+    """The check inventory, as a sorted list so two same-named jobs from different workflows
+    are two entries."""
+    return tuple(sorted((str(c.get("__typename")), str(c.get("workflowName") or ""),
+                         str(c.get("name") or c.get("context"))) for c in rollup))
 
 
 def wait_for_ci(env: dict, ref: str, timeout: float) -> str:
@@ -1789,7 +1792,7 @@ def wait_for_ci(env: dict, ref: str, timeout: float) -> str:
         if elapsed > timeout:
             raise Refused(f"CI had not finished after {int(timeout // 60)} minutes; "
                           "rerun aw review --after-ci")
-        time.sleep(CI_POLL_SECONDS)
+        time.sleep(max(0, min(CI_POLL_SECONDS, timeout - elapsed)))
 
 
 def cmd_review(args, env: dict, home: Path) -> int:
