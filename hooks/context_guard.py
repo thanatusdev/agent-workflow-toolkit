@@ -5,7 +5,8 @@ Every API call re-reads the whole context, so a long session costs tokens on eve
 Once the context passes AW_CONTEXT_WARN tokens (default 150000), this hook tells the agent,
 once, to finish the current step and hand off to a fresh session; it repeats every
 AW_CONTEXT_STEP tokens (default 50000) after that. On Stop, past AW_CONTEXT_BLOCK tokens
-(default 200000; 0 turns it off) it blocks the agent from ending its turn once per step, so it
+(default 180000, below the 200000 compact window so compaction
+doesn't hide the context; 0 turns it off) it blocks the agent from ending its turn once per step, so it
 writes the handoff first; a stop already forced by a hook always passes. Otherwise it prints
 nothing.
 
@@ -57,13 +58,15 @@ def message(tokens: int) -> str:
 def block_message(tokens: int) -> str:
     return (f"Context is about {tokens // 1000}k tokens, past the limit for this session. Before "
             "stopping: write the handoff now (task-handoff skill), then give the user the exact "
-            "command to continue in a fresh session (`aw switch <ID> <agent>` or `aw start`). "
+            "command to continue in a fresh session (`aw switch <ID> <agent>` for the same task, or "
+            "`aw start <ID> <agent>`). "
             "Do not continue the task in this session.")
 
 
 def decide(tokens: int, warned_at: int, warn: int, step: int) -> tuple[bool, int]:
-    """(should warn now, new warned_at). A drop below warned_at means /compact or /clear ran."""
-    if tokens < warned_at:
+    """(should warn now, new warned_at). A drop of more than half a step below warned_at means
+    /compact or /clear ran; smaller dips are ordinary jitter and keep the step."""
+    if tokens < warned_at - step // 2:
         warned_at = 0
     if tokens >= warn and (warned_at == 0 or tokens >= warned_at + step):
         return True, tokens
@@ -71,7 +74,7 @@ def decide(tokens: int, warned_at: int, warn: int, step: int) -> tuple[bool, int
 
 
 def stop(event: dict, tokens: int, sid: str) -> int:
-    block = int(os.environ.get("AW_CONTEXT_BLOCK") or 200_000)
+    block = int(os.environ.get("AW_CONTEXT_BLOCK") or 180_000)
     if block <= 0 or event.get("stop_hook_active"):
         return 0  # off, or this stop was already forced by a hook: let the handoff finish
     step = int(os.environ.get("AW_CONTEXT_STEP") or 50_000)

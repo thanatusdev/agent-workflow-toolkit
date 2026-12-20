@@ -1508,21 +1508,32 @@ class ContextGuardTests(unittest.TestCase):
 
     def test_stop_blocks_once_past_the_line_and_lets_the_handoff_finish(self):
         stop = {"hook_event_name": "Stop"}
-        self.write(180_000)
+        self.write(170_000)
         self.assertIsNone(self.run_guard(stop))
-        self.write(210_000)
+        self.write(190_000)
         out = self.run_guard(stop)
         self.assertEqual(out["decision"], "block")
         self.assertIn("task-handoff", out["reason"])
-        self.assertIn("210k", out["reason"])
+        self.assertIn("190k", out["reason"])
+        self.assertIn("aw switch <ID> <agent>", out["reason"])
         self.assertIsNone(self.run_guard(stop))  # same step: no second block
-        self.write(215_000)
-        self.assertIsNone(self.run_guard({**stop, "stop_hook_active": True}))
-        self.write(262_000)
+        self.write(189_000)  # a small dip is jitter, not a compaction
+        self.assertIsNone(self.run_guard(stop))
+        self.write(245_000)
         self.assertIsNotNone(self.run_guard(stop))  # next step
-        self.write(262_000)
-        self.assertIsNone(self.run_guard(stop, AW_CONTEXT_BLOCK="0"))
-        self.assertIsNone(self.run_guard({**stop, "agent_id": "a1"}))
+        self.write(40_000)  # after /compact the step resets
+        self.assertIsNone(self.run_guard(stop))
+        self.write(185_000)
+        self.assertIsNotNone(self.run_guard(stop))
+
+    def test_stop_exemptions_each_suppress_a_block_that_would_fire(self):
+        stop = {"hook_event_name": "Stop"}
+        self.write(300_000)
+        # Each case uses a fresh session id, so only the exemption under test can silence it.
+        self.assertIsNotNone(self.run_guard({**stop, "session_id": "control"}))
+        self.assertIsNone(self.run_guard({**stop, "session_id": "a", "stop_hook_active": True}))
+        self.assertIsNone(self.run_guard({**stop, "session_id": "b"}, AW_CONTEXT_BLOCK="0"))
+        self.assertIsNone(self.run_guard({**stop, "session_id": "c", "agent_id": "a1"}))
 
     def test_thresholds_subagents_and_bad_input_stay_silent(self):
         self.write(90_000)
