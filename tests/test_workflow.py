@@ -1151,10 +1151,12 @@ class OrcaShortcutTests(Base):
             self.pr(checks=[]),                                    # not registered yet
             self.pr(checks=[self.RUNNING, self.OK_RUN]),           # pending
             self.pr(checks=[self.OK_RUN, {"__typename": "StatusContext", "state": "SUCCESS"},
-                            {**self.OK_RUN, "conclusion": "SKIPPED"}]))
+                            {**self.OK_RUN, "conclusion": "SKIPPED"}]),
+            self.pr(checks=[self.OK_RUN, {"__typename": "StatusContext", "state": "SUCCESS"},
+                            {**self.OK_RUN, "conclusion": "SKIPPED"}]))  # same set, again
         code, out = self.review_after_ci()
         self.assertEqual(code, wf.OK, out)
-        self.assertEqual(len(sleeps), 2)
+        self.assertEqual(len(sleeps), 3)
         self.assertEqual(calls[0][:5], ("pr", "view", "7", "-R", "o/r"))
         args = self.orca_args()
         self.assertEqual(args[:2], ["agent", "launch"])
@@ -1172,6 +1174,14 @@ class OrcaShortcutTests(Base):
             "new push while pending": [self.pr(checks=[self.RUNNING]),
                                        self.pr(sha="bbb222", checks=[self.OK_RUN])],
             "no checks ever": [self.pr(checks=[])],
+            "too many checks": [self.pr(checks=[self.OK_RUN] * 100)],
+            "late job after a fast pass": [
+                self.pr(checks=[{**self.OK_RUN, "name": "lint"}]),
+                self.pr(checks=[{**self.OK_RUN, "name": "lint"}, {**self.RUNNING, "name": "test"}]),
+                self.pr(checks=[{**self.OK_RUN, "name": "lint"},
+                                {**self.OK_RUN, "name": "test"}, {**self.OK_RUN, "name": "e2e"}]),
+                self.pr(checks=[{**self.OK_RUN, "name": "lint"}, {**self.OK_RUN, "name": "test"},
+                                {**self.OK_RUN, "conclusion": "FAILURE", "name": "e2e"}])],
         }
         for name, views in cases.items():
             with self.subTest(name):
@@ -1179,9 +1189,19 @@ class OrcaShortcutTests(Base):
                 with mock.patch.object(wf, "CI_NO_CHECKS_GRACE", -1):
                     self.assertEqual(self.review_after_ci()[0], wf.REFUSED)
                 self.assertFalse(self.log.exists())
-        self.script_gh(self.pr(checks=[self.RUNNING]))
-        with mock.patch.object(wf.time, "monotonic", side_effect=[0, 0, 10_000]):
+        # A pass that is confirmed only after the deadline does not launch.
+        self.script_gh(self.pr(checks=[self.OK_RUN]))
+        clock = iter([0, 0, 120])  # started, first pass seen, second pass seen after 2 minutes
+        with mock.patch.object(wf.time, "monotonic", side_effect=lambda: next(clock)):
             self.assertEqual(self.review_after_ci("--wait", "1")[0], wf.REFUSED)
+        self.assertFalse(self.log.exists())
+
+    def test_review_after_ci_does_not_hang_on_a_stalled_gh(self):
+        (self.bin / "gh").write_text("#!/bin/sh\nexit 0\n")
+        (self.bin / "gh").chmod(0o755)
+        with mock.patch.object(wf.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired("gh", 120)):
+            self.assertEqual(self.review_after_ci()[0], wf.REFUSED)
         self.assertFalse(self.log.exists())
 
     def test_review_after_ci_argument_and_environment_checks(self):

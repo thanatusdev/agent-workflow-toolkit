@@ -1699,6 +1699,8 @@ def cmd_switch(args, env: dict, home: Path) -> int:
 
 CI_POLL_SECONDS = 30
 CI_NO_CHECKS_GRACE = 300  # seconds to wait for the first check to be registered
+GH_TIMEOUT_SECONDS = 120
+MAX_CHECKS = 100  # gh pages beyond this, possibly across commits, so refuse instead
 
 
 def _gh_pr(ref: str) -> list[str]:
@@ -1711,7 +1713,11 @@ def _gh(env: dict, *args: str) -> subprocess.CompletedProcess:
     exe = shutil.which("gh", path=env.get("PATH", ""))
     if not exe:
         raise Refused("'gh' is not on PATH; --after-ci needs it to read the pull request")
-    return subprocess.run([exe, *args], env=env, text=True, capture_output=True)
+    try:
+        return subprocess.run([exe, *args], env=env, text=True, capture_output=True,
+                              timeout=GH_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise Refused(f"'gh' did not answer within {GH_TIMEOUT_SECONDS}s") from None
 
 
 def _pr_info(env: dict, ref: str) -> dict:
@@ -1745,27 +1751,41 @@ def ci_state(rollup: list | None) -> str:
     return "pending" if pending else "pass"
 
 
+def _check_names(rollup: list) -> frozenset:
+    return frozenset((c.get("__typename"), c.get("name") or c.get("context")) for c in rollup)
+
+
 def wait_for_ci(env: dict, ref: str, timeout: float) -> str:
     """Poll one query that returns the head commit with its checks, so a result always belongs
-    to the commit it names. Returns that commit once every check passed."""
-    sha, started, seen_checks = "", time.monotonic(), None
+    to the commit it names. Returns that commit once the same set of checks has been seen
+    passing on two polls in a row (a fast first check must not hide jobs not yet registered)."""
+    sha, started, passed = "", time.monotonic(), None
     while True:
         info = _pr_info(env, ref)
+        rollup = info.get("statusCheckRollup") or []
         if info.get("state") != "OPEN":
             raise Refused(f"pull request {ref} is {info.get('state')}, not OPEN")
         if sha and info["headRefOid"] != sha:
             raise Refused("a new commit was pushed while waiting; rerun aw review --after-ci")
+        if len(rollup) >= MAX_CHECKS:
+            raise Refused(f"{len(rollup)} checks are too many to verify reliably; no reviewer "
+                          "launched")
         if not sha:
             sha = info["headRefOid"]
             print(f"Waiting for CI on {ref} at {sha[:9]} (no agent is running; Ctrl-C to stop)")
-        state = ci_state(info.get("statusCheckRollup"))
-        if state == "pass":
-            return sha
+        state, elapsed = ci_state(rollup), time.monotonic() - started
         if state == "fail":
             raise Refused("CI did not pass on that commit; no reviewer launched")
-        elapsed = time.monotonic() - started
-        if state == "none" and elapsed > CI_NO_CHECKS_GRACE:
-            raise Refused("no CI checks were reported for the pull request; no reviewer launched")
+        if state == "pass":
+            names = _check_names(rollup)
+            if passed == names and elapsed <= timeout:
+                return sha
+            passed = names
+        else:
+            passed = None
+            if state == "none" and elapsed > CI_NO_CHECKS_GRACE:
+                raise Refused("no CI checks were reported for the pull request; no reviewer "
+                              "launched")
         if elapsed > timeout:
             raise Refused(f"CI had not finished after {int(timeout // 60)} minutes; "
                           "rerun aw review --after-ci")
