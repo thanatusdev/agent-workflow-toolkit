@@ -1907,6 +1907,8 @@ GUARD = "context_guard.py"
 GUARD_EVENTS = {"PostToolUse": "*", "UserPromptSubmit": None, "Stop": None}  # event -> matcher
 OWNED_FILE = "settings-owned.json"  # settings values this toolkit set, so uninstall removes only those
 COMPACT_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+WORKFLOW_ENV = "AW_WORKFLOW_SCRIPT"  # where the guard finds `switch` for the automatic handoff
+LEGACY_GUARD_EVENTS = ("PreCompact",)  # hooks an earlier version installed; removed on every run
 
 
 def claude_config_dir(home: Path, env: dict) -> Path:
@@ -1962,18 +1964,21 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
     lines, new_owned = [], {}
 
     command = f"python3 {shlex.quote(str(script))}"
-    for event, matcher in GUARD_EVENTS.items():
+    for event, matcher in {**GUARD_EVENTS, **dict.fromkeys(LEGACY_GUARD_EVENTS)}.items():
         entries = [e for e in _get(new, f"hooks.{event}") or [] if not _is_guard_entry(e)]
         had = len(entries) != len(_get(new, f"hooks.{event}") or [])
-        if mode == "install":
+        if mode == "install" and event in GUARD_EVENTS:
             entries.append(_guard_entry(command, matcher))
         if entries:
             new.setdefault("hooks", {})[event] = entries
         elif isinstance(new.get("hooks"), dict):
             new["hooks"].pop(event, None)
         before = _get(settings, f"hooks.{event}")
+        legacy = event not in GUARD_EVENTS
+        if legacy and before == _get(new, f"hooks.{event}"):
+            continue
         state = "unchanged" if before == _get(new, f"hooks.{event}") else (
-            "add" if mode == "install" and not had else "update" if mode == "install" else "remove")
+            "remove" if legacy or mode != "install" else "add" if not had else "update")
         lines.append(f"hook {event}: context guard, {state}")
     if isinstance(new.get("hooks"), dict) and not new["hooks"]:
         new.pop("hooks")
@@ -1982,6 +1987,7 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
     if mode == "install":
         if args.compact_window:
             wanted[f"env.{COMPACT_ENV}"] = str(args.compact_window)
+        wanted[f"env.{WORKFLOW_ENV}"] = str(Path(__file__).resolve())
         if args.model and args.model != "none":
             wanted["model"] = args.model
     for key in sorted(set(wanted) | set(owned)):

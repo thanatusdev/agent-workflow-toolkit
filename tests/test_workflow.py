@@ -1357,6 +1357,7 @@ if __name__ == "__main__":
 # --------------------------------------------------------------------------- claude settings and hook
 
 GUARD_PATH = wf.HOOKS_DIR / wf.GUARD
+WORKFLOW_PATH = Path(wf.__file__).resolve()
 
 
 def usage_line(tokens: int, sidechain: bool = False) -> str:
@@ -1386,7 +1387,8 @@ class ClaudeSettingsTests(Base):
         self.assertEqual(code, wf.OK, out)
         s = json.loads(self.settings.read_text())
         self.assertEqual(s["theme"], "dark")
-        self.assertEqual(s["env"], {"KEEP": "1", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200000"})
+        self.assertEqual(s["env"], {"KEEP": "1", "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "200000",
+                                    "AW_WORKFLOW_SCRIPT": str(WORKFLOW_PATH)})
         self.assertEqual(s["model"], "opusplan")
         post = s["hooks"]["PostToolUse"]
         self.assertEqual(post[0]["hooks"][0]["command"], "orca-hook post")
@@ -1410,6 +1412,19 @@ class ClaudeSettingsTests(Base):
         self.assertFalse((self.home / ".claude" / "agent-workflow").exists())
         code, out = self.cli("check-global", "--targets", "claude", "--skip-skills")
         self.assertIn("not installed (optional", out)
+
+    def test_old_precompact_entry_is_removed_on_reinstall_and_uninstall(self):
+        self.cli("install-claude-settings", "--apply")
+        s = json.loads(self.settings.read_text())
+        old = {"hooks": [{"type": "command", "command": "python3 /x/agent-workflow/context_guard.py"}]}
+        s["hooks"]["PreCompact"] = [old, {"hooks": [{"type": "command", "command": "mine"}]}]
+        self.settings.write_text(json.dumps(s))
+        code, out = self.cli("install-claude-settings", "--apply")
+        self.assertIn("hook PreCompact: context guard, remove", out)
+        left = json.loads(self.settings.read_text())["hooks"]["PreCompact"]
+        self.assertEqual([e["hooks"][0]["command"] for e in left], ["mine"])
+        self.cli("uninstall-claude-settings", "--apply")
+        self.assertNotIn("AW_WORKFLOW_SCRIPT", json.loads(self.settings.read_text()).get("env", {}))
 
     def test_user_values_are_kept_and_never_removed(self):
         s = json.loads(self.settings.read_text())
@@ -1446,7 +1461,8 @@ class ClaudeSettingsTests(Base):
                              "--compact-window", "0", env=env)
         self.assertEqual(code, wf.OK, out)
         s = json.loads((alt / "settings.json").read_text())
-        self.assertEqual(set(s), {"hooks"})
+        self.assertEqual(set(s), {"hooks", "env"})
+        self.assertEqual(s["env"], {"AW_WORKFLOW_SCRIPT": str(WORKFLOW_PATH)})
         self.assertIn(str(alt / "agent-workflow" / "context_guard.py"),
                       s["hooks"]["PostToolUse"][0]["hooks"][0]["command"].replace("'", ""))
         self.assertEqual(self.cli("install-claude-settings", "--compact-window", "5000")[0],
@@ -1536,6 +1552,37 @@ class ContextGuardTests(unittest.TestCase):
         self.write(204_000, 42_000)  # compacted, then a forced stop
         self.assertIsNone(self.run_guard({**stop, "stop_hook_active": True}))
         self.write(190_000)
+        self.assertIsNotNone(self.run_guard(stop))
+
+    def test_block_starts_the_fresh_session_itself_and_falls_back(self):
+        self.write(190_000)
+        stop = {"hook_event_name": "Stop"}
+        script = self.tmp / "workflow.py"
+        script.write_text("")
+        out = self.run_guard(stop, AW_WORKFLOW_SCRIPT=str(script))
+        self.assertIn(f"{script} switch <ID> claude --worktree", out["reason"])
+        self.assertIn("issue/<n>", out["reason"])
+        self.assertIn("do not retry", out["reason"])
+        out = self.run_guard({**stop, "session_id": "b"},
+                             AW_WORKFLOW_SCRIPT=str(self.tmp / "gone.py"))
+        self.assertNotIn("switch <ID> claude", out["reason"])
+        self.assertIn("give the user the exact command", out["reason"])
+
+    def test_a_forced_stop_does_not_use_up_the_step(self):
+        stop = {"hook_event_name": "Stop"}
+        self.write(190_000)
+        self.assertIsNotNone(self.run_guard(stop))
+        self.write(245_000)
+        self.assertIsNone(self.run_guard({**stop, "stop_hook_active": True}))
+        self.assertIsNotNone(self.run_guard(stop))  # the next ordinary stop still blocks
+
+    def test_a_corrupt_marker_is_silent_once_then_healed(self):
+        stop = {"hook_event_name": "Stop"}
+        self.write(190_000)
+        self.assertIsNotNone(self.run_guard(stop))
+        marker = next((self.tmp / f"aw-context-{os.getuid()}").glob("block-*"))
+        marker.write_text("x1")
+        self.assertIsNone(self.run_guard(stop))
         self.assertIsNotNone(self.run_guard(stop))
 
     def test_state_lives_in_a_private_directory(self):

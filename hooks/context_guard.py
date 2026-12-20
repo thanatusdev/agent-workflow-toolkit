@@ -5,10 +5,11 @@ Every API call re-reads the whole context, so a long session costs tokens on eve
 Once the context passes AW_CONTEXT_WARN tokens (default 150000), this hook tells the agent,
 once, to finish the current step and hand off to a fresh session; it repeats every
 AW_CONTEXT_STEP tokens (default 50000) after that. On Stop, past AW_CONTEXT_BLOCK tokens
-(default 180000, below the 200000 compact window so compaction
-doesn't hide the context; 0 turns it off) it blocks the agent from ending its turn once per step, so it
-writes the handoff first; a stop already forced by a hook always passes. Otherwise it prints
-nothing.
+(default 180000, just below the 200000 compact window; 0 turns it off) it blocks the agent from
+ending its turn once per step, so it writes the handoff first and starts the fresh session with
+`workflow.py switch` (path from AW_WORKFLOW_SCRIPT). A stop already forced by a hook always
+passes, so the handoff isn't verified, and a turn that compacts before it ends is missed.
+Otherwise it prints nothing.
 
 Reads the context size from the last main-thread API usage in the session transcript.
 Standard library only. Any error exits 0 silently: a hook must never break a session.
@@ -19,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import sys
 import tempfile
 from pathlib import Path
@@ -56,11 +58,22 @@ def message(tokens: int) -> str:
 
 
 def block_message(tokens: int) -> str:
-    return (f"Context is about {tokens // 1000}k tokens, past the limit for this session. Before "
-            "stopping: write the handoff now (task-handoff skill), then give the user the exact "
-            "command to continue in a fresh session (`aw switch <ID> <agent>` for the same task, or "
-            "`aw start <ID> <agent> \"<request>\"`). "
+    head = (f"Context is about {tokens // 1000}k tokens, past the limit for this session. Before "
+            "stopping: write the handoff now (task-handoff skill). ")
+    script = os.environ.get("AW_WORKFLOW_SCRIPT") or ""
+    if script and os.path.isfile(script):
+        return head + (
+            "Then start the fresh session yourself, with no need to ask the user: take <ID> from "
+            "the branch (`issue/<n>` means <n>, `task/<id>` means <id>) and run with your Bash "
+            f"tool `python3 {shlex.quote(script)} switch <ID> claude --worktree "
+            "path:$(git rev-parse --show-toplevel)`. If the branch is neither, or the command "
+            "fails (for example `orca` is not on PATH), do not retry: say so and tell the user "
+            "to continue in a fresh session. Then stop; the new session continues the task. "
             "Do not continue the task in this session.")
+    return head + (
+        "Then give the user the exact command to continue in a fresh session (`aw switch <ID> "
+        "<agent>` for the same task, or `aw start <ID> <agent> \"<request>\"`). "
+        "Do not continue the task in this session.")
 
 
 def decide(tokens: int, warned_at: int, warn: int, step: int,
@@ -108,12 +121,19 @@ def stop(event: dict, tokens: int, sid: str) -> int:
     if block <= 0 or step <= 0:
         return 0
     state = state_dir() / f"block-{sid}"
-    blocked_at = read_int(state)
+    try:
+        blocked_at = int(state.read_text()) if state.exists() else 0
+    except (OSError, ValueError):
+        state.unlink(missing_ok=True)  # a corrupt marker: stay silent now, start clean next time
+        return 0
+    forced = bool(event.get("stop_hook_active"))  # a stop a hook already forced always passes
     # Only a drop below the line itself counts as /compact; a dip above it is jitter.
     fire, new = decide(tokens, blocked_at, block, step, reset_below=block)
+    if forced and fire:
+        new = blocked_at  # the forced stop never blocks, so it must not use up the step
     if new != blocked_at:
         state.write_text(str(new))
-    if fire and not event.get("stop_hook_active"):  # a stop a hook already forced always passes
+    if fire and not forced:
         print(json.dumps({"decision": "block", "reason": block_message(tokens)}))
     return 0
 
