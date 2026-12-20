@@ -1355,19 +1355,21 @@ class ContextGuardTests(unittest.TestCase):
     def test_warns_once_per_step_and_resets_after_compaction(self):
         self.write(50_000)
         self.assertIsNone(self.run_guard())
-        self.write(50_000, 130_000, sidechain_last=True)
+        self.write(50_000, 155_000, sidechain_last=True)
         out = self.run_guard()
         ctx = out["hookSpecificOutput"]
         self.assertEqual(ctx["hookEventName"], "PostToolUse")
-        self.assertIn("about 130k tokens", ctx["additionalContext"])
+        self.assertIn("about 155k tokens", ctx["additionalContext"])
         self.assertIn("task-handoff", ctx["additionalContext"])
-        self.write(160_000)
+        self.write(180_000)
         self.assertIsNone(self.run_guard({"hook_event_name": "UserPromptSubmit"}))
-        self.write(185_000)
-        self.assertIn("185k", self.run_guard()["hookSpecificOutput"]["additionalContext"])
+        self.write(205_000)
+        self.assertIn("205k", self.run_guard()["hookSpecificOutput"]["additionalContext"])
         self.write(30_000)  # after /compact
         self.assertIsNone(self.run_guard())
         self.write(125_000)
+        self.assertIsNone(self.run_guard())
+        self.write(150_000)
         self.assertIsNotNone(self.run_guard())
 
     def test_thresholds_subagents_and_bad_input_stay_silent(self):
