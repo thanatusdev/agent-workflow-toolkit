@@ -1,0 +1,35 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: "3.9" }
+          - { os: ubuntu-latest, python: "3.13" }
+          - { os: macos-latest, python: "3.12" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Syntax check
+        run: python -m py_compile scripts/workflow.py
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Demo runs end to end
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@example.invalid
+          sh examples/run_demo.sh > /tmp/demo.txt 2>&1
+          if grep -q "Traceback" /tmp/demo.txt; then cat /tmp/demo.txt; exit 1; fi

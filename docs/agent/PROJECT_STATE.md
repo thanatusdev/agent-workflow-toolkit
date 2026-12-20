@@ -10,10 +10,10 @@ Last updated: 2026-12-20
 ## Recently landed
 - GitHub issues as the task tracker, with local files as fallback (394d19d).
 - Claude `@`-import detection in `check-global`/`install-global`; trimmed rules and skills (~20% fewer words).
+- CI: unit tests and the demo on Python 3.9 and 3.13 (Linux) and 3.12 (macOS).
 
 ## Known issues and risks
-- No CI: tests run only locally, and Python 3.9 compatibility is unchecked.
-- `examples/demo-output.txt` can lag behind command output changes.
+- `examples/demo-output.txt` can lag behind command output changes; CI only checks that the demo runs.
 
 ## Next
-- CI on Python 3.9 and 3.12.
+- Open question: whether the Claude copy of the rules should drop what Claude Code's own system prompt already covers (saves tokens, but the CLIs would no longer get identical rules).
