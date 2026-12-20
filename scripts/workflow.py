@@ -1716,23 +1716,26 @@ MAX_CHECKS = 100  # gh pages beyond this, possibly across commits, so refuse ins
 
 def _gh_pr(ref: str) -> list[str]:
     """gh arguments naming a pull request: owner/repo#N, a URL or a number."""
+    if ref.startswith("-"):
+        raise Refused(f"--pr {ref!r} is not a pull request reference")
     m = re.fullmatch(r"([\w.-]+/[\w.-]+)#(\d+)", ref)
     return [m.group(2), "-R", m.group(1)] if m else [ref]
 
 
-def _gh(env: dict, *args: str) -> subprocess.CompletedProcess:
+def _gh(env: dict, *args: str, timeout: float = GH_TIMEOUT_SECONDS) -> subprocess.CompletedProcess:
     exe = shutil.which("gh", path=env.get("PATH", ""))
     if not exe:
         raise Refused("'gh' is not on PATH; --after-ci needs it to read the pull request")
     try:
         return subprocess.run([exe, *args], env=env, text=True, capture_output=True,
-                              timeout=GH_TIMEOUT_SECONDS)
+                              timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise Refused(f"'gh' did not answer within {GH_TIMEOUT_SECONDS}s") from None
+        raise Refused(f"'gh' did not answer within {int(timeout)}s") from None
 
 
-def _pr_info(env: dict, ref: str) -> dict:
-    r = _gh(env, "pr", "view", *_gh_pr(ref), "--json", "headRefOid,state,statusCheckRollup")
+def _pr_info(env: dict, ref: str, timeout: float = GH_TIMEOUT_SECONDS) -> dict:
+    r = _gh(env, "pr", "view", *_gh_pr(ref), "--json", "headRefOid,state,statusCheckRollup",
+            timeout=timeout)
     try:
         info = json.loads(r.stdout)
     except ValueError:
@@ -1770,9 +1773,21 @@ def _check_names(rollup: list) -> tuple:
 
 
 def _missing(rollup: list, required: list[str]) -> list[str]:
-    """The required check names not (yet) reported on the PR head."""
-    have = {str(c.get("name") or c.get("context")) for c in rollup}
-    return [n for n in required if n not in have]
+    """The required checks not (yet) reported on the PR head. A requirement is an exact check
+    name (a job name or a status context); each one needs its own check, so repeating a name
+    requires that many jobs, which is how two same-named jobs in different workflows are
+    required."""
+    have: dict[str, int] = {}
+    for c in rollup:
+        name = str(c.get("name") or c.get("context"))
+        have[name] = have.get(name, 0) + 1
+    missing = []
+    for n in required:
+        if have.get(n, 0):
+            have[n] -= 1
+        else:
+            missing.append(n)
+    return missing
 
 
 def wait_for_ci(env: dict, ref: str, timeout: float, required: list[str] | None = None) -> str:
@@ -1782,7 +1797,9 @@ def wait_for_ci(env: dict, ref: str, timeout: float, required: list[str] | None 
     with every `required` check name among them (a late job cannot be seen otherwise)."""
     sha, started, passed = "", time.monotonic(), None
     while True:
-        info = _pr_info(env, ref)
+        # A request may not run past the deadline (plus a short grace for the last poll).
+        elapsed = time.monotonic() - started
+        info = _pr_info(env, ref, min(GH_TIMEOUT_SECONDS, max(timeout - elapsed, 0) + 10))
         rollup = info.get("statusCheckRollup") or []
         if info.get("state") != "OPEN":
             raise Refused(f"pull request {ref} is {info.get('state')}, not OPEN")
@@ -1794,7 +1811,7 @@ def wait_for_ci(env: dict, ref: str, timeout: float, required: list[str] | None 
         if not sha:
             sha = info["headRefOid"]
             print(f"Waiting for CI on {ref} at {sha[:9]} (no agent is running; Ctrl-C to stop)")
-        state, elapsed = ci_state(rollup), time.monotonic() - started
+        state = ci_state(rollup)
         if state == "fail":
             raise Refused("CI did not pass on that commit; no reviewer launched")
         if state == "pass" and _missing(rollup, required or []):
@@ -1822,8 +1839,9 @@ def cmd_review(args, env: dict, home: Path) -> int:
         return _relaunch(args, env, "reviewer", REVIEW_NOTE)
     if not args.pr:
         raise Refused("--after-ci needs --pr REF (owner/repo#N, the pull request URL or its number)")
+    _launch_opts(args)  # refuse bad launch options before a long CI wait
     if args.dry_run:
-        print(f"$ gh pr view {' '.join(_gh_pr(args.pr))} --json headRefOid,state,"
+        print(f"$ gh pr view {shlex.join(_gh_pr(args.pr))} --json headRefOid,state,"
               f"statusCheckRollup   # polled every {CI_POLL_SECONDS}s, no agent running; the "
               "reviewer launches only if every check passed")
         sha = "<PR head commit>"

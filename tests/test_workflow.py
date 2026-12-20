@@ -1126,9 +1126,11 @@ class OrcaShortcutTests(Base):
     def script_gh(self, *views):
         """Make `gh pr view` return the given PR infos in order (the last one repeats)."""
         calls, queue = [], list(views)
+        timeouts = self.gh_timeouts = []
 
-        def fake(env, *args):
+        def fake(env, *args, **kw):
             calls.append(args)
+            timeouts.append(kw.get("timeout"))
             info = queue.pop(0) if len(queue) > 1 else queue[0]
             return subprocess.CompletedProcess(args, 0, json.dumps(info), "")
 
@@ -1227,6 +1229,31 @@ class OrcaShortcutTests(Base):
         self.assertEqual(self.review_after_ci()[0], wf.OK)
         self.assertEqual(len(sleeps), 2)  # the second poll changed the inventory: wait again
 
+    def test_review_after_ci_requirement_needs_its_own_job_per_name(self):
+        one = {**self.OK_RUN, "name": "test", "workflowName": "ci"}
+        two = {**self.OK_RUN, "name": "test", "workflowName": "e2e"}
+        status = {"__typename": "StatusContext", "state": "SUCCESS", "context": "e2e:test"}
+        # the same name twice needs two jobs: one reported job never satisfies both
+        self.script_gh(self.pr(checks=[one]))
+        clock = iter([0, 0, 61, 61])
+        with mock.patch.object(wf.time, "monotonic", side_effect=lambda: next(clock)):
+            self.assertEqual(self.review_after_ci("--wait", "1", "--require", "test",
+                                                  "--require", "test")[0], wf.REFUSED)
+        self.script_gh(self.pr(checks=[one, two]))
+        self.assertEqual(self.review_after_ci("--require", "test", "--require", "test")[0], wf.OK)
+        # names match exactly, in any order; a status context is its own name
+        for flags in (["test", "e2e:test"], ["e2e:test", "test"]):
+            self.assertEqual(wf._missing([one, status], flags), [], flags)
+        self.assertEqual(wf._missing([one, status], ["test", "test"]), ["test"])
+        self.assertEqual(wf._missing([status], ["ci:test"]), ["ci:test"])
+
+    def test_review_after_ci_request_timeout_shrinks_to_the_deadline(self):
+        self.script_gh(self.pr(checks=[self.RUNNING]))
+        clock = iter([0, 0, 50, 61])
+        with mock.patch.object(wf.time, "monotonic", side_effect=lambda: next(clock)):
+            self.assertEqual(self.review_after_ci("--wait", "1")[0], wf.REFUSED)
+        self.assertEqual(self.gh_timeouts, [70, 20, 10])  # budget from the real clock, never 120s at the deadline
+
     def test_review_after_ci_never_sleeps_past_the_deadline(self):
         _, sleeps = self.script_gh(self.pr(checks=[self.RUNNING]))
         clock = iter([0, 0, 50, 61])
@@ -1251,6 +1278,14 @@ class OrcaShortcutTests(Base):
         self.assertEqual(code, wf.OK, out)
         self.assertIn("gh pr view 7 --json", out)
         self.assertFalse(self.log.exists())
+        self.assertEqual(self.cli("review", "42", "codex", "--after-ci",
+                                  "--pr=--comments=false")[0], wf.REFUSED)
+        _, out = self.cli("review", "42", "codex", "--after-ci", "--dry-run", "--pr",
+                          "https://github.com/o/r/pull/7?a=1&b=2")
+        self.assertIn("'https://github.com/o/r/pull/7?a=1&b=2'", out)
+        self.script_gh(self.pr(checks=[self.RUNNING]))
+        self.assertEqual(self.review_after_ci("--effort", "high")[0], wf.REFUSED)
+        self.assertEqual(self.gh_timeouts, [])  # refused before any wait
         for bad in (("--after-ci",), ("--pr", "o/r#7")):
             self.assertEqual(self.cli("review", "42", "codex", *bad)[0], wf.REFUSED, bad)
 
