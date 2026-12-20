@@ -1517,7 +1517,9 @@ class ContextGuardTests(unittest.TestCase):
         self.assertIn("190k", out["reason"])
         self.assertIn("aw switch <ID> <agent>", out["reason"])
         self.assertIsNone(self.run_guard(stop))  # same step: no second block
-        self.write(189_000)  # a small dip is jitter, not a compaction
+        self.write(220_000)
+        self.assertIsNone(self.run_guard(stop))  # still the same step
+        self.write(190_000)  # a dip above the line is jitter, not a compaction
         self.assertIsNone(self.run_guard(stop))
         self.write(245_000)
         self.assertIsNotNone(self.run_guard(stop))  # next step
@@ -1525,6 +1527,33 @@ class ContextGuardTests(unittest.TestCase):
         self.assertIsNone(self.run_guard(stop))
         self.write(185_000)
         self.assertIsNotNone(self.run_guard(stop))
+
+    def test_stop_sees_a_turn_that_crossed_the_line_and_compacted(self):
+        self.write(140_000)
+        self.assertIsNone(self.run_guard())
+        self.write(204_000)
+        self.run_guard()  # PostToolUse mid-turn: no warning needed here, but it records the peak
+        self.write(204_000, 42_000)  # auto-compaction happened before the turn ended
+        out = self.run_guard({"hook_event_name": "Stop"})
+        self.assertIn("204k", out["reason"])
+        self.assertIsNone(self.run_guard({"hook_event_name": "Stop"}))  # once only
+        self.write(60_000)  # next turn is small and below the line
+        self.assertIsNone(self.run_guard({"hook_event_name": "Stop"}))
+
+    def test_a_bad_setting_does_not_disable_the_others(self):
+        self.write(190_000)
+        out = self.run_guard({"hook_event_name": "Stop"}, AW_CONTEXT_WARN="oops")
+        self.assertEqual(out["decision"], "block")
+        self.write(160_000)
+        self.assertIsNotNone(self.run_guard(AW_CONTEXT_BLOCK="x"))
+
+    def test_warning_restarts_after_a_small_compaction(self):
+        self.write(170_000)
+        self.assertIsNotNone(self.run_guard())
+        self.write(149_000)
+        self.assertIsNone(self.run_guard())
+        self.write(151_000)
+        self.assertIsNotNone(self.run_guard())
 
     def test_stop_exemptions_each_suppress_a_block_that_would_fire(self):
         stop = {"hook_event_name": "Stop"}

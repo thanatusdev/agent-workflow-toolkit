@@ -59,35 +59,51 @@ def block_message(tokens: int) -> str:
     return (f"Context is about {tokens // 1000}k tokens, past the limit for this session. Before "
             "stopping: write the handoff now (task-handoff skill), then give the user the exact "
             "command to continue in a fresh session (`aw switch <ID> <agent>` for the same task, or "
-            "`aw start <ID> <agent>`). "
+            "`aw start <ID> <agent> \"<request>\"`). "
             "Do not continue the task in this session.")
 
 
-def decide(tokens: int, warned_at: int, warn: int, step: int) -> tuple[bool, int]:
-    """(should warn now, new warned_at). A drop of more than half a step below warned_at means
-    /compact or /clear ran; smaller dips are ordinary jitter and keep the step."""
-    if tokens < warned_at - step // 2:
+def decide(tokens: int, warned_at: int, warn: int, step: int,
+           reset_below: int | None = None) -> tuple[bool, int]:
+    """(should warn now, new warned_at). A drop below warned_at (or below reset_below, when
+    given) means /compact or /clear ran, so the step starts over."""
+    if tokens < (warned_at if reset_below is None else reset_below):
         warned_at = 0
     if tokens >= warn and (warned_at == 0 or tokens >= warned_at + step):
         return True, tokens
     return False, warned_at
 
 
+def env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name) or default)
+    except ValueError:
+        return default  # a bad value in one setting must not disable the others
+
+
+def read_int(path: Path) -> int:
+    try:
+        return int(path.read_text())
+    except (OSError, ValueError):
+        return 0
+
+
 def stop(event: dict, tokens: int, sid: str) -> int:
-    block = int(os.environ.get("AW_CONTEXT_BLOCK") or 180_000)
+    block = env_int("AW_CONTEXT_BLOCK", 180_000)
     if block <= 0 or event.get("stop_hook_active"):
         return 0  # off, or this stop was already forced by a hook: let the handoff finish
-    step = int(os.environ.get("AW_CONTEXT_STEP") or 50_000)
-    state = Path(tempfile.gettempdir()) / f"aw-context-block-{sid}"
-    try:
-        blocked_at = int(state.read_text())
-    except (OSError, ValueError):
-        blocked_at = 0
-    fire, new = decide(tokens, blocked_at, block, step)
+    tmp = Path(tempfile.gettempdir())
+    peak_file, state = tmp / f"aw-context-peak-{sid}", tmp / f"aw-context-block-{sid}"
+    peak = max(tokens, read_int(peak_file))  # a turn may cross the line and compact before Stop
+    blocked_at = read_int(state)
+    # Only a drop below the line itself counts as /compact; a dip above it is jitter.
+    fire, new = decide(peak, blocked_at, block, env_int("AW_CONTEXT_STEP", 50_000),
+                       reset_below=block)
     if new != blocked_at:
         state.write_text(str(new))
+    peak_file.write_text("0")  # the high-water mark is per turn
     if fire:
-        print(json.dumps({"decision": "block", "reason": block_message(tokens)}))
+        print(json.dumps({"decision": "block", "reason": block_message(peak)}))
     return 0
 
 
@@ -101,16 +117,16 @@ def main() -> int:
     tokens = context_tokens(transcript)
     if tokens is None:
         return 0
-    warn = int(os.environ.get("AW_CONTEXT_WARN") or 150_000)
-    step = int(os.environ.get("AW_CONTEXT_STEP") or 50_000)
     sid = re.sub(r"[^A-Za-z0-9_-]", "_", str(event.get("session_id") or transcript.stem))
     if event.get("hook_event_name") == "Stop":
         return stop(event, tokens, sid)
+    block = env_int("AW_CONTEXT_BLOCK", 180_000)
+    peak_file = Path(tempfile.gettempdir()) / f"aw-context-peak-{sid}"
+    if block > 0 and tokens >= block and tokens > read_int(peak_file):
+        peak_file.write_text(str(tokens))  # high-water mark for this turn's Stop
+    warn, step = env_int("AW_CONTEXT_WARN", 150_000), env_int("AW_CONTEXT_STEP", 50_000)
     state = Path(tempfile.gettempdir()) / f"aw-context-guard-{sid}"
-    try:
-        warned_at = int(state.read_text())
-    except (OSError, ValueError):
-        warned_at = 0
+    warned_at = read_int(state)
     fire, new = decide(tokens, warned_at, warn, step)
     if new != warned_at:
         state.write_text(str(new))
