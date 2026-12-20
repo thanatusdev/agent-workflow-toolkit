@@ -57,7 +57,7 @@ def message(tokens: int) -> str:
             "user to continue in a fresh session. Don't start new exploration in this one.")
 
 
-def block_message(tokens: int) -> str:
+def block_message(tokens: int, root: str = "") -> str:
     head = (f"Context is about {tokens // 1000}k tokens, past the limit for this session. Before "
             "stopping: write the handoff now (task-handoff skill). ")
     tail = "Do not continue the task in this session."
@@ -67,7 +67,7 @@ def block_message(tokens: int) -> str:
             "Then start the fresh session yourself, with no need to ask the user: take <ID> from "
             "the branch (`issue/<n>` means <n>, `task/<id>` means <id>) and run with your Bash "
             f"tool `python3 {shlex.quote(script)} switch <ID> claude --worktree "
-            "\"path:$(git rev-parse --show-toplevel)\"`. If the branch is neither, there is no "
+            f"{shlex.quote('path:' + root) if root else chr(34) + 'path:$(git rev-parse --show-toplevel)' + chr(34)}`. If the branch is neither, there is no "
             "task ID: write the handoff in your chat reply (state, changed files, checks, next "
             "steps) and tell the user to continue in a fresh session with it. If the command "
             "fails (for example `orca` is not on PATH), do not retry: report the error and give "
@@ -106,10 +106,11 @@ def read_int(path: Path) -> int:
 
 def state_dir() -> Path:
     """A private per-user directory for the step markers; anything unexpected raises."""
-    d = Path(tempfile.gettempdir()) / f"aw-context-{os.getuid()}"
+    uid = os.getuid() if hasattr(os, "getuid") else None  # no owner check on Windows
+    d = Path(tempfile.gettempdir()) / f"aw-context-{uid if uid is not None else 'user'}"
     d.mkdir(mode=0o700, exist_ok=True)
     st = d.lstat()
-    if d.is_symlink() or st.st_uid != os.getuid() or st.st_mode & 0o022:
+    if d.is_symlink() or (uid is not None and (st.st_uid != uid or st.st_mode & 0o022)):
         raise OSError("unsafe state directory")
     return d
 
@@ -137,7 +138,8 @@ def stop(event: dict, tokens: int, sid: str) -> int:
     if new != blocked_at:
         state.write_text(str(new))
     if fire and not forced:
-        print(json.dumps({"decision": "block", "reason": block_message(tokens)}))
+        root = os.environ.get("CLAUDE_PROJECT_DIR") or str(event.get("cwd") or "")
+        print(json.dumps({"decision": "block", "reason": block_message(tokens, root)}))
     return 0
 
 
@@ -155,7 +157,7 @@ def main() -> int:
     kind = event.get("hook_event_name")
     if kind == "Stop":
         return stop(event, tokens, sid)
-    warn, step = env_int("AW_CONTEXT_WARN", 150_000), env_int("AW_CONTEXT_STEP", 50_000)
+    warn, step = strict_int("AW_CONTEXT_WARN", 150_000), strict_int("AW_CONTEXT_STEP", 50_000)
     state = state_dir() / f"warn-{sid}"
     warned_at = read_int(state)
     fire, new = decide(tokens, warned_at, warn, step)

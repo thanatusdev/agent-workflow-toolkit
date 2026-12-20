@@ -1445,6 +1445,20 @@ class ClaudeSettingsTests(Base):
                 self.assertEqual(sum("context_guard" in c for c in cmds),
                                  1 if cmd.startswith("install") and ev == "Stop" else 0)
 
+    def test_other_commands_that_mention_the_guard_path_are_not_ours(self):
+        self.cli("install-claude-settings", "--apply")
+        s = json.loads(self.settings.read_text())
+        s["hooks"]["Stop"].append({"hooks": [{"type": "command",
+                                             "command": "echo agent-workflow/context_guard.py"}]})
+        s["hooks"]["PreCompact"] = []
+        self.settings.write_text(json.dumps(s))
+        for cmd in ("install-claude-settings", "uninstall-claude-settings"):
+            self.cli(cmd, "--apply")
+            h = json.loads(self.settings.read_text())["hooks"]
+            self.assertIn("echo agent-workflow/context_guard.py",
+                          [x["command"] for e in h["Stop"] for x in e["hooks"]], cmd)
+            self.assertEqual(h["PreCompact"], [], cmd)
+
     def test_user_values_are_kept_and_never_removed(self):
         s = json.loads(self.settings.read_text())
         s["model"] = "sonnet"
@@ -1588,6 +1602,19 @@ class ContextGuardTests(unittest.TestCase):
                              AW_WORKFLOW_SCRIPT=str(self.tmp / "gone.py"))
         self.assertNotIn("switch <ID> claude", out["reason"])
         self.assertIn("give the user the exact command", out["reason"])
+
+    def test_the_launch_targets_the_project_dir_even_with_spaces(self):
+        self.write(190_000)
+        script = self.tmp / "workflow.py"
+        script.write_text("")
+        out = self.run_guard({"hook_event_name": "Stop"}, AW_WORKFLOW_SCRIPT=str(script),
+                             CLAUDE_PROJECT_DIR="/work/My Project")
+        self.assertIn("--worktree 'path:/work/My Project'", out["reason"])
+
+    def test_a_bad_warning_setting_stays_silent(self):
+        self.write(190_000)
+        for name in ("AW_CONTEXT_WARN", "AW_CONTEXT_STEP"):
+            self.assertIsNone(self.run_guard(**{name: "oops"}))
 
     def test_a_forced_stop_does_not_use_up_the_step(self):
         stop = {"hook_event_name": "Stop"}

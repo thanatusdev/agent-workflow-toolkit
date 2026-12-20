@@ -1917,7 +1917,15 @@ def claude_config_dir(home: Path, env: dict) -> Path:
 
 
 def _is_guard_command(h) -> bool:
-    return isinstance(h, dict) and f"agent-workflow/{GUARD}" in str(h.get("command", ""))
+    """Our own hook command: `python3 <path>/agent-workflow/context_guard.py`, nothing else."""
+    if not isinstance(h, dict):
+        return False
+    try:
+        parts = shlex.split(str(h.get("command", "")))
+    except ValueError:
+        return False
+    return (len(parts) == 2 and parts[0] == "python3"
+            and parts[1].endswith(f"/agent-workflow/{GUARD}"))
 
 
 def _is_guard_entry(entry) -> bool:
@@ -1967,6 +1975,8 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
 
     command = f"python3 {shlex.quote(str(script))}"
     for event, matcher in {**GUARD_EVENTS, **dict.fromkeys(LEGACY_GUARD_EVENTS)}.items():
+        if event not in GUARD_EVENTS and not any(_is_guard_entry(e) for e in _get(new, f"hooks.{event}") or []):
+            continue  # a legacy event we never wrote to: leave it, even if empty
         entries, had = [], False
         for e in _get(new, f"hooks.{event}") or []:
             if not _is_guard_entry(e):
