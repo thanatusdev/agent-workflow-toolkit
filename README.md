@@ -55,7 +55,7 @@ Useful flags:
 - `--follow-symlinks`
 - `--force-modified`
 - bootstrap only: `--adapters claude` (default) `|claude,gemini|none`, `--with-multi-agent`, `--tracker auto|github|local` (default `auto`: GitHub when a remote is on github.com), `--allow-non-git`
-- start, switch, review: `--dry-run` (print the `orca` command only), `--model ID --effort LEVEL`; start also `--grill`, `--base REF` (default: the repo's base ref in Orca), `--branch`, `--repo`; switch and review also `--worktree SELECTOR` (default `name:<ID>`, or `name:issue-<n>`)
+- start, switch, review: `--dry-run` (print the `orca` command only), `--model ID --effort LEVEL` (start with `claude` defaults to `--model opusplan`); start also `--grill`, `--base REF` (default: the repo's base ref in Orca), `--branch`, `--repo`; switch and review also `--worktree SELECTOR` (default `name:<ID>`, or `name:issue-<n>`)
 - install-extras: `--skill NAME` (repeatable; any skill from `mattpocock/skills`), `--targets`
 
 ## Context budget

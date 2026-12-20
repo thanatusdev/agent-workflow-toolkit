@@ -1068,6 +1068,18 @@ class OrcaShortcutTests(Base):
         self.assertEqual(args[args.index("--worktree") + 1], "branch:task/t3")
         self.assertIn("Review task t3.", args[args.index("--prompt") + 1])
 
+    def test_start_defaults_claude_to_opusplan(self):
+        self.assertEqual(self.cli("start", "t", "claude", "x", "--effort", "high")[0], wf.OK)
+        args = self.orca_args()
+        self.assertEqual(args[args.index("--model") + 1], "opusplan")
+        self.assertEqual(args[args.index("--effort") + 1], "high")
+        self.assertEqual(self.cli("start", "t", "claude", "x", "--model", "sonnet")[0], wf.OK)
+        self.assertEqual(self.orca_args()[self.orca_args().index("--model") + 1], "sonnet")
+        self.assertEqual(self.cli("start", "t", "codex", "x")[0], wf.OK)
+        self.assertNotIn("--model", self.orca_args())
+        self.assertEqual(self.cli("review", "t", "claude")[0], wf.OK)
+        self.assertNotIn("--model", self.orca_args())
+
     def test_refusals(self):
         self.assertEqual(self.cli("start", "bad id", "codex", "x")[0], wf.REFUSED)
         self.assertEqual(self.cli("switch", "../x", "codex")[0], wf.REFUSED)
