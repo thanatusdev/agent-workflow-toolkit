@@ -1,6 +1,6 @@
 # agent-workflow
 
-A small, provider-neutral workflow toolkit for coding agents (Claude Code, Codex CLI, Antigravity CLI `agy`, and Gemini CLI if you use it), with or without Orca. It is a few Markdown files and one standard-library Python script. There is no daemon, no telemetry and no dependency to install. Nothing touches the network except `install-extras --apply`, which you run yourself to download optional third-party skills.
+A small, provider-neutral workflow toolkit for coding agents (Claude Code, Codex CLI, Antigravity CLI `agy`, and Gemini CLI if you use it), with or without Orca. It is a few Markdown files and one standard-library Python script. There is no daemon, no telemetry and no dependency to install. Nothing touches the network except `install-extras --apply`, which you run yourself to download optional third-party skills, and `review --after-ci`, which asks GitHub through `gh` about one pull request.
 
 It does three things:
 
@@ -55,7 +55,7 @@ Useful flags:
 - `--follow-symlinks`
 - `--force-modified`
 - bootstrap only: `--adapters claude` (default) `|claude,gemini|none`, `--with-multi-agent`, `--tracker auto|github|local` (default `auto`: GitHub when a remote is on github.com), `--allow-non-git`
-- start, switch, review: `--dry-run` (print the `orca` command only), `--model ID --effort LEVEL` (start with `claude` defaults to `--model opusplan`); start also `--grill`, `--base REF` (default: the repo's base ref in Orca), `--branch`, `--repo`; switch and review also `--worktree SELECTOR` (default `name:<ID>`, or `name:issue-<n>`); review also `--after-ci --pr REF` (`REF` is `owner/repo#N`, the PR URL or its number): runs `gh pr checks --watch` first (needs `gh`; no agent runs while it waits), then launches the reviewer only if CI passed, told to review that exact commit; it refuses if CI fails, the PR closes or a new commit lands while waiting
+- start, switch, review: `--dry-run` (print the `orca` command only), `--model ID --effort LEVEL` (start with `claude` defaults to `--model opusplan`); start also `--grill`, `--base REF` (default: the repo's base ref in Orca), `--branch`, `--repo`; switch and review also `--worktree SELECTOR` (default `name:<ID>`, or `name:issue-<n>`); review also `--after-ci --pr REF` (`REF` is `owner/repo#N`, the PR URL or its number): polls `gh pr view` (needs `gh`; no agent runs while it waits; `--wait MINUTES`, default 120) and launches the reviewer only if every check on the PR head passed, told to review that exact commit. A cancelled or failed check, a closed PR, a new commit, no checks within 5 minutes, or the timeout means no reviewer
 - install-extras: `--skill NAME` (repeatable; any skill from `mattpocock/skills`), `--targets`
 
 ## Context budget
@@ -290,7 +290,7 @@ The `orca` flags come from `orca worktree create --help` and `orca agent launch 
 
 Without Orca, use plain `git worktree add` with the same prompts. Either way: one worktree and branch per task, and a `HANDOFF.md` before switching provider. Global rules exist only on hosts where you installed them.
 
-The toolkit calls no model, paid API or MCP. Only `start`, `switch` and `review` call Orca, one command each, when you run them. Only `install-extras --apply` touches the network. Without Orca the workflow is the same, with `git worktree add` and your terminals.
+The toolkit calls no model, paid API or MCP. Only `start`, `switch` and `review` call Orca, one command each, when you run them. Only `install-extras --apply` and `review --after-ci` (through `gh`) touch the network. Without Orca the workflow is the same, with `git worktree add` and your terminals.
 
 ## Tests and demo
 ```sh

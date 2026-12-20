@@ -16,7 +16,7 @@ Run these before reporting a task as done. Replace each TODO with the real, test
 - After changing command output: `sh examples/run_demo.sh > examples/demo-output.txt`, then commit the diff (backup ids and commit hashes always change)
 
 ## Conventions
-- Python 3.9+ standard library only; no dependencies, no network except `install-extras --apply`. Keep `from __future__ import annotations` so `str | None` hints work on 3.9.
+- Python 3.9+ standard library only; no dependencies, no network except `install-extras --apply` and `review --after-ci` (via `gh`). Keep `from __future__ import annotations` so `str | None` hints work on 3.9.
 - Every writing command is a dry run without `--apply`, backs up before writing, and leaves text outside managed blocks byte-for-byte untouched. Exit codes: 0 clean or done, 1 findings or pending changes, 2 refused. Unsafe or ambiguous targets raise `Refused`.
 - Tests touch only temp dirs and a fake HOME (`Base` in `tests/test_workflow.py`); never the real home or state dir.
 - `hooks/context_guard.py` runs on every Claude tool call: keep it standard-library only, fast (it reads only the transcript tail) and silent on any error (exit 0, no output).

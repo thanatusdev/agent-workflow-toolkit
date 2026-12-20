@@ -22,6 +22,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -1696,30 +1697,79 @@ def cmd_switch(args, env: dict, home: Path) -> int:
     return _relaunch(args, env, "takeover", SWITCH_NOTE)
 
 
+CI_POLL_SECONDS = 30
+CI_NO_CHECKS_GRACE = 300  # seconds to wait for the first check to be registered
+
+
 def _gh_pr(ref: str) -> list[str]:
     """gh arguments naming a pull request: owner/repo#N, a URL or a number."""
     m = re.fullmatch(r"([\w.-]+/[\w.-]+)#(\d+)", ref)
     return [m.group(2), "-R", m.group(1)] if m else [ref]
 
 
-def _gh(env: dict, *args: str, quiet: bool = False) -> subprocess.CompletedProcess:
+def _gh(env: dict, *args: str) -> subprocess.CompletedProcess:
     exe = shutil.which("gh", path=env.get("PATH", ""))
     if not exe:
-        raise Refused("'gh' is not on PATH; --after-ci needs it to watch the pull request")
-    return subprocess.run([exe, *args], env=env, text=True, capture_output=quiet)
+        raise Refused("'gh' is not on PATH; --after-ci needs it to read the pull request")
+    return subprocess.run([exe, *args], env=env, text=True, capture_output=True)
 
 
-def _pr_head(env: dict, ref: str) -> str:
-    r = _gh(env, "pr", "view", *_gh_pr(ref), "--json", "headRefOid,state", quiet=True)
+def _pr_info(env: dict, ref: str) -> dict:
+    r = _gh(env, "pr", "view", *_gh_pr(ref), "--json", "headRefOid,state,statusCheckRollup")
     try:
         info = json.loads(r.stdout)
     except ValueError:
         info = {}
     if r.returncode != 0 or not info.get("headRefOid"):
         raise Refused(f"cannot read pull request {ref}: {(r.stderr or '').strip()[:200]}")
-    if info.get("state") != "OPEN":
-        raise Refused(f"pull request {ref} is {info.get('state')}, not OPEN")
-    return info["headRefOid"]
+    return info
+
+
+def ci_state(rollup: list | None) -> str:
+    """pass, fail, pending or none, from the check results GitHub reports for the PR head."""
+    if not rollup:
+        return "none"
+    pending = False
+    for c in rollup:
+        if c.get("__typename") == "StatusContext":
+            st = c.get("state")
+            if st == "SUCCESS":
+                continue
+            if st in ("FAILURE", "ERROR"):
+                return "fail"
+            pending = True
+        elif c.get("status") != "COMPLETED":
+            pending = True
+        elif c.get("conclusion") not in ("SUCCESS", "NEUTRAL", "SKIPPED"):
+            return "fail"  # failed, cancelled, timed out, action required, ...
+    return "pending" if pending else "pass"
+
+
+def wait_for_ci(env: dict, ref: str, timeout: float) -> str:
+    """Poll one query that returns the head commit with its checks, so a result always belongs
+    to the commit it names. Returns that commit once every check passed."""
+    sha, started, seen_checks = "", time.monotonic(), None
+    while True:
+        info = _pr_info(env, ref)
+        if info.get("state") != "OPEN":
+            raise Refused(f"pull request {ref} is {info.get('state')}, not OPEN")
+        if sha and info["headRefOid"] != sha:
+            raise Refused("a new commit was pushed while waiting; rerun aw review --after-ci")
+        if not sha:
+            sha = info["headRefOid"]
+            print(f"Waiting for CI on {ref} at {sha[:9]} (no agent is running; Ctrl-C to stop)")
+        state = ci_state(info.get("statusCheckRollup"))
+        if state == "pass":
+            return sha
+        if state == "fail":
+            raise Refused("CI did not pass on that commit; no reviewer launched")
+        elapsed = time.monotonic() - started
+        if state == "none" and elapsed > CI_NO_CHECKS_GRACE:
+            raise Refused("no CI checks were reported for the pull request; no reviewer launched")
+        if elapsed > timeout:
+            raise Refused(f"CI had not finished after {int(timeout // 60)} minutes; "
+                          "rerun aw review --after-ci")
+        time.sleep(CI_POLL_SECONDS)
 
 
 def cmd_review(args, env: dict, home: Path) -> int:
@@ -1729,21 +1779,13 @@ def cmd_review(args, env: dict, home: Path) -> int:
         return _relaunch(args, env, "reviewer", REVIEW_NOTE)
     if not args.pr:
         raise Refused("--after-ci needs --pr REF (owner/repo#N, the pull request URL or its number)")
-    ref = _gh_pr(args.pr)
-    watch = ["gh", "pr", "checks", *ref, "--watch"]
     if args.dry_run:
-        print("$ " + " ".join(shlex.quote(c) for c in watch)
-              + "   # waits here, no agent running; the reviewer launches only if CI passes")
+        print(f"$ gh pr view {' '.join(_gh_pr(args.pr))} --json headRefOid,state,"
+              f"statusCheckRollup   # polled every {CI_POLL_SECONDS}s, no agent running; the "
+              "reviewer launches only if every check passed")
         sha = "<PR head commit>"
     else:
-        sha = _pr_head(env, args.pr)
-        print(f"Waiting for CI on {args.pr} at {sha[:9]} (no agent is running; Ctrl-C to stop)")
-        print("$ " + " ".join(shlex.quote(c) for c in watch))
-        rc = _gh(env, *watch[1:]).returncode
-        if rc != 0:
-            raise Refused(f"CI did not pass (gh exited {rc}); no reviewer launched")
-        if _pr_head(env, args.pr) != sha:
-            raise Refused("a new commit was pushed while waiting; rerun aw review --after-ci")
+        sha = wait_for_ci(env, args.pr, args.wait * 60)
     note = (REVIEW_NOTE + f"\nCI passed on commit {sha}. Review that commit: check it out and "
             "confirm `git rev-parse HEAD` equals it before reading the diff.")
     return _relaunch(args, env, "reviewer", note)
@@ -2092,10 +2134,12 @@ def build_parser() -> argparse.ArgumentParser:
                                           "name:issue-<n>)")
         if name == "review":
             p.add_argument("--after-ci", action="store_true",
-                           help="wait for the pull request's CI (gh pr checks --watch, no agent "
-                                "running) and launch the reviewer only if it passes; needs --pr")
+                           help="wait for the pull request's CI (polls gh, no agent running) and "
+                                "launch the reviewer only if every check passes; needs --pr")
             p.add_argument("--pr", help="pull request: owner/repo#N, its URL or number "
                                         "(with --after-ci)")
+            p.add_argument("--wait", type=int, default=120, metavar="MINUTES",
+                           help="give up waiting for CI after this long (default: 120)")
     return ap
 
 
