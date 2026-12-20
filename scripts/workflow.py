@@ -1938,13 +1938,9 @@ def _is_guard_command(h, script: Path, known: frozenset = frozenset()) -> bool:
         return True
     try:
         parts = shlex.split(cmd)
-        if len(parts) != 2 or parts[0] != "python3":
-            return False
-        if Path(parts[1]).resolve() == Path(script).resolve():
-            return True
-        # Left by a profile that moved before commands were recorded: its script is gone.
-        return parts[1].endswith(f"/agent-workflow/{GUARD}") and not Path(parts[1]).exists()
-    except ValueError:
+        return (len(parts) == 2 and parts[0] == "python3"
+                and Path(parts[1]).resolve() == Path(script).resolve())
+    except (ValueError, OSError, RuntimeError):  # RuntimeError: a symlink loop on Python 3.9
         return False
 
 
@@ -2022,6 +2018,11 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
         state = "unchanged" if before == _get(new, f"hooks.{event}") else (
             "remove" if legacy or mode != "install" else "add" if not had else "update")
         lines.append(f"hook {event}: context guard, {state}")
+        for e in (x for x in entries if isinstance(x, dict)):
+            for h in e.get("hooks") or []:
+                c = str(h.get("command", "")) if isinstance(h, dict) else ""
+                if f"/agent-workflow/{GUARD}" in c and c not in known and not _is_guard_command(h, script, known):
+                    lines.append(f"hook {event}: left alone, calls another profile's guard: {c}")
     if isinstance(new.get("hooks"), dict) and not new["hooks"]:
         new.pop("hooks")
 

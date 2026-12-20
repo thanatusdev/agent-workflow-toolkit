@@ -26,6 +26,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+try:
+    import fcntl  # not on Windows: no lock there
+except ImportError:
+    fcntl = None
+
 TAIL_BYTES = 2_000_000  # the last usage record is near the end; never read a whole transcript
 
 
@@ -69,10 +74,10 @@ def block_message(tokens: int, root: str = "") -> str:
         sel = shlex.quote("path:" + root) if root else '"path:$(git rev-parse --show-toplevel)"'
         return head + (
             "Then start the fresh session yourself, with no need to ask the user: take <ID> from "
-            "the branch (`issue/<n>` means <n>, `task/<id>` means <id>) and run with your Bash "
+            "the branch (`issue/<n>` means <n>, `task/<id>` means <id>, but an <id> of only digits cannot name a local task) and run with your Bash "
             f"tool `cd {top} && python3 {shlex.quote(script)} switch <ID> claude --worktree {sel}`. "
-            "If the branch is neither, there is no "
-            "task ID: write the handoff in your chat reply (state, changed files, checks, next "
+            "If the branch is neither, or the "
+            "ID is only digits, there is no task ID to launch with: write the handoff in your chat reply (state, changed files, checks, next "
             "steps) and tell the user to continue in a fresh session with it. If the command "
             "fails (for example `orca` is not on PATH), do not retry: report the error and give "
             "the user the same command, with `--dry-run` removed, to run themselves. After a "
@@ -152,7 +157,15 @@ def stop(event: dict, tokens: int, sid: str) -> int:
     block, step = strict_int("AW_CONTEXT_BLOCK", 180_000), strict_int("AW_CONTEXT_STEP", 50_000)
     if block <= 0 or step <= 0:
         return 0
-    state = state_dir() / f"block-{sid}"
+    d = state_dir()
+    with open(d / f"lock-{sid}", "a") as lock:
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # two overlapping Stops must not both block
+        return stop_locked(event, tokens, sid, d, block, step)
+
+
+def stop_locked(event: dict, tokens: int, sid: str, d: Path, block: int, step: int) -> int:
+    state = d / f"block-{sid}"
     try:
         blocked_at = int(state.read_text()) if state.exists() else 0
     except (OSError, ValueError):

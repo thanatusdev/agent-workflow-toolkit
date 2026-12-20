@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -1469,14 +1470,25 @@ class ClaudeSettingsTests(Base):
                              env={**self.env, "CLAUDE_CONFIG_DIR": str(link)})
         self.assertNotIn("context_guard", self.settings.read_text())
 
-    def test_a_dangling_old_guard_command_from_a_moved_profile_is_ours(self):
+    def test_a_dangling_guard_command_of_unknown_origin_is_left_alone_with_a_note(self):
         self.cli("install-claude-settings", "--apply")
+        old = "python3 /gone/old-profile/agent-workflow/context_guard.py"
         s = json.loads(self.settings.read_text())
-        s["hooks"]["Stop"].append({"hooks": [{"type": "command", "command":
-            "python3 /gone/old-profile/agent-workflow/context_guard.py"}]})  # no record, script gone
+        s["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": old}]})
         self.settings.write_text(json.dumps(s))
+        code, out = self.cli("install-claude-settings", "--apply")
+        self.assertIn("left alone, calls another profile's guard", out)
         self.cli("uninstall-claude-settings", "--apply")
-        self.assertNotIn("context_guard", self.settings.read_text())
+        self.assertIn(old, self.settings.read_text())
+
+    def test_a_symlink_loop_in_an_unrelated_callback_does_not_abort(self):
+        loop = self.tmp / "loop"
+        loop.symlink_to(loop)
+        s = json.loads(self.settings.read_text())
+        s["hooks"]["Stop"] = [{"hooks": [{"type": "command", "command": f"python3 {loop}"}]}]
+        self.settings.write_text(json.dumps(s))
+        code, out = self.cli("install-claude-settings")
+        self.assertEqual(code, wf.CHANGES, out)
 
     def test_a_moved_profile_still_cleans_up_its_recorded_command(self):
         self.cli("install-claude-settings", "--apply")
@@ -1635,6 +1647,7 @@ class ContextGuardTests(unittest.TestCase):
         self.assertIn(f"{script} switch <ID> claude --worktree", out["reason"])
         self.assertIn('"path:$(git rev-parse --show-toplevel)"', out["reason"])  # survives spaces
         self.assertIn("in your chat reply", out["reason"])
+        self.assertIn("only digits", out["reason"])
         self.assertIn("issue/<n>", out["reason"])
         self.assertIn("do not retry", out["reason"])
         out = self.run_guard({**stop, "session_id": "b"},
@@ -1682,6 +1695,20 @@ class ContextGuardTests(unittest.TestCase):
         out = self.run_guard({"hook_event_name": "Stop", "cwd": str(other), "session_id": "o"},
                              AW_WORKFLOW_SCRIPT=str(script))  # no project dir: trailing space kept
         self.assertIn(f"'path:{other.resolve()}'", out["reason"])
+
+    def test_two_overlapping_stops_block_once(self):
+        self.write(190_000)
+        results = []
+
+        def go():
+            results.append(self.run_guard({"hook_event_name": "Stop"}))
+
+        threads = [threading.Thread(target=go) for _ in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(sum(r is not None for r in results), 1)
 
     def test_the_repo_root_keeps_a_trailing_space(self):
         d = self.tmp / "repo "
