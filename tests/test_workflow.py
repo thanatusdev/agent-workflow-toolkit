@@ -1621,6 +1621,18 @@ class ClaudeSettingsTests(Base):
         self.cli("install-claude-settings", "--apply")
         stop = json.loads(self.settings.read_text())["hooks"]["Stop"]
         self.assertEqual(len(stop), 2)
+        # python -c / -m, and a bash -c wrapper, never count as running the guard on install
+        g = real / "context_guard.py"
+        s["hooks"]["Stop"] = [{"hooks": [{"type": "command", "command": f"python3 -c pass {g}"}]}]
+        self.settings.write_text(json.dumps(s))
+        self.cli("install-claude-settings", "--apply")
+        self.assertEqual(len(json.loads(self.settings.read_text())["hooks"]["Stop"]), 2)
+        # but any callback that mentions the file keeps the script on uninstall
+        s["hooks"]["Stop"] = [{"hooks": [{"type": "command",
+                                          "command": "bash -c 'python3 \"$HOME/.claude/agent-workflow/context_guard.py\"'"}]}]
+        self.settings.write_text(json.dumps(s))
+        self.cli("uninstall-claude-settings", "--apply")
+        self.assertTrue(g.is_file())
         # a list where the hooks object belongs aborts nothing
         self.settings.write_text(json.dumps({"hooks": [1]}))
         self.assertNotEqual(self.cli("uninstall-claude-settings")[0], wf.REFUSED)
@@ -1770,6 +1782,7 @@ class ContextGuardTests(unittest.TestCase):
         self.assertIn("in your chat reply", out["reason"])
         self.assertIn("no leading zero", out["reason"])
         self.assertIn("`issue/abc`, `task/#42`", out["reason"])
+        self.assertIn("at most 10 digits", out["reason"])
         self.assertIn("`issue/<n>` with <n> a plain number", out["reason"])
         self.assertIn("issue/<n>", out["reason"])
         self.assertIn("do not retry", out["reason"])

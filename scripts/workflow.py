@@ -1967,8 +1967,12 @@ def _runs_guard(h, script: Path, known: frozenset = frozenset()) -> bool:
         parts = shlex.split(str(h.get("command", "")))
         if not parts or not Path(parts[0]).name.startswith("python"):
             return False
-        return any(Path(_expand(t)).is_absolute() and Path(_expand(t)).resolve() == Path(script).resolve()
-                   for t in parts[1:])
+        for t in parts[1:]:
+            if t in ("-c", "-m"):
+                return False  # the next word is code or a module, not our script
+            if not t.startswith("-"):  # the first non-flag word is the script python runs
+                return Path(_expand(t)).is_absolute() and Path(_expand(t)).resolve() == Path(script).resolve()
+        return False
     except (ValueError, OSError, RuntimeError):
         return False
 
@@ -2121,7 +2125,7 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
     src = (HOOKS_DIR / GUARD).read_bytes() if mode == "install" else None
     old_script = script.read_bytes() if script.is_file() else None
     if mode != "install" and any(
-            _runs_guard(h, script) or str(script) in str(h.get("command", ""))
+            _runs_guard(h, script) or GUARD in str(h.get("command", ""))  # any mention keeps it
             for g in (new["hooks"] if isinstance(new.get("hooks"), dict) else {}).values()
             if isinstance(g, list) for e in g for h in _hooks_of(e) if isinstance(h, dict)):
         src = old_script  # a callback you edited still runs it: keep the script

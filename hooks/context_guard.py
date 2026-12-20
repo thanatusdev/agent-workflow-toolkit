@@ -79,9 +79,9 @@ def block_message(tokens: int, root: str = "") -> str:
         sel = shlex.quote("path:" + root) if root else '"path:$(git rev-parse --show-toplevel)"'
         return head + (
             "Then start the fresh session yourself, with no need to ask the user: take <ID> from "
-            "the branch: `issue/<n>` with <n> a plain number (digits only, no leading zero) means "
+            "the branch: `issue/<n>` with <n> a plain number (digits only, no leading zero, at most 10 digits) means "
             "<n>; `task/<id>` with <id> of letters, digits, `.`, `_` or `-` (starting with a letter "
-            "or digit, at most 64 characters) means <id>, except that a plain number like 42 names "
+            "or digit, at most 64 characters) means <id>, except that a plain number like 42 (as above) names "
             "a GitHub issue, not a local task, so then there is no ID. Any other branch or "
             "spelling (`issue/abc`, `task/#42`) has no ID. Run with your Bash "
             f"tool `cd {top} && python3 {shlex.quote(script)} switch <ID> claude --worktree {sel}`. "
