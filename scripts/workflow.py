@@ -1696,8 +1696,27 @@ def cmd_switch(args, env: dict, home: Path) -> int:
     return _relaunch(args, env, "takeover", SWITCH_NOTE)
 
 
+CI_NOTE = ("\nYou were woken by an event on the pull request, not necessarily by CI passing. "
+           "First read the pull request and its checks. If CI has failed or is still running, "
+           "or the event is a deadline, a merge or a close, do not review: say what you found "
+           "and stop. Review only once CI has passed.")
+
+
 def cmd_review(args, env: dict, home: Path) -> int:
-    return _relaunch(args, env, "reviewer", REVIEW_NOTE)
+    if not args.after_ci:
+        if args.bot or args.pr:
+            raise Refused("--bot and --pr only apply with --after-ci")
+        return _relaunch(args, env, "reviewer", REVIEW_NOTE)
+    if not (args.bot and args.pr):
+        raise Refused("--after-ci needs --bot NAME (an Orca bot) and --pr REF "
+                      "(owner/repo#N or the pull request URL)")
+    if args.worktree:
+        raise Refused("--worktree does not apply with --after-ci; the wait starts a new run")
+    root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel") or ".")
+    prompt = fill_prompt(launch_prompts(root)["reviewer"], args.task_id) + REVIEW_NOTE + CI_NOTE
+    cmd = ["orca", "automations", "watch-pr", args.pr, "--bot", args.bot, "--agent", args.agent,
+           *_launch_opts(args), "--runs-in", "new", "--prompt", prompt]
+    return _run_orca(cmd, env, args.dry_run)
 
 
 # --------------------------------------------------------------------------- extra skills
@@ -2041,6 +2060,12 @@ def build_parser() -> argparse.ArgumentParser:
         p = launch_args(sub.add_parser(name, help=hlp))
         p.add_argument("--worktree", help="orca worktree selector (default: name:<ID>, or "
                                           "name:issue-<n>)")
+        if name == "review":
+            p.add_argument("--after-ci", action="store_true",
+                           help="wait on the pull request (orca automations watch-pr) and "
+                                "launch the reviewer once it is due; needs --bot and --pr")
+            p.add_argument("--bot", help="Orca bot that owns the wait (with --after-ci)")
+            p.add_argument("--pr", help="pull request: owner/repo#N or its URL (with --after-ci)")
     return ap
 
 

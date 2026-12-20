@@ -1119,6 +1119,24 @@ class OrcaShortcutTests(Base):
         # A non-issue ID still needs a request.
         self.assertEqual(self.cli("start", "fix-1", "codex")[0], wf.REFUSED)
 
+    def test_review_after_ci_waits_on_the_pull_request(self):
+        code, out = self.cli("review", "42", "codex", "--after-ci", "--bot", "ranger",
+                             "--pr", "o/r#7", "--model", "m1")
+        self.assertEqual(code, wf.OK, out)
+        args = self.orca_args()
+        self.assertEqual(args[:4], ["automations", "watch-pr", "o/r#7", "--bot"])
+        self.assertEqual(args[args.index("--bot") + 1], "ranger")
+        self.assertEqual(args[args.index("--agent") + 1], "codex")
+        self.assertEqual(args[args.index("--model") + 1], "m1")
+        self.assertEqual(args[args.index("--runs-in") + 1], "new")
+        prompt = args[args.index("--prompt") + 1]
+        self.assertIn("`## Handoff` comment on issue #42", prompt)
+        self.assertIn("Review only once CI has passed", prompt)
+        for bad in (("--after-ci",), ("--after-ci", "--bot", "b"),
+                    ("--after-ci", "--bot", "b", "--pr", "o/r#7", "--worktree", "name:x"),
+                    ("--bot", "b"), ("--pr", "o/r#7")):
+            self.assertEqual(self.cli("review", "42", "codex", *bad)[0], wf.REFUSED, bad)
+
     def test_start_grill_adds_the_interview_step(self):
         self.assertEqual(self.cli("start", "g1", "codex", "x")[0], wf.OK)
         self.assertNotIn("grilling", self.orca_args()[-1])
