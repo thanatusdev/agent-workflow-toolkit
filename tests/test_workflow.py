@@ -1548,31 +1548,63 @@ class ClaudeSettingsTests(Base):
         self.assertNotIn("UserPromptSubmit", after.get("hooks", {}))
         self.assertNotIn("Stop", after.get("hooks", {}))
 
-    def test_edited_guard_callbacks_are_kept_and_a_fresh_guard_is_added(self):
+    def test_an_edited_guard_callback_refuses_install_and_survives_uninstall(self):
         self.cli("install-claude-settings", "--apply")
+        for edit in (lambda s: s["hooks"]["Stop"][-1]["hooks"][0].update(timeout=45),
+                     lambda s: s["hooks"]["Stop"][-1]["hooks"][0].update({"async": True}),
+                     lambda s: s["hooks"]["PostToolUse"][-1].update(matcher="Bash")):
+            self.cli("install-claude-settings", "--apply")
+            s = json.loads(self.settings.read_text())
+            edit(s)
+            self.settings.write_text(json.dumps(s))
+            self.assertIn("modified", self.cli("check-global", "--targets", "claude",
+                                               "--skip-skills")[1])
+            before = self.settings.read_text()
+            self.assertEqual(self.cli("install-claude-settings", "--apply")[0], wf.REFUSED)
+            self.assertEqual(self.settings.read_text(), before)
+            self.assertEqual(self.cli("uninstall-claude-settings", "--apply")[0], wf.OK)
+            self.assertTrue((self.home / ".claude" / "agent-workflow" / "context_guard.py").is_file(),
+                            "a kept callback must not lose its script")
+            self.assertIn("context_guard", self.settings.read_text())
+            self.settings.write_text("{}")
+
+    def test_upgrade_from_the_first_installer_keeps_manual_callbacks(self):
+        self.cli("install-claude-settings", "--apply")
+        d = self.home / ".claude" / "agent-workflow"
         s = json.loads(self.settings.read_text())
-        s["hooks"]["Stop"][-1]["hooks"][0]["timeout"] = 45               # edited timeout
-        s["hooks"]["UserPromptSubmit"][-1]["hooks"][0]["async"] = True   # edited option
-        s["hooks"]["PostToolUse"][-1]["matcher"] = "Bash"                # edited matcher
-        s["hooks"]["SessionStart"] = [{"hooks": 7}]
+        mine = s["hooks"]["Stop"][-1]["hooks"][0]["command"]
+        del s["hooks"]["Stop"]                       # the first installer had no Stop hook
+        s["hooks"]["PostToolUse"].append({"hooks": [{"type": "command", "command": "echo manual"}]})
         self.settings.write_text(json.dumps(s))
-        out = self.cli("check-global", "--targets", "claude", "--skip-skills")[1]
-        self.assertIn("modified", out)
+        owned = json.loads((d / wf.OWNED_FILE).read_text())
+        del owned[wf.COMMANDS_KEY]                   # and recorded no commands
+        (d / wf.OWNED_FILE).write_text(json.dumps(owned))
         code, out = self.cli("install-claude-settings", "--apply")
-        self.assertIn("you edited is kept", out)
-        self.assertIn(": current", self.cli("check-global", "--targets", "claude",
-                                            "--skip-skills")[1].split("[claude settings]")[1])
-        after = json.loads(self.settings.read_text())["hooks"]
-        for ev in ("Stop", "UserPromptSubmit", "PostToolUse"):
-            self.assertEqual(sum("context_guard" in h["command"] for e in after[ev]
-                                 for h in e["hooks"]), 2, ev)
-        code, out = self.cli("uninstall-claude-settings", "--apply")
         self.assertEqual(code, wf.OK, out)
-        left = json.loads(self.settings.read_text())["hooks"]
-        self.assertEqual(left["Stop"][0]["hooks"][0]["timeout"], 45)
-        self.assertEqual(left["SessionStart"], [{"hooks": 7}])
-        self.assertTrue((self.home / ".claude" / "agent-workflow" / "context_guard.py").is_file(),
-                        "a kept callback must not lose its script")
+        h = json.loads(self.settings.read_text())["hooks"]
+        for ev in ("PostToolUse", "UserPromptSubmit", "Stop"):
+            self.assertEqual(sum(x["command"] == mine for e in h[ev] for x in e["hooks"]), 1, ev)
+        self.assertEqual(sum(x["command"] == "echo manual" for e in h["PostToolUse"]
+                             for x in e["hooks"]), 1)
+        self.assertNotIn("outside this profile", out)
+
+    def test_alias_collisions_bad_ownership_files_and_odd_event_values_are_refused(self):
+        self.cli("install-claude-settings", "--apply")
+        real = self.home / ".claude" / "agent-workflow"
+        alias = self.tmp / "alias"
+        alias.symlink_to(real.parent)
+        s = json.loads(self.settings.read_text())
+        s["hooks"]["Stop"].append({"hooks": [{"type": "command", "timeout": 5,
+                                              "command": f"python3 {alias / 'agent-workflow' / 'context_guard.py'}"}]})
+        self.settings.write_text(json.dumps(s))
+        env = {**self.env, "CLAUDE_CONFIG_DIR": str(alias)}
+        self.assertEqual(self.cli("install-claude-settings", "--apply", env=env)[0], wf.REFUSED)
+        for bad in ({}, None):
+            s["hooks"]["Stop"] = bad
+            self.settings.write_text(json.dumps(s))
+            self.assertEqual(self.cli("install-claude-settings")[0], wf.REFUSED)
+        (real / wf.OWNED_FILE).write_text(json.dumps({wf.COMMANDS_KEY: None}))
+        self.assertEqual(self.cli("install-claude-settings")[0], wf.REFUSED)
 
     def test_any_other_spelling_of_the_command_is_the_users(self):
         self.cli("install-claude-settings", "--apply")
