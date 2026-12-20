@@ -1938,8 +1938,12 @@ def _is_guard_command(h, script: Path, known: frozenset = frozenset()) -> bool:
         return True
     try:
         parts = shlex.split(cmd)
-        return (len(parts) == 2 and parts[0] == "python3"
-                and Path(parts[1]).resolve() == Path(script).resolve())
+        if len(parts) != 2 or parts[0] != "python3":
+            return False
+        if Path(parts[1]).resolve() == Path(script).resolve():
+            return True
+        # Left by a profile that moved before commands were recorded: its script is gone.
+        return parts[1].endswith(f"/agent-workflow/{GUARD}") and not Path(parts[1]).exists()
     except ValueError:
         return False
 

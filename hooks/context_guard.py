@@ -167,26 +167,8 @@ def stop(event: dict, tokens: int, sid: str) -> int:
         state.write_text(str(new))
     if fire and not forced:
         root = task_root(event)
-        if os.path.isfile(os.environ.get("AW_WORKFLOW_SCRIPT") or ""):
-            (state_dir() / f"handed-off-{sid}").write_text(str(tokens))  # see lock_prompt
         print(json.dumps({"decision": "block", "reason": block_message(tokens, root)}))
     return 0
-
-
-def lock_prompt(tokens: int, sid: str) -> bool:
-    """After the automatic launch the new session owns the worktree, so this one takes no more
-    prompts until its context shrinks (/compact) below the line."""
-    marker = state_dir() / f"handed-off-{sid}"
-    if not marker.exists():
-        return False
-    if 0 < strict_int("AW_CONTEXT_BLOCK", 180_000) <= tokens:
-        print(json.dumps({"decision": "block", "reason": (
-            "This session handed off to a fresh one (the handoff is on the task record), which now "
-            "owns the worktree. Continue there. If the launch failed, start it yourself with "
-            "`aw switch <ID> claude`, or /compact here to carry on in this session.")}))
-        return True
-    marker.unlink(missing_ok=True)
-    return False
 
 
 def main() -> int:
@@ -203,8 +185,6 @@ def main() -> int:
     kind = event.get("hook_event_name")
     if kind == "Stop":
         return stop(event, tokens, sid)
-    if kind == "UserPromptSubmit" and lock_prompt(tokens, sid):
-        return 0
     warn, step = strict_int("AW_CONTEXT_WARN", 150_000), strict_int("AW_CONTEXT_STEP", 50_000)
     state = state_dir() / f"warn-{sid}"
     warned_at = read_int(state)

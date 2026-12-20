@@ -1447,16 +1447,18 @@ class ClaudeSettingsTests(Base):
 
     def test_another_profiles_guard_and_empty_arrays_are_not_ours(self):
         self.cli("install-claude-settings", "--apply")
+        other = self.tmp / "other-profile" / "agent-workflow" / "context_guard.py"
+        other.parent.mkdir(parents=True)
+        other.write_text("")  # a live script of another profile
+        cmd_other = f"python3 {other}"
         s = json.loads(self.settings.read_text())
-        s["hooks"]["Stop"].append({"hooks": [{"type": "command",
-                                             "command": "python3 /another-profile/agent-workflow/context_guard.py"}]})
+        s["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": cmd_other}]})
         s["hooks"]["PreCompact"] = []
         self.settings.write_text(json.dumps(s))
         for cmd in ("install-claude-settings", "uninstall-claude-settings"):
             self.cli(cmd, "--apply")
             h = json.loads(self.settings.read_text())["hooks"]
-            self.assertIn("python3 /another-profile/agent-workflow/context_guard.py",
-                          [x["command"] for e in h["Stop"] for x in e["hooks"]], cmd)
+            self.assertIn(cmd_other, [x["command"] for e in h["Stop"] for x in e["hooks"]], cmd)
             self.assertEqual(h["PreCompact"], [], cmd)
 
     def test_uninstall_through_a_symlinked_profile_path_removes_the_hook(self):
@@ -1465,6 +1467,15 @@ class ClaudeSettingsTests(Base):
         link.symlink_to(self.home / ".claude")
         code, out = self.cli("uninstall-claude-settings", "--apply",
                              env={**self.env, "CLAUDE_CONFIG_DIR": str(link)})
+        self.assertNotIn("context_guard", self.settings.read_text())
+
+    def test_a_dangling_old_guard_command_from_a_moved_profile_is_ours(self):
+        self.cli("install-claude-settings", "--apply")
+        s = json.loads(self.settings.read_text())
+        s["hooks"]["Stop"].append({"hooks": [{"type": "command", "command":
+            "python3 /gone/old-profile/agent-workflow/context_guard.py"}]})  # no record, script gone
+        self.settings.write_text(json.dumps(s))
+        self.cli("uninstall-claude-settings", "--apply")
         self.assertNotIn("context_guard", self.settings.read_text())
 
     def test_a_moved_profile_still_cleans_up_its_recorded_command(self):
@@ -1671,25 +1682,6 @@ class ContextGuardTests(unittest.TestCase):
         out = self.run_guard({"hook_event_name": "Stop", "cwd": str(other), "session_id": "o"},
                              AW_WORKFLOW_SCRIPT=str(script))  # no project dir: trailing space kept
         self.assertIn(f"'path:{other.resolve()}'", out["reason"])
-
-    def test_after_the_launch_the_old_session_takes_no_prompts_until_it_shrinks(self):
-        script = self.tmp / "workflow.py"
-        script.write_text("")
-        env = {"AW_WORKFLOW_SCRIPT": str(script)}
-        prompt = {"hook_event_name": "UserPromptSubmit"}
-        self.write(190_000)
-        self.assertNotIn("decision", self.run_guard({**prompt, "session_id": "p"}, **env) or {})
-        self.assertIsNotNone(self.run_guard({"hook_event_name": "Stop", "session_id": "p"}, **env))
-        out = self.run_guard({**prompt, "session_id": "p"}, **env)
-        self.assertEqual(out["decision"], "block")
-        self.assertIn("/compact", out["reason"])
-        self.write(40_000)  # compacted: the lock lifts for good
-        self.assertIsNone(self.run_guard({**prompt, "session_id": "p"}, **env))
-        self.write(190_000)
-        self.assertNotIn("decision", self.run_guard({**prompt, "session_id": "p"}, **env) or {})
-        # Without the path there is no automatic launch and so no lock.
-        self.assertIsNotNone(self.run_guard({"hook_event_name": "Stop", "session_id": "q"}))
-        self.assertNotIn("decision", self.run_guard({**prompt, "session_id": "q"}) or {})
 
     def test_the_repo_root_keeps_a_trailing_space(self):
         d = self.tmp / "repo "
