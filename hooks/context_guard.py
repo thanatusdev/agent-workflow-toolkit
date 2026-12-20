@@ -84,19 +84,27 @@ def block_message(tokens: int, root: str = "") -> str:
         "ID, the handoff in your chat reply. " + tail)
 
 
+def git_out(cwd: str, *args: str) -> str:
+    try:
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    out = r.stdout if r.returncode == 0 else ""
+    return out[:-1] if out.endswith("\n") else out  # only the newline: names may end in spaces
+
+
 def task_root(event: dict) -> str:
-    """The git root of the directory the agent is in now (it may have entered a worktree), else
-    the session's project directory."""
+    """The git root of the directory the agent is in now (it may have entered a worktree of the
+    task's repository), else the session's project directory."""
+    project = os.environ.get("CLAUDE_PROJECT_DIR") or ""
     cwd = str(event.get("cwd") or "")
     if cwd and os.path.isdir(cwd):
-        try:
-            r = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-                               capture_output=True, text=True, timeout=5)
-            if r.returncode == 0 and r.stdout.strip():
-                return r.stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            pass
-    return os.environ.get("CLAUDE_PROJECT_DIR") or ""
+        top = git_out(cwd, "rev-parse", "--show-toplevel")
+        if top and (not project or not os.path.isdir(project) or
+                    git_out(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir") ==
+                    git_out(project, "rev-parse", "--path-format=absolute", "--git-common-dir")):
+            return top  # the same repository (or no project dir to compare with)
+    return git_out(project, "rev-parse", "--show-toplevel") or project if project else ""
 
 
 def decide(tokens: int, warned_at: int, warn: int, step: int,

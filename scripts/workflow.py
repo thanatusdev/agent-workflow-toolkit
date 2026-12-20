@@ -1921,7 +1921,10 @@ def _is_guard_command(h, script: Path) -> bool:
     if not isinstance(h, dict):
         return False
     try:
-        return shlex.split(str(h.get("command", ""))) == ["python3", str(script)]
+        parts = shlex.split(str(h.get("command", "")))
+        # Resolved, so the same profile reached through a symlinked path still matches.
+        return (len(parts) == 2 and parts[0] == "python3"
+                and Path(parts[1]).resolve() == Path(script).resolve())
     except ValueError:
         return False
 

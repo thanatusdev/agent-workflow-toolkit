@@ -1459,6 +1459,14 @@ class ClaudeSettingsTests(Base):
                           [x["command"] for e in h["Stop"] for x in e["hooks"]], cmd)
             self.assertEqual(h["PreCompact"], [], cmd)
 
+    def test_uninstall_through_a_symlinked_profile_path_removes_the_hook(self):
+        self.cli("install-claude-settings", "--apply")
+        link = self.tmp / "link"
+        link.symlink_to(self.home / ".claude")
+        code, out = self.cli("uninstall-claude-settings", "--apply",
+                             env={**self.env, "CLAUDE_CONFIG_DIR": str(link)})
+        self.assertNotIn("context_guard", self.settings.read_text())
+
     def test_uninstall_leaves_empty_arrays_of_a_profile_never_installed(self):
         s = json.loads(self.settings.read_text())
         s["hooks"]["Stop"] = []
@@ -1634,6 +1642,22 @@ class ContextGuardTests(unittest.TestCase):
         out = self.run_guard({"hook_event_name": "Stop", "cwd": str(self.tmp / "nogit"),
                               "session_id": "n"}, **env)
         self.assertIn("--worktree path:/start/dir", out["reason"])  # not a repo: project dir
+
+    def test_an_unrelated_checkout_and_odd_names_are_handled(self):
+        task, other = self.tmp / "task", self.tmp / "oth er "
+        for d in (task, other):
+            d.mkdir()
+            subprocess.run(["git", "init", "-q", str(d)], check=True)
+        script = self.tmp / "workflow.py"
+        script.write_text("")
+        self.write(190_000)
+        out = self.run_guard({"hook_event_name": "Stop", "cwd": str(other)},
+                             AW_WORKFLOW_SCRIPT=str(script), CLAUDE_PROJECT_DIR=str(task))
+        self.assertIn(f"path:{task.resolve()}", out["reason"])  # not the unrelated checkout
+        self.assertNotIn("oth er", out["reason"])
+        out = self.run_guard({"hook_event_name": "Stop", "cwd": str(other), "session_id": "o"},
+                             AW_WORKFLOW_SCRIPT=str(script))  # no project dir: trailing space kept
+        self.assertIn(f"'path:{other.resolve()}'", out["reason"])
 
     def test_a_bad_warning_setting_stays_silent(self):
         self.write(190_000)
