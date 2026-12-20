@@ -1119,26 +1119,46 @@ class OrcaShortcutTests(Base):
         # A non-issue ID still needs a request.
         self.assertEqual(self.cli("start", "fix-1", "codex")[0], wf.REFUSED)
 
-    def test_review_after_ci_waits_on_the_pull_request(self):
-        code, out = self.cli("review", "42", "codex", "--after-ci", "--bot", "ranger",
-                             "--pr", "o/r#7", "--model", "m1")
+    def fake_gh(self):
+        """pr view prints a head (second call: GH_HEAD2 if set); pr checks exits GH_CHECKS_RC."""
+        gh = self.bin / "gh"
+        gh.write_text(
+            '#!/bin/sh\necho "$@" >> "$GH_LOG"\n'
+            'case "$2" in\n'
+            ' view) n=0; [ -f "$GH_LOG.n" ] && read n < "$GH_LOG.n"; echo $((n+1)) > "$GH_LOG.n"\n'
+            '  h=aaa111; [ "$n" -ge 1 ] && [ -n "$GH_HEAD2" ] && h=$GH_HEAD2\n'
+            '  echo "{\\"headRefOid\\": \\"$h\\", \\"state\\": \\"${GH_STATE:-OPEN}\\"}";;\n'
+            ' checks) exit "${GH_CHECKS_RC:-0}";;\nesac\n')
+        gh.chmod(0o755)
+        self.env["GH_LOG"] = str(self.tmp / "gh.log")
+
+    def test_review_after_ci_launches_only_when_ci_passes_on_the_same_head(self):
+        self.fake_gh()
+        code, out = self.cli("review", "42", "codex", "--after-ci", "--pr", "o/r#7")
         self.assertEqual(code, wf.OK, out)
+        gh_calls = (self.tmp / "gh.log").read_text()
+        self.assertIn("pr checks 7 -R o/r --watch", gh_calls)
         args = self.orca_args()
-        self.assertEqual(args[:4], ["automations", "watch-pr", "o/r#7", "--bot"])
-        self.assertEqual(args[args.index("--bot") + 1], "ranger")
-        self.assertEqual(args[args.index("--agent") + 1], "codex")
-        self.assertEqual(args[args.index("--model") + 1], "m1")
-        self.assertEqual(args[args.index("--runs-in") + 1], "new")
-        prompt = args[args.index("--prompt") + 1]
-        self.assertIn("`## Handoff` comment on issue #42", prompt)
-        self.assertIn("Review only once CI has passed", prompt)
-        self.assertIn("Re-create the wait first", prompt)
-        self.assertIn("orca automations watch-pr 'o/r#7' --bot ranger --agent codex --model m1 "
-                      "--runs-in new --prompt '<this whole prompt>'", prompt)
-        self.assertIn("`git rev-parse HEAD` equals `gh pr view --json headRefOid`", prompt)
-        for bad in (("--after-ci",), ("--after-ci", "--bot", "b"),
-                    ("--after-ci", "--bot", "b", "--pr", "o/r#7", "--worktree", "name:x"),
-                    ("--bot", "b"), ("--pr", "o/r#7")):
+        self.assertEqual(args[:2], ["agent", "launch"])  # a plain reviewer launch, no bot
+        self.assertIn("CI passed on commit aaa111", args[args.index("--prompt") + 1])
+        self.assertIn("`## Handoff` comment on issue #42", args[args.index("--prompt") + 1])
+        self.log.unlink()
+        # CI failed, PR closed, or a push during the wait: nothing launches.
+        for extra in ({"GH_CHECKS_RC": "1"}, {"GH_STATE": "MERGED"}, {"GH_HEAD2": "bbb222"}):
+            env = dict(self.env, **extra)
+            self.assertEqual(self.cli("review", "42", "codex", "--after-ci", "--pr", "o/r#7",
+                                      env=env)[0], wf.REFUSED, extra)
+            self.assertFalse(self.log.exists(), extra)
+            (self.tmp / "gh.log.n").unlink(missing_ok=True)
+        no_gh = dict(self.env, PATH=str(self.tmp / "empty"))
+        self.assertEqual(self.cli("review", "42", "codex", "--after-ci", "--pr", "7",
+                                  env=no_gh)[0], wf.REFUSED)
+        code, out = self.cli("review", "42", "codex", "--after-ci", "--pr", "7", "--dry-run",
+                             env=no_gh)
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("gh pr checks 7 --watch", out)
+        self.assertFalse(self.log.exists())
+        for bad in (("--after-ci",), ("--pr", "o/r#7")):
             self.assertEqual(self.cli("review", "42", "codex", *bad)[0], wf.REFUSED, bad)
 
     def test_start_grill_adds_the_interview_step(self):

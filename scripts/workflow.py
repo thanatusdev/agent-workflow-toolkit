@@ -1696,39 +1696,57 @@ def cmd_switch(args, env: dict, home: Path) -> int:
     return _relaunch(args, env, "takeover", SWITCH_NOTE)
 
 
-def ci_note(rearm: str) -> str:
-    return ("\nYou were woken by an event on the pull request, not necessarily by CI passing, "
-            "and that wait is now used up. First read the pull request and its checks "
-            "(`gh pr view`, `gh pr checks`).\n"
-            f"- If CI has not passed yet (still running or failed) and the PR is open, do not "
-            f"review. Re-create the wait first, with this same prompt unchanged: `{rearm}`. "
-            "Then say what you found and stop.\n"
-            "- If the PR is merged or closed, or the deadline came with CI not passed, do not "
-            "review and do not re-create the wait; say so and stop.\n"
-            "- If CI has passed, review the PR's head commit, not whatever this folder has "
-            "checked out: use `gh pr diff` or check out the head (`gh pr checkout`), confirm "
-            "`git rev-parse HEAD` equals `gh pr view --json headRefOid`, and use the PR's "
-            "base for <base>. Review only once CI has passed.")
+def _gh_pr(ref: str) -> list[str]:
+    """gh arguments naming a pull request: owner/repo#N, a URL or a number."""
+    m = re.fullmatch(r"([\w.-]+/[\w.-]+)#(\d+)", ref)
+    return [m.group(2), "-R", m.group(1)] if m else [ref]
+
+
+def _gh(env: dict, *args: str, quiet: bool = False) -> subprocess.CompletedProcess:
+    exe = shutil.which("gh", path=env.get("PATH", ""))
+    if not exe:
+        raise Refused("'gh' is not on PATH; --after-ci needs it to watch the pull request")
+    return subprocess.run([exe, *args], env=env, text=True, capture_output=quiet)
+
+
+def _pr_head(env: dict, ref: str) -> str:
+    r = _gh(env, "pr", "view", *_gh_pr(ref), "--json", "headRefOid,state", quiet=True)
+    try:
+        info = json.loads(r.stdout)
+    except ValueError:
+        info = {}
+    if r.returncode != 0 or not info.get("headRefOid"):
+        raise Refused(f"cannot read pull request {ref}: {(r.stderr or '').strip()[:200]}")
+    if info.get("state") != "OPEN":
+        raise Refused(f"pull request {ref} is {info.get('state')}, not OPEN")
+    return info["headRefOid"]
 
 
 def cmd_review(args, env: dict, home: Path) -> int:
     if not args.after_ci:
-        if args.bot or args.pr:
-            raise Refused("--bot and --pr only apply with --after-ci")
+        if args.pr:
+            raise Refused("--pr only applies with --after-ci")
         return _relaunch(args, env, "reviewer", REVIEW_NOTE)
-    if not (args.bot and args.pr):
-        raise Refused("--after-ci needs --bot NAME (an Orca bot) and --pr REF "
-                      "(owner/repo#N or the pull request URL)")
-    if args.worktree:
-        raise Refused("--worktree does not apply with --after-ci; the wait starts a new run")
-    root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel") or ".")
-    base = ["orca", "automations", "watch-pr", args.pr, "--bot", args.bot, "--agent", args.agent,
-            *_launch_opts(args), "--runs-in", "new"]
-    rearm = " ".join(shlex.quote(c) for c in base) + " --prompt '<this whole prompt>'"
-    prompt = (fill_prompt(launch_prompts(root)["reviewer"], args.task_id) + REVIEW_NOTE
-              + ci_note(rearm))
-    cmd = [*base, "--prompt", prompt]
-    return _run_orca(cmd, env, args.dry_run)
+    if not args.pr:
+        raise Refused("--after-ci needs --pr REF (owner/repo#N, the pull request URL or its number)")
+    ref = _gh_pr(args.pr)
+    watch = ["gh", "pr", "checks", *ref, "--watch"]
+    if args.dry_run:
+        print("$ " + " ".join(shlex.quote(c) for c in watch)
+              + "   # waits here, no agent running; the reviewer launches only if CI passes")
+        sha = "<PR head commit>"
+    else:
+        sha = _pr_head(env, args.pr)
+        print(f"Waiting for CI on {args.pr} at {sha[:9]} (no agent is running; Ctrl-C to stop)")
+        print("$ " + " ".join(shlex.quote(c) for c in watch))
+        rc = _gh(env, *watch[1:]).returncode
+        if rc != 0:
+            raise Refused(f"CI did not pass (gh exited {rc}); no reviewer launched")
+        if _pr_head(env, args.pr) != sha:
+            raise Refused("a new commit was pushed while waiting; rerun aw review --after-ci")
+    note = (REVIEW_NOTE + f"\nCI passed on commit {sha}. Review that commit: check it out and "
+            "confirm `git rev-parse HEAD` equals it before reading the diff.")
+    return _relaunch(args, env, "reviewer", note)
 
 
 # --------------------------------------------------------------------------- extra skills
@@ -2074,10 +2092,10 @@ def build_parser() -> argparse.ArgumentParser:
                                           "name:issue-<n>)")
         if name == "review":
             p.add_argument("--after-ci", action="store_true",
-                           help="wait on the pull request (orca automations watch-pr) and "
-                                "launch the reviewer once it is due; needs --bot and --pr")
-            p.add_argument("--bot", help="Orca bot that owns the wait (with --after-ci)")
-            p.add_argument("--pr", help="pull request: owner/repo#N or its URL (with --after-ci)")
+                           help="wait for the pull request's CI (gh pr checks --watch, no agent "
+                                "running) and launch the reviewer only if it passes; needs --pr")
+            p.add_argument("--pr", help="pull request: owner/repo#N, its URL or number "
+                                        "(with --after-ci)")
     return ap
 
 
