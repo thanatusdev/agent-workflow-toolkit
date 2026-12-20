@@ -1529,23 +1529,51 @@ class ContextGuardTests(unittest.TestCase):
         self.assertIsNotNone(self.run_guard(stop))
 
     def test_stop_sees_a_turn_that_crossed_the_line_and_compacted(self):
-        self.write(140_000)
-        self.assertIsNone(self.run_guard())
+        pre = {"hook_event_name": "PreCompact", "trigger": "auto"}
+        stop = {"hook_event_name": "Stop"}
         self.write(204_000)
-        self.run_guard()  # PostToolUse mid-turn: no warning needed here, but it records the peak
-        self.write(204_000, 42_000)  # auto-compaction happened before the turn ended
-        out = self.run_guard({"hook_event_name": "Stop"})
+        self.assertIsNone(self.run_guard(pre))  # PreCompact itself prints nothing
+        self.write(204_000, 42_000)  # compaction happened before the turn ended
+        out = self.run_guard(stop)
         self.assertIn("204k", out["reason"])
-        self.assertIsNone(self.run_guard({"hook_event_name": "Stop"}))  # once only
-        self.write(60_000)  # next turn is small and below the line
-        self.assertIsNone(self.run_guard({"hook_event_name": "Stop"}))
+        self.assertIsNone(self.run_guard(stop))  # once only
+        self.write(60_000)
+        self.assertIsNone(self.run_guard(stop))  # the next turn is small
+        # Manual /compact, a compaction below the line, and a forced stop never block.
+        self.write(204_000)
+        self.assertIsNone(self.run_guard({**pre, "trigger": "manual", "session_id": "m"}))
+        self.write(100_000, 40_000)
+        self.assertIsNone(self.run_guard({**stop, "session_id": "m"}))
+        self.write(150_000)
+        self.assertIsNone(self.run_guard(pre | {"session_id": "n"}))
+        self.write(60_000)
+        self.assertIsNone(self.run_guard({**stop, "session_id": "n"}))
+        self.write(204_000)
+        self.assertIsNone(self.run_guard(pre | {"session_id": "f"}))
+        self.write(40_000)
+        self.assertIsNone(self.run_guard({**stop, "session_id": "f", "stop_hook_active": True}))
+        self.assertIsNone(self.run_guard({**stop, "session_id": "f"}))  # pending was consumed
+
+    def test_compaction_after_a_block_in_the_same_step_does_not_block_again(self):
+        stop = {"hook_event_name": "Stop"}
+        self.write(190_000)
+        self.assertIsNotNone(self.run_guard(stop))
+        self.write(204_000)
+        self.run_guard({"hook_event_name": "PreCompact", "trigger": "auto"})
+        self.write(204_000, 42_000)
+        self.assertIsNone(self.run_guard(stop))
+        self.write(190_000)  # regrowth: the step was reset by the small Stop? no: by this one
+        self.assertIsNotNone(self.run_guard(stop))
 
     def test_a_bad_setting_does_not_disable_the_others(self):
         self.write(190_000)
         out = self.run_guard({"hook_event_name": "Stop"}, AW_CONTEXT_WARN="oops")
         self.assertEqual(out["decision"], "block")
         self.write(160_000)
-        self.assertIsNotNone(self.run_guard(AW_CONTEXT_BLOCK="x"))
+        self.assertIsNotNone(self.run_guard(AW_CONTEXT_BLOCK="x"))  # the warning still works
+        self.write(300_000)  # a malformed block setting itself keeps the block silent
+        self.assertIsNone(self.run_guard({"hook_event_name": "Stop", "session_id": "z"},
+                                         AW_CONTEXT_BLOCK="oops"))
 
     def test_warning_restarts_after_a_small_compaction(self):
         self.write(170_000)
