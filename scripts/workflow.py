@@ -2025,8 +2025,12 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
         """The commands that are the toolkit's own in this event, by the record it left."""
         if isinstance(events_rec, list) and event not in events_rec:
             return adopted if event in GUARD_EVENTS else frozenset()
+        if isinstance(events_rec, list) and event not in GUARD_EVENTS:
+            return known  # an event list that names a legacy event says the toolkit put it there
         extra = adopted | (frozenset() if event == "Stop" else legacy_cmds)
-        return known | (extra if event in GUARD_EVENTS else frozenset())  # only these were ever claimed
+        # A record with no event list does not say where the command went, so it is only ours
+        # in the events the toolkit manages; a copy elsewhere (PreCompact) is yours.
+        return (known | extra) if event in GUARD_EVENTS else frozenset()
 
     if mode == "install":
         hooks_now = new.get("hooks") if isinstance(new.get("hooks"), dict) else {}
@@ -2092,11 +2096,12 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
         for e in (g for g in groups if isinstance(g, dict)) if isinstance(groups, list) else []:
             for h in _hooks_of(e):
                 c = str(h.get("command", "")) if isinstance(h, dict) else ""
-                if (re.search(rf"agent-workflow[/\\]{re.escape(GUARD)}", c) and c not in known and c != command
+                if (re.search(rf"agent-workflow[/\\]{re.escape(GUARD)}", c)
+                        and not (event in GUARD_EVENTS and c == command)
                         and not _is_guard_command(h, known_in(event))):
                     # Never print the command: it may hold private values.
-                    lines.append(f"hook {event}: left alone, a callback runs a {GUARD} outside "
-                                 "this profile; remove it by hand if it is stale")
+                    lines.append(f"hook {event}: left alone, a callback runs a {GUARD} that this "
+                                 "install did not put here; remove it by hand if it is stale")
     if isinstance(new.get("hooks"), dict) and not new["hooks"]:
         new.pop("hooks")
 
@@ -2199,8 +2204,9 @@ def claude_settings_status(home: Path, env: dict) -> str:
             isinstance(h, dict) and h.get("command") == expected and _pristine(h)
             for h in _hooks_of(e))
     stray = any(isinstance(h, dict) and GUARD in str(h.get("command", "")) and
-                not (h.get("command") == expected and _pristine(h))
-                for ev in GUARD_EVENTS for e in listed(ev) for h in _hooks_of(e))
+                not (h.get("command") == expected and _pristine(h) and e.get("matcher") == m)
+                for ev, m in GUARD_EVENTS.items() for e in listed(ev) if isinstance(e, dict)
+                for h in _hooks_of(e))
     if stray or not all(any(working(e, m) for e in listed(ev)) for ev, m in GUARD_EVENTS.items()):
         return "modified (a context guard hook entry is missing or edited; run install-claude-settings)"
     wf = _get(settings, f"env.{WORKFLOW_ENV}")

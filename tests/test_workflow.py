@@ -1423,7 +1423,7 @@ class ClaudeSettingsTests(Base):
         o.pop(wf.EVENTS_KEY, None)
         f.write_text(json.dumps(o))
 
-    def test_old_precompact_entry_is_removed_on_reinstall_and_uninstall(self):
+    def test_a_precompact_copy_is_kept_with_a_note_not_deleted(self):
         self.cli("install-claude-settings", "--apply")
         self.forget_events()
         s = json.loads(self.settings.read_text())
@@ -1431,10 +1431,11 @@ class ClaudeSettingsTests(Base):
         s["hooks"]["PreCompact"] = [old, {"hooks": [{"type": "command", "command": "mine"}]}]
         self.settings.write_text(json.dumps(s))
         code, out = self.cli("install-claude-settings", "--apply")
-        self.assertIn("hook PreCompact: context guard, remove", out)
-        left = json.loads(self.settings.read_text())["hooks"]["PreCompact"]
-        self.assertEqual([e["hooks"][0]["command"] for e in left], ["mine"])
+        self.assertIn("hook PreCompact: left alone", out)
+        before = json.loads(self.settings.read_text())["hooks"]["PreCompact"]
+        self.assertEqual(len(before), 2)
         self.cli("uninstall-claude-settings", "--apply")
+        self.assertEqual(json.loads(self.settings.read_text())["hooks"]["PreCompact"], before)
         self.assertNotIn("AW_WORKFLOW_SCRIPT", json.loads(self.settings.read_text()).get("env", {}))
 
     def test_other_callbacks_grouped_with_the_guard_survive(self):
@@ -1442,16 +1443,15 @@ class ClaudeSettingsTests(Base):
         self.forget_events()
         s = json.loads(self.settings.read_text())
         team = {"type": "command", "command": "team-notify"}
-        for ev in ("Stop", "PreCompact"):
-            entry = s["hooks"].get(ev, [{"hooks": [{"type": "command", "timeout": 5,
-                      "command": f"python3 {self.home / '.claude' / 'agent-workflow' / 'context_guard.py'}"}]}])[0]
+        for ev in ("Stop",):
+            entry = s["hooks"][ev][0]
             entry["hooks"].append(team)
             s["hooks"][ev] = [entry]
         self.settings.write_text(json.dumps(s))
         for cmd in ("install-claude-settings", "uninstall-claude-settings"):
             self.cli(cmd, "--apply")
             h = json.loads(self.settings.read_text())["hooks"]
-            for ev in ("Stop", "PreCompact"):
+            for ev in ("Stop",):
                 cmds = [x["command"] for e in h[ev] for x in e["hooks"]]
                 self.assertIn("team-notify", cmds, (cmd, ev))
                 self.assertEqual(sum("context_guard" in c for c in cmds),
@@ -1502,7 +1502,7 @@ class ClaudeSettingsTests(Base):
             {"hooks": [{"type": "command", "command": r"python3 C:\\old\\agent-workflow\\context_guard.py --k=SECRET"}]}]
         self.settings.write_text(json.dumps(s))
         code, out = self.cli("install-claude-settings", "--apply")
-        self.assertIn("left alone, a callback runs a context_guard.py outside this profile", out)
+        self.assertIn("left alone, a callback runs a context_guard.py that this install did not put here", out)
         self.assertNotIn("SECRET", out)
         self.assertNotIn("/gone/old-profile", out)
         self.assertNotIn("C:", out)
@@ -1710,6 +1710,10 @@ class ClaudeSettingsTests(Base):
     def test_status_reports_a_stray_guard_callback_as_modified(self):
         self.cli("install-claude-settings", "--apply")
         s = json.loads(self.settings.read_text())
+        s["hooks"]["PostToolUse"].append({**s["hooks"]["PostToolUse"][-1], "matcher": "Bash"})
+        self.settings.write_text(json.dumps(s))
+        self.assertIn("modified", self.cli("check-global", "--targets", "claude", "--skip-skills")[1])
+        s["hooks"]["PostToolUse"].pop()
         s["hooks"]["Stop"].append({"hooks": [{"type": "command", "async": True,
                                               "command": "python3 -B context_guard.py"}]})
         self.settings.write_text(json.dumps(s))
