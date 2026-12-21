@@ -87,4 +87,4 @@ echo; echo "--- resulting CLAUDE.md ---"; cat "$R/CLAUDE.md"
 
 echo; echo "### Workflow graph: validate, then a mock run (no agent is launched)"
 cp "$(dirname "$0")/workflow.example.json" "$T/workflow.json"
-(cd "$T" && run workflow validate workflow.json && run workflow run workflow.json --mock && run workflow run workflow.json --mock --fail plan)
+(cd "$T" && run workflow validate workflow.json && run workflow run workflow.json --mock && run workflow run workflow.json --mock --fail plan && run workflow plan workflow.json)

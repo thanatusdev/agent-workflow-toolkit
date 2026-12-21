@@ -14,7 +14,7 @@ A map for agents and new contributors. Keep it to what the code layout doesn't m
 | Project docs and checks | `scripts/workflow.py` (project docs, check-project) | `bootstrap-project`, `new-task`, `check-project` |
 | Claude settings | `scripts/workflow.py` (claude settings), `hooks/context_guard.py` | Merge the context-guard hook, compact window and model into Claude's `settings.json`; `settings-owned.json` records what the toolkit set |
 | Prompts and Orca | `scripts/workflow.py` (launch prompts, orca shortcuts) | `prompt`, `route`, `start`, `switch`, `review`; `ROUTES` is the one routing table behind `route` and `start --kind` |
-| Workflow graph | `scripts/wfgraph/` (`graph.py`, `scheduler.py`), `workflow validate` and `workflow run` in `scripts/workflow.py` | JSON task DAG (version 1): hand-written validator, deterministic scheduler (sorted IDs, concurrency cap, blocked-on-failure), mock executor. Pure: no subprocess, network or writes; commands are allowlisted argv lists. Real launches come in later tickets |
+| Workflow graph | `scripts/wfgraph/` (`graph.py`, `scheduler.py`, `providers.py`), `workflow validate`, `plan`, `run` and `doctor` in `scripts/workflow.py` | JSON task DAG (version 1): hand-written validator, deterministic scheduler (sorted IDs, concurrency cap, blocked-on-failure), mock executor. Pure: no subprocess, network or writes; commands are allowlisted argv lists. `providers.py` is the capability table and `orca agent launch --json` parser; launches reuse `_launch_cmd` and `ROUTES`, and completion is a manual stdin signal |
 | Sources | `global/`, `skills/`, `templates/` | What gets installed; the only place to edit it |
 | Tests and demo | `tests/`, `examples/` | Unit tests; end-to-end demo against temp fixtures |
 
@@ -23,7 +23,7 @@ Rules that must hold across changes (API compatibility, data ownership, security
 - Never write outside a managed block in a file the user owns, and never write without `--apply`.
 - A managed block's recorded sha256 must match its body; a mismatch means a hand edit and is refused unless `--force-modified`.
 - One copy of the global block per CLI: Antigravity and Gemini share `~/.gemini/GEMINI.md`, and a Claude file that imports the block is not given a second copy.
-- Every `--apply` is undoable with `restore <backup id>`.
+- Every `--apply` that writes files is undoable with `restore <backup id>`. The launching commands (`start`, `switch`, `review`, `workflow run --apply`) write nothing themselves, so they have no backup; the agents they start edit their worktrees, which git covers.
 - In `settings.json`, change only the toolkit's own hook entries and values it recorded as set; keep every other key and any value the user set or edited.
 
 ## External dependencies

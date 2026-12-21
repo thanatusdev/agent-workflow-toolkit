@@ -1665,7 +1665,7 @@ ROUTES = {
 # Agents whose effort is passed to `orca ... --effort`. Orca's --help documents it for agents
 # launched with a model; each CLI was checked 2026-12: claude --effort, agy --effort, codex
 # via its -c model_reasoning_effort config (orca applies it). Gemini CLI is unchecked: advisory.
-EFFORT_FLAG_AGENTS = ("claude", "antigravity", "codex")
+EFFORT_FLAG_AGENTS = wfgraph.providers.EFFORT_PROVIDERS  # one table for doctor and launch routing
 
 
 def resolve_route(kind: str, agent: str | None = None, model: str | None = None,
@@ -1698,6 +1698,13 @@ def resolve_route(kind: str, agent: str | None = None, model: str | None = None,
             "escalated": escalate, "overridden": over}
 
 
+def _visible(text: str) -> str:
+    """Display form of a command: control characters (ANSI escapes, CR, ...) are shown as
+    \\xNN escapes so a task objective cannot rewrite the terminal. Newlines stay."""
+    return "".join(c if (c == "\n" or c.isprintable()) else f"\\x{ord(c):02x}" if ord(c) < 256
+                   else f"\\u{ord(c):04x}" for c in text)
+
+
 def effort_status(r: dict) -> str:
     """Why the effort does or doesn't reach orca: 'passed', or 'not passed, <reason>'."""
     if not r["effort"]:
@@ -1726,15 +1733,26 @@ def cmd_route(args, env: dict, home: Path) -> int:
 START_MODELS = {"claude": "opusplan"}  # start's default when no --model: plan on Opus, build on Sonnet
 
 
-def _launch_opts(args) -> list[str]:
+def _model_opts(model: str | None, effort: str | None) -> list[str]:
     opts = []
-    if args.model:
-        opts += ["--model", args.model]
-    if args.effort:
-        if not args.model:
+    if model:
+        opts += ["--model", model]
+    if effort:
+        if not model:
             raise Refused("--effort needs --model (orca requires both)")
-        opts += ["--effort", args.effort]
+        opts += ["--effort", effort]
     return opts
+
+
+def _launch_opts(args) -> list[str]:
+    return _model_opts(args.model, args.effort)
+
+
+def _launch_cmd(selector: str, agent: str, model: str | None, effort: str | None,
+                prompt: str, json_out: bool = False) -> list[str]:
+    """The one `orca agent launch` builder (switch, review and workflow run share it)."""
+    return ["orca", "agent", "launch", "--worktree", selector, "--agent", agent,
+            *_model_opts(model, effort), "--prompt", prompt] + (["--json"] if json_out else [])
 
 
 def cmd_start(args, env: dict, home: Path) -> int:
@@ -1805,8 +1823,7 @@ def _relaunch(args, env: dict, role: str, note: str) -> int:
     root = Path(git_toplevel(Path.cwd()) or ".")
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
-    cmd = ["orca", "agent", "launch", "--worktree", selector, "--agent", args.agent,
-           *_launch_opts(args), "--prompt", prompt]
+    cmd = _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
     return _run_orca(cmd, env, args.dry_run)
 
 
@@ -2378,16 +2395,341 @@ def cmd_validate(args, env: dict, home: Path) -> int:
     return OK
 
 
+ROLE_KINDS = {"planner": "plan", "implementer": "feature", "reviewer": "review", "docs": "docs"}
+LAUNCH_TIMEOUT_SECONDS = 120
+
+
+def _task_prompt(t: dict) -> str:
+    lines = [f"Workflow task {t['id']}: {t['objective']}"]
+    for label, key in (("Files you own", "files"), ("Read first", "docs"),
+                       ("Write", "outputs"), ("Acceptance", "acceptance")):
+        if t.get(key):
+            lines.append(f"{label}: " + "; ".join(t[key]))
+    if t.get("validation"):
+        lines.append("Validation: " + "; ".join(" ".join(shlex.quote(x) for x in a)
+                                                    for a in t["validation"]))
+    lines.append("Follow AGENTS.md. Don't push or merge. Say clearly when you are done.")
+    return "\n".join(lines)
+
+
+def _task_launch(t: dict, worktree: str | None) -> dict:
+    """What to launch for one task: the route for its role, with the task's own choices over it.
+    Effort reaches orca only where the route says it does; otherwise it is dropped and noted."""
+    r = resolve_route(ROLE_KINDS.get(t.get("role"), "feature"), t.get("provider"),
+                      t.get("model"), t.get("effort"))
+    notes = []
+    if r["agent"] not in wfgraph.providers.MODEL_PROVIDERS and r["model"]:
+        notes.append(f"model {r['model']} not passed: orca cannot select a model for {r['agent']}")
+        r["model"] = None
+    effort = r["effort"]
+    status = effort_status(r)
+    if status != "passed":
+        effort = None
+        if r["effort"]:
+            notes.append("effort " + status.replace("not passed, ", "not passed: "))
+    selector = worktree or f"name:{worktree_name(t['id'])}"
+    cmd = _launch_cmd(selector, r["agent"], r["model"], effort, _task_prompt(t), json_out=True)
+    return {"id": t["id"], "agent": r["agent"], "cmd": cmd, "notes": notes}
+
+
+def _host_state(env: dict) -> dict:
+    path = env.get("PATH", "")
+    found = {p: shutil.which(exe, path=path) for p, (exe, _) in wfgraph.providers.PROVIDERS.items()}
+    return {"cli": found, "orca": shutil.which("orca", path=path)}
+
+
+def cmd_doctor(args, env: dict, home: Path) -> int:
+    host = _host_state(env)
+    print(f"orca: {host['orca'] or 'not found on PATH (launches become manual)'}")
+    listed = _orca_installed(env)  # authoritative when readable: custom commands, disabled agents
+    usable = bool(host["orca"]) and listed is not None
+    if host["orca"] and listed is None:
+        print("orca: `orca agent installed` failed, so launching is reported as manual")
+    for prov, (exe, orca_id) in wfgraph.providers.PROVIDERS.items():
+        path = host["cli"][prov]
+        if listed is not None:
+            ok, shown = orca_id in listed, f"orca lists {orca_id}"
+            why = "orca does not list it"
+        else:
+            ok, shown, why = bool(path), str(path), f"{exe} not on PATH"
+        caps = wfgraph.providers.capabilities(prov, ok, usable)
+        print(f"{prov}: {'available (' + shown + ')' if ok else 'unavailable (' + why + ')'}")
+        print("  " + ", ".join(f"{c} {caps[c]}" for c in wfgraph.providers.CAPABILITIES))
+        if caps["launch"] == "supported":
+            print("  note: launch support is not probed; an Orca host that cannot carry launch "
+                  "prompts refuses at run time and that task fails with Orca's message")
+        if caps["session_id"] == "supported":
+            print("  note: session_id is an Orca session id for chat launches; a terminal launch "
+                  "returns a handle that `orca agent show` cannot look up")
+    return OK  # a missing CLI is a report, not a failure
+
+
+def _launch_task(launch: dict, env: dict) -> dict:
+    """Run one launch and parse it; raise LaunchError on any failure. Orca's own error text
+    and operation id are kept so a lost reply can be recovered with --retry-launch."""
+    P = wfgraph.providers
+    exe = shutil.which("orca", path=env.get("PATH", ""))
+    if not exe:
+        raise P.LaunchError("orca is not on PATH")
+    try:
+        done = subprocess.run([exe, *launch["cmd"][1:]], env=env, capture_output=True,
+                              timeout=LAUNCH_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        raise P.LaunchError(f"orca did not answer within {LAUNCH_TIMEOUT_SECONDS}s", ambiguous=True)
+    except (OSError, ValueError) as exc:  # ValueError: NUL in an argument; nothing started
+        raise P.LaunchError(f"could not run orca: {exc}")
+    try:
+        out = done.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        raise P.LaunchError("orca output is not valid UTF-8", ambiguous=True)
+    if done.returncode != 0:
+        unreadable = True  # a signal, a crash or an odd reply may follow a dispatch: unknown
+        try:
+            doc = P.load_json(out)
+            detail = P.error_detail(doc)
+            unreadable = not P.clear_refusal(doc)  # only an explicit refusal is definite
+            if done.returncode < 0:
+                unreadable = True  # killed by a signal: no reply can be trusted
+        except ValueError:
+            detail = ''
+        if not detail:
+            tail = "".join(ch for ch in " ".join(done.stderr.decode("utf-8", errors="replace")
+                                                 .split()) if ch.isprintable())[:200]
+            detail = f": {tail}" if tail else ""
+        raise P.LaunchError(f"orca exited with status {done.returncode}{detail}",
+                            ambiguous=unreadable)
+    return P.parse_launch(out)
+
+
+def _orca_installed(env: dict, selector: str | None = None) -> set | None:
+    """Agent ids `orca agent installed --json` lists (it knows custom commands, disabled agents
+    and, with a worktree selector, that workspace's SSH or WSL host), or None when that cannot
+    be read, in which case nothing is refused on its account."""
+    exe = shutil.which("orca", path=env.get("PATH", ""))
+    if not exe:
+        return None
+    cmd = [exe, "agent", "installed"] + (["--worktree", selector] if selector else []) + ["--json"]
+    try:
+        done = subprocess.run(cmd, env=env, capture_output=True, timeout=LAUNCH_TIMEOUT_SECONDS)
+        if done.returncode != 0:
+            return None
+        doc = wfgraph.providers.load_json(done.stdout.decode("utf-8"))
+        if not isinstance(doc, dict) or doc.get("ok") is not True:
+            return None
+        agents = doc["result"]["agents"]
+        if not isinstance(agents, list) or not all(
+                isinstance(a, dict) and isinstance(a.get("id"), str) and a["id"] for a in agents):
+            return None
+        return {a["id"] for a in agents}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return None
+
+
+def _concurrent_pairs(data: dict, launchable: set, selector: dict) -> list[tuple[str, str]]:
+    """Launchable task pairs on the same worktree where neither depends (transitively) on the
+    other: they may run together. Only tasks sharing a selector are compared, and the ancestor
+    walk is iterative, so neither many tasks nor a deep chain blows up."""
+    groups: dict[str, list[str]] = {}
+    for i in sorted(launchable):
+        groups.setdefault(selector[i], []).append(i)
+    groups = {k: v for k, v in groups.items() if len(v) > 1}
+    if not groups:
+        return []
+    deps = {t["id"]: list(t.get("depends_on", [])) for t in data["tasks"]}
+    order: dict[str, int] = {}  # a topological order (Kahn), iterative
+    waiting = {i: len(set(d)) for i, d in deps.items()}
+    users: dict[str, list[str]] = {i: [] for i in deps}
+    for i, ds in deps.items():
+        for d in set(ds):
+            users[d].append(i)
+    queue = sorted(i for i, n in waiting.items() if n == 0)
+    while queue:
+        node = queue.pop()
+        order[node] = len(order)
+        for u in users[node]:
+            waiting[u] -= 1
+            if waiting[u] == 0:
+                queue.append(u)
+
+    def depends_on(b: str, a: str) -> bool:
+        seen, stack = set(), list(deps[b])
+        while stack:
+            node = stack.pop()
+            if node == a:
+                return True
+            if node not in seen and order[node] > order[a]:  # a's descendants only
+                seen.add(node)
+                stack.extend(deps[node])
+        return False
+
+    # In topological order the tasks sharing a worktree are all serial (a chain) exactly
+    # when each depends on the one before it, so only neighbours need checking: O(k) searches
+    # of O(tasks) memory, never a stored ancestor set per task.
+    out = []
+    for ids in groups.values():
+        ranked = sorted(ids, key=order.__getitem__)
+        out += [(a, b) for a, b in zip(ranked, ranked[1:]) if not depends_on(b, a)]
+    return out
+
+
+def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
+                    session: bool = True) -> bool | None:
+    """The manual completion signal: a line 'done' or 'failed' on stdin. None at end of input.
+    After an unknown launch only 'failed' is accepted: nothing proves an agent exists, so it
+    can never count as success. If it did run and finish, mark the task done in the graph
+    file and rerun."""
+    if not ref:
+        where = ""
+    elif session:
+        where = f" (reference {ref}; chats: `orca agent show {ref}`)"
+    else:  # a terminal handle is not an Orca session id, so `agent show` cannot find it
+        where = f" (terminal handle {ref})"
+    what = "may have started" if unsure else "launched"
+    words = ("failed",) if unsure else ("done", "failed")
+    while True:
+        print(f"{tid} {what}{where}. " + (
+            "Check `orca agent list`, then type 'failed' to stop it blocking others (if the "
+            "agent finished, mark the task done in the graph file and rerun):" if unsure else
+            "Type 'done' or 'failed' when it finishes:"), flush=True)
+        line = sys.stdin.readline()
+        if not line:
+            return None
+        if line.strip().lower() in words:
+            return line.strip().lower() == "done"
+
+
+def _run_real(data: dict, args, env: dict) -> int:
+    probe = wfgraph.Scheduler(data, args.concurrency)
+    probe.propagate_blocked()  # tasks behind an already-failed dependency never launch
+    launchable = {i for i, st in probe.status.items() if st == "pending"}
+    # only tasks that will launch are routed: a finished task's fields are never used
+    launches = {t["id"]: _task_launch(t, args.worktree) for t in data["tasks"]
+                if t["id"] in launchable}
+    selector = {i: launches[i]["cmd"][launches[i]["cmd"].index("--worktree") + 1] for i in launches}
+    def sendable(c: str) -> bool:
+        try:
+            c.encode("utf-8")
+        except UnicodeEncodeError:  # an unpaired surrogate cannot be printed or passed on
+            return False
+        return "\0" not in c
+
+    bad = sorted(i for i, ln in launches.items() if not all(sendable(c) for c in ln["cmd"]))
+    if bad:
+        raise Refused("a launch argument contains a NUL byte or an unpaired surrogate, which "
+                      "no process can receive: "
+                      + ", ".join(bad) + "; nothing was launched")
+    shared = [f"{a} and {b} ({selector[a]})"
+              for a, b in (_concurrent_pairs(data, launchable, selector)
+                           if args.concurrency > 1 else [])]
+    if shared:
+        raise Refused("tasks that can run at the same time would share one worktree: "
+                      + "; ".join(shared) + ". Give each its own worktree: use distinct task "
+                      "IDs (21 and issue-21 both map to name:issue-21), drop --worktree, or "
+                      "use --concurrency 1.")
+    if args.apply:
+        if not shutil.which("orca", path=env.get("PATH", "")):
+            raise Refused("'orca' is not on PATH; nothing was launched")
+        missing = set()
+        for sel in sorted({selector[i] for i in launchable}):  # each workspace's own host
+            installed = _orca_installed(env, sel)
+            if installed is not None:
+                missing |= {launches[i]["agent"] for i in launchable
+                            if selector[i] == sel and launches[i]["agent"] not in installed}
+        if missing:
+            raise Refused("orca does not list these agents as installed: "
+                          + ", ".join(sorted(missing)) + "; nothing was launched")
+    planned = 0
+    unsure: set = set()
+    held: dict = {}  # worktree selector -> task whose launch result is unknown
+    sched = wfgraph.Scheduler(data, args.concurrency)
+    stopped = False
+    while not stopped:
+        batch = sched.ready({i for i in launches if selector[i] in held})
+        if not batch:
+            break
+        sessions = {}
+        isession = {}
+        dry = []
+        for tid in batch:
+            sched.start(tid)
+            ln = launches[tid]
+            print("$ " + _visible(" ".join(shlex.quote(c) for c in ln["cmd"])))
+            for note in ln["notes"]:
+                print(f"  note: {note}")
+            planned += 1
+            if not args.apply:
+                dry.append(tid)  # a dry run assumes success, after the whole batch has started
+                continue
+            try:
+                got = _launch_task(ln, env)
+                sessions[tid] = got["reference"]
+                isession[tid] = bool(got["session_id"])
+                if got["prompt"] == "unconfirmed":
+                    print(f"{tid}: warning: orca could not confirm the prompt was delivered; "
+                          "check the agent")
+            except wfgraph.providers.LaunchError as exc:
+                if exc.ambiguous:
+                    # an agent may be running: keep the task's slot and worktree until a person
+                    # says how it ended (check `orca agent list`); never launch it again
+                    print(f"{tid}: launch result unknown: {exc}")
+                    sessions[tid] = None
+                    unsure.add(tid)
+                    held[selector[tid]] = tid  # an agent may still be editing this checkout
+                    sched.held.add(tid)
+                else:
+                    print(f"{tid}: launch failed: {exc}")
+                    print(f"{tid}: {sched.finish(tid, False, retry=False)}")
+        for tid in dry:
+            sched.finish(tid, True)
+        for tid in sorted(sessions):
+            ok = _ask_completion(tid, sessions[tid], tid in unsure, isession.get(tid, True))
+            if ok is None:
+                print("end of input: stopping; launched tasks are left running")
+                stopped = True
+                break
+            print(f"{tid}: {sched.finish(tid, ok, retry=tid not in unsure)}")
+            # `failed` stops the task blocking others, but an unknown launch may still be
+            # running: its worktree stays locked and its slot counted for the rest of the run
+    sched.propagate_blocked()
+    stuck = sorted(i for i in launches if sched.status[i] == "pending" and selector[i] in held)
+    if stuck:
+        print("not launched (worktree held by an unknown launch: "
+              + ", ".join(sorted({f"{selector[i]} by {held[selector[i]]}" for i in stuck}))
+              + "): " + ", ".join(stuck))
+    if not args.apply:
+        print("Dry run: nothing launched. Add --apply to launch (worktrees must exist; "
+              "see aw start).")
+    status = dict(sched.status)
+    blocked = sorted(i for i, st in status.items() if st == "blocked")
+    if blocked:
+        print("blocked (a dependency failed, never started): " + ", ".join(blocked))
+    counts = {k: sum(1 for v in status.values() if v == k) for k in wfgraph.STATUSES}
+    if not args.apply:
+        print(f"plan: {planned} launches in dependency order, {len(blocked)} blocked")
+        return OK
+    print("run: " + ", ".join(f"{n} {k}" for k, n in counts.items() if n))
+    return OK if all(v == "done" for v in status.values()) else CHANGES
+
+
+def cmd_plan(args, env: dict, home: Path) -> int:
+    args.apply, args.mock = False, False
+    return cmd_run(args, env, home)
+
+
 def cmd_run(args, env: dict, home: Path) -> int:
-    if not args.mock:
-        raise Refused("only --mock is implemented: real launches are not built yet")
+    if args.mock and args.apply:
+        raise Refused("--mock and --apply cannot be combined")
     data = _load_workflow(args)
+    if args.concurrency < 1:
+        raise Refused("--concurrency must be at least 1")
+    if not args.mock:
+        if args.fail:
+            raise Refused("--fail only applies to --mock")
+        return _run_real(data, args, env)
     ids = {t["id"] for t in data["tasks"]}
     unknown = sorted(set(args.fail) - ids)
     if unknown:
         raise Refused("--fail names unknown task(s): " + ", ".join(u if u.isprintable() else repr(u) for u in unknown))
-    if args.concurrency < 1:
-        raise Refused("--concurrency must be at least 1")
     result = wfgraph.run_mock(data, args.concurrency, frozenset(args.fail))
     shown = {"pending": "retry"}  # a failed attempt with attempts left goes back to pending
     for n, rnd in enumerate(result["rounds"], 1):
@@ -2407,7 +2749,7 @@ def cmd_workflow(args, env: dict, home: Path) -> int:
         # a name the terminal cannot encode must not crash; only this command, and only when
         # the caller set no policy of its own
         sys.stdout.reconfigure(errors="backslashreplace")
-    return {"validate": cmd_validate, "run": cmd_run}[args.wf_cmd](args, env, home)
+    return {"validate": cmd_validate, "run": cmd_run, "plan": cmd_plan}[args.wf_cmd](args, env, home)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2550,6 +2892,8 @@ def build_parser() -> argparse.ArgumentParser:
                                 "with --after-ci), so a late-registering job cannot be missed")
             p.add_argument("--wait", type=int, default=120, metavar="MINUTES",
                            help="give up waiting for CI after this long (default: 120)")
+    common(sub.add_parser("doctor", help="report each provider CLI and what the adapter can do "
+                                         "with it"), targets=False)
     wf = sub.add_parser("workflow", help="validate and run workflow task graphs (JSON)")
     wfsub = wf.add_subparsers(dest="wf_cmd", required=True)
     p = common(wfsub.add_parser("validate", help="check a workflow file; never runs anything"),
@@ -2558,11 +2902,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-launches", type=int, metavar="N",
                    help=f"cap on planned launches (default: the file's, else "
                         f"{wfgraph.DEFAULT_MAX_LAUNCHES})")
-    p = common(wfsub.add_parser("run", help="execute a workflow in dependency order (only "
-                                            "--mock for now)"), targets=False)
+    p = common(wfsub.add_parser("plan", help="show the launches a run would make; launches "
+                                             "nothing"), targets=False)
+    p.add_argument("file", help="workflow JSON file")
+    p.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, metavar="N")
+    p.add_argument("--max-launches", type=int, metavar="N", help="cap on planned launches")
+    p.add_argument("--worktree", help="orca worktree selector for every task (default: "
+                                      "name:<worktree name of the task ID>)")
+    p.add_argument("--fail", action="append", default=[], help=argparse.SUPPRESS)
+    p = common(wfsub.add_parser("run", help="execute a workflow in dependency order through "
+                                            "orca (dry run without --apply)"), targets=False)
     p.add_argument("file", help="workflow JSON file")
     p.add_argument("--mock", action="store_true",
                    help="use a mock provider: no subprocess, no network, no writes")
+    p.add_argument("--apply", action="store_true",
+                   help="really launch each task with orca (default: dry run)")
+    p.add_argument("--worktree", help="orca worktree selector for every task (default: "
+                                      "name:<worktree name of the task ID>)")
     p.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, metavar="N",
                    help=f"tasks running at once (default: {DEFAULT_CONCURRENCY})")
     p.add_argument("--max-launches", type=int, metavar="N", help="cap on planned launches")
@@ -2604,7 +2960,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         handler = {"check-global": cmd_check_global, "backups": cmd_backups,
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt, "route": cmd_route, "start": cmd_start, "switch": cmd_switch,
+                   "prompt": cmd_prompt, "route": cmd_route, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch,
                    "review": cmd_review, "install-extras": cmd_install_extras,
                    "workflow": cmd_workflow}[args.cmd]
         return handler(args, env, home)
