@@ -27,6 +27,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # the wfgraph package sits next to this file
+sys.dont_write_bytecode = True  # importing the package must not write __pycache__ beside it
 import wfgraph  # noqa: E402
 
 TOOLKIT_VERSION = "1.0.0"
@@ -2349,7 +2350,7 @@ def _load_workflow(args) -> dict:
     path = Path(args.file).expanduser()
     try:
         data = wfgraph.load(path)
-        errors = wfgraph.validate(data, args.max_launches)
+        errors = wfgraph.validate(data, args.max_launches, root=str(Path.cwd()))
     except wfgraph.WorkflowError as exc:
         errors = exc.errors
     if errors:

@@ -2302,6 +2302,48 @@ class WorkflowValidateTests(Base):
         self.assertGreaterEqual(len(errs), 3)
 
 
+    def test_running_is_not_an_initial_status(self):
+        errs = self.errors(wf_data(wf_task("a", status="running"), wf_task("b", status="running")))
+        self.assertEqual(len(errs), 2)
+        self.assertTrue(all("status 'running'" in e for e in errs))
+
+    def test_long_chain_neither_recurses_nor_hides_the_launch_cap(self):
+        chain = [wf_task("t0")] + [wf_task(f"t{i}", [f"t{i - 1}"]) for i in range(1, 1100)]
+        self.assertEqual(self.errors(wf_data(*chain)),
+                         ["planned launches 1100 exceed the cap 10"])
+        self.assertEqual(self.errors(wf_data(*chain, max_launches=1100)), [])
+        looped = [wf_task("t0", ["t1099"])] + chain[1:]
+        self.assertIn("dependency cycle", self.errors(wf_data(*looped, max_launches=1100))[0])
+
+    def test_ownership_ignores_case_and_follows_symlinks(self):
+        (self.tmp / "src").mkdir()
+        (self.tmp / "alias").symlink_to(self.tmp / "src")
+        two = lambda a, b: wf_data(wf_task("a", files=[a]), wf_task("b", files=[b]))
+        self.assertEqual(len(self.errors(two("src/main.py", "SRC/main.py"))), 1)
+        self.assertEqual(self.errors(two("src/main.py", "alias/main.py")), [])  # no root: static
+        errs = wf.wfgraph.validate(two("src/main.py", "alias/main.py"), root=str(self.tmp))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("both own", errs[0])
+        (self.tmp / "out").symlink_to(self.tmp.parent)
+        self.assertEqual(len(wf.wfgraph.validate(wf_data(wf_task("a", files=["out/x.py"])),
+                                                  root=str(self.tmp))), 1)
+
+    def test_control_characters_and_odd_ids_and_versions(self):
+        self.assertEqual(len(self.errors(wf_data(wf_task("a", files=["src/a\x00.py"])))), 1)
+        self.assertEqual(len(self.errors(wf_data(wf_task("a", validation=[["python3", "x\x00"]])))), 1)
+        self.assertEqual(len(self.errors(wf_data(wf_task("a\n")))), 1)
+        for bad in (True, 1.0, "1"):
+            self.assertEqual(len(self.errors(wf_data(wf_task("a"), version=bad))), 1, bad)
+
+    def test_duplicate_json_members_refused(self):
+        p = self.tmp / "dup.json"
+        p.write_text('{"version": 1, "tasks": [{"id": "a", "objective": "x", '
+                     '"files": ["a.py"], "files": []}]}', encoding="utf-8")
+        with self.assertRaises(wf.wfgraph.WorkflowError) as cm:
+            wf.wfgraph.load(p)
+        self.assertIn("duplicate member 'files'", cm.exception.errors[0])
+
+
 class WorkflowSchedulerTests(Base):
     def test_ready_sorted_and_capped(self):
         s = wf.wfgraph.Scheduler(wf_data(*(wf_task(i) for i in "dbca")), cap=3)
@@ -2348,6 +2390,17 @@ class WorkflowCommandTests(Base):
         p = self.tmp / name
         p.write_text(json.dumps(data), encoding="utf-8")
         return str(p)
+
+    def test_run_mock_writes_no_bytecode_next_to_the_toolkit(self):
+        copy = self.tmp / "toolkit"
+        shutil.copytree(wf.TOOLKIT_ROOT / "scripts", copy / "scripts",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        example = wf.TOOLKIT_ROOT / "examples" / "workflow.example.json"
+        r = subprocess.run([sys.executable, str(copy / "scripts" / "workflow.py"), "workflow",
+                            "run", str(example), "--mock", "--home", str(self.home)],
+                           capture_output=True, text=True, cwd=str(self.tmp))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(list(copy.rglob("__pycache__")), [])
 
     def test_validate_ok_and_refused(self):
         code, out = self.cli("workflow", "validate", self.write(wf_data(wf_task("a"))))

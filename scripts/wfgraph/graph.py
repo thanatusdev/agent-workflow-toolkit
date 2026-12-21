@@ -6,11 +6,14 @@ Task fields (unknown keys are errors, so later versions can add fields safely):
   files [path] (owned: no other task may own the same path), docs [path] (read only),
   outputs [path], acceptance [str], validation [[argv, ...]] (allowlisted, no shell),
   budget {max_minutes, max_tokens}, retry {max_attempts}, status.
-Validation collects every problem; it never executes anything.
+Initial status can be pending, done, failed or blocked: `running` is runtime state only.
+Validation collects every problem; it never executes anything. Owned paths are compared
+case-insensitively, and with `root` also after resolving symlinks.
 """
 from __future__ import annotations
 
 import json
+import os
 import posixpath
 import re
 from pathlib import Path
@@ -19,11 +22,12 @@ SCHEMA_VERSION = 1
 PROVIDERS = ("claude", "codex", "antigravity", "gemini")
 ROLES = ("planner", "implementer", "reviewer", "docs")
 STATUSES = ("pending", "running", "done", "failed", "blocked")
+INITIAL_STATUSES = tuple(x for x in STATUSES if x != "running")  # running is runtime state
 EFFORTS = ("low", "medium", "high")
 # Executables a validation command may start. Matched on argv[0] exactly (no path, no shell).
 ALLOWED_COMMANDS = ("python3", "pytest", "make", "npm", "ruff", "mypy", "cargo", "go", "node")
 DEFAULT_MAX_LAUNCHES = 10
-ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # used with fullmatch: `$` accepts "a\n"
 TASK_KEYS = {"id", "objective", "role", "provider", "model", "effort", "depends_on", "files",
              "docs", "outputs", "acceptance", "validation", "budget", "retry", "status"}
 TOP_KEYS = {"version", "name", "max_launches", "tasks"}
@@ -38,13 +42,21 @@ class WorkflowError(Exception):
         self.errors = errors
 
 
+def _no_duplicates(pairs: list) -> dict:
+    keys = [k for k, _ in pairs]
+    dup = sorted({k for k in keys if keys.count(k) > 1})
+    if dup:
+        raise ValueError(f"duplicate member {dup[0]!r}; each key may appear once per object")
+    return dict(pairs)
+
+
 def load(path: Path) -> dict:
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise WorkflowError([f"cannot read {path}: {exc}"])
     try:
-        data = json.loads(text)
+        data = json.loads(text, object_pairs_hook=_no_duplicates)
     except ValueError as exc:
         raise WorkflowError([f"{path} is not valid JSON: {exc}"])
     return data
@@ -58,8 +70,22 @@ def _strs(v) -> bool:
     return isinstance(v, list) and all(isinstance(x, str) and x for x in v)
 
 
-def _norm(p: str) -> str:
-    return posixpath.normpath(p.replace("\\", "/")).strip("/")
+def _clean(s: str) -> bool:
+    """No NUL or other control characters: such a string cannot name a file or an argument."""
+    return all(c.isprintable() for c in s)
+
+
+def _norm(p: str, root: str | None = None) -> str:
+    """Case-folded repo-relative path; with `root`, symlinks are resolved first."""
+    n = posixpath.normpath(p.replace("\\", "/")).strip("/")
+    if root is not None:
+        real_root = os.path.realpath(root)
+        real = os.path.realpath(os.path.join(real_root, n))
+        if real == real_root or real.startswith(real_root + os.sep):
+            n = os.path.relpath(real, real_root).replace(os.sep, "/")
+        else:
+            n = "../" + n  # resolves outside the repo: _check_task refuses it
+    return n.casefold()
 
 
 def _overlaps(a: str, b: str) -> bool:
@@ -80,12 +106,12 @@ def planned_launches(data: dict) -> int:
     return sum(task_attempts(t) for t in tasks if isinstance(t, dict))
 
 
-def _check_task(t: dict, where: str, errors: list[str]) -> None:
+def _check_task(t: dict, where: str, errors: list[str], root: str | None = None) -> None:
     for key in sorted(set(t) - TASK_KEYS):
         errors.append(f"{where}: unknown field {key!r}")
     if not isinstance(t.get("objective"), str) or not t["objective"].strip():
         errors.append(f"{where}: objective must be a non-empty string")
-    for key, allowed in (("role", ROLES), ("effort", EFFORTS), ("status", STATUSES)):
+    for key, allowed in (("role", ROLES), ("effort", EFFORTS), ("status", INITIAL_STATUSES)):
         if key in t and t[key] not in allowed:
             errors.append(f"{where}: {key} {t[key]!r} is not one of {', '.join(allowed)}"
                           if key != "role" else f"{where}: unknown role {t[key]!r} "
@@ -100,8 +126,10 @@ def _check_task(t: dict, where: str, errors: list[str]) -> None:
             errors.append(f"{where}: {key} must be a list of non-empty strings")
     for key in ("files", "docs", "outputs"):
         for p in t.get(key, []) if _strs(t.get(key, [])) else []:
-            n = _norm(p)
-            if p.startswith("/") or n == ".." or n.startswith("../") or n in ("", "."):
+            n = _norm(p, root)
+            if not _clean(p):
+                errors.append(f"{where}: {key} path {p!r} has control characters")
+            elif p.startswith("/") or n == ".." or n.startswith("../") or n in ("", "."):
                 errors.append(f"{where}: {key} path {p!r} must be relative and inside the repo")
     if "validation" in t:
         cmds = t["validation"]
@@ -112,6 +140,8 @@ def _check_task(t: dict, where: str, errors: list[str]) -> None:
                 if not _strs(argv) or not argv:
                     errors.append(f"{where}: validation[{i}] must be an argv list of strings "
                                   f"(no shell strings)")
+                elif not all(_clean(a) for a in argv):
+                    errors.append(f"{where}: validation[{i}] has control characters")
                 elif argv[0] not in ALLOWED_COMMANDS:
                     errors.append(f"{where}: validation command {argv[0]!r} is outside the "
                                   f"allowlist ({', '.join(ALLOWED_COMMANDS)})")
@@ -129,41 +159,38 @@ def _check_task(t: dict, where: str, errors: list[str]) -> None:
 
 
 def _find_cycle(deps: dict[str, list[str]]) -> list[str] | None:
-    state: dict[str, int] = {}  # 1 = on the stack, 2 = finished
-    stack: list[str] = []
-
-    def visit(node: str) -> list[str] | None:
-        state[node] = 1
-        stack.append(node)
-        for nxt in sorted(deps.get(node, [])):
-            if nxt not in deps:
-                continue
-            if state.get(nxt) == 1:
-                return stack[stack.index(nxt):] + [nxt]
-            if nxt not in state:
-                found = visit(nxt)
-                if found:
-                    return found
-        stack.pop()
-        state[node] = 2
-        return None
-
-    for node in sorted(deps):
-        if node not in state:
-            found = visit(node)
-            if found:
-                return found
+    """Depth-first search with an explicit stack (a long chain must not hit the recursion limit)."""
+    state: dict[str, int] = {}  # 1 = on the path, 2 = finished
+    for root in sorted(deps):
+        if root in state:
+            continue
+        path = [root]
+        state[root] = 1
+        todo = [iter(sorted(n for n in deps[root] if n in deps))]
+        while todo:
+            nxt = next(todo[-1], None)
+            if nxt is None:
+                state[path.pop()] = 2
+                todo.pop()
+            elif state.get(nxt) == 1:
+                return path[path.index(nxt):] + [nxt]
+            elif nxt not in state:
+                state[nxt] = 1
+                path.append(nxt)
+                todo.append(iter(sorted(n for n in deps[nxt] if n in deps)))
     return None
 
 
-def validate(data, max_launches: int | None = None) -> list[str]:
-    """Return every problem found (empty list = valid). `max_launches` overrides the file's."""
+def validate(data, max_launches: int | None = None, root: str | None = None) -> list[str]:
+    """Return every problem found (empty list = valid). `max_launches` overrides the file's;
+    `root` (the repo directory) makes the file-ownership check follow symlinks."""
     errors: list[str] = []
     if not isinstance(data, dict):
         return ["workflow must be a JSON object"]
     for key in sorted(set(data) - TOP_KEYS):
         errors.append(f"unknown top-level field {key!r}")
-    if data.get("version") != SCHEMA_VERSION:
+    version = data.get("version")
+    if not (_int(version) and version == SCHEMA_VERSION):
         errors.append(f"version must be {SCHEMA_VERSION}, got {data.get('version')!r}")
     if "name" in data and not isinstance(data["name"], str):
         errors.append("name must be a string")
@@ -184,7 +211,7 @@ def validate(data, max_launches: int | None = None) -> list[str]:
             errors.append(f"tasks[{i}] must be an object")
             continue
         tid = t.get("id")
-        if not isinstance(tid, str) or not ID_RE.match(tid):
+        if not isinstance(tid, str) or not ID_RE.fullmatch(tid):
             errors.append(f"tasks[{i}]: id must match {ID_RE.pattern}, got {tid!r}")
             where = f"tasks[{i}]"
         else:
@@ -194,7 +221,7 @@ def validate(data, max_launches: int | None = None) -> list[str]:
             seen.add(tid)
             if _strs(t.get("depends_on", [])):
                 deps.setdefault(tid, list(t.get("depends_on", [])))
-        _check_task(t, where, errors)
+        _check_task(t, where, errors, root)
 
     for tid in sorted(deps):
         for d in deps[tid]:
@@ -209,7 +236,7 @@ def validate(data, max_launches: int | None = None) -> list[str]:
     owners: list[tuple[str, str, str]] = []  # (normalized path, task id, as written)
     for t in tasks:
         if isinstance(t, dict) and isinstance(t.get("id"), str) and _strs(t.get("files", [])):
-            owners += [(_norm(p), t["id"], p) for p in t.get("files", [])]
+            owners += [(_norm(p, root), t["id"], p) for p in t.get("files", []) if _clean(p)]
     reported: set[tuple[str, str]] = set()
     for i, (pa, ta, wa) in enumerate(owners):
         for pb, tb, wb in owners[i + 1:]:
