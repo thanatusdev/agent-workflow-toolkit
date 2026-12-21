@@ -170,5 +170,84 @@ class GatedReviewTests(ReviewCmdBase):
         self.assertFalse(self.log.exists())
 
 
+class ReviewFixTests(ReviewCmdBase):
+    def test_approval_does_not_cover_later_commits(self):
+        self.record("--apply", findings=[])
+        self.commit("later")
+        code, out = self.cli("review-gate", "42")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("Review decision: review", out)
+        self.assertIn("delta", out)
+
+    def test_late_commit_after_the_last_round_is_blocked(self):
+        for _ in range(3):
+            self.record("--apply", findings=[])
+            self.commit("c")
+        code, out = self.cli("review-gate", "42")
+        self.assertIn("Review decision: blocked", out)
+        self.assertEqual(code, wf.CHANGES)
+
+    def test_gated_launch_uses_this_checkout_and_refuses_another_worktree(self):
+        self.record("--apply", findings=[FINDING])
+        self.record("--apply", "--resolve", "F-001=abc")
+        self.commit("fix")
+        self.assertEqual(self.cli("review", "42", "codex")[0], wf.OK)
+        args = self.log.read_text().split("\n--\n")[:-1]
+        self.assertEqual(args[args.index("--worktree") + 1], f"path:{self.root}")
+        code, out = self.cli("review", "42", "codex", "--worktree", "name:other")
+        self.assertEqual(code, wf.REFUSED)
+
+    def test_damaged_state_never_launches(self):
+        self.record("--apply", findings=[FINDING])
+        self.state_file().write_text("{broken")
+        self.log.unlink(missing_ok=True)
+        code, out = self.cli("review", "42", "codex")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertFalse(self.log.exists())
+
+    def test_first_review_can_be_gated_before_any_state_exists(self):
+        code, out = self.cli("review", "42", "codex", "--base", self.base, "--check", "check-ok")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("First review", self.prompt())
+        self.assertFalse(self.state_file().exists())
+        code, out = self.cli("review", "43", "codex", "--base", self.base, "--check", "check-bad")
+        self.assertEqual(code, wf.REFUSED)
+
+    def test_misspelled_findings_document_refused(self):
+        for doc in ({"finding": [FINDING]}, {"findings": [], "extra": 1}, {"findings": "x"}):
+            self.findings.write_text(json.dumps(doc))
+            code, out = self.cli("review-record", "42", "--base", self.base,
+                                 "--findings", str(self.findings), "--apply")
+            self.assertEqual(code, wf.REFUSED, doc)
+        self.assertFalse(self.state_file().exists())
+
+    def test_dry_run_runs_no_check(self):
+        marker = self.tmp / "marker"
+        exe = self.bin / "check-touch"
+        exe.write_text(f"#!/bin/sh\ntouch {marker}\n")
+        exe.chmod(0o755)
+        code, out = self.cli("review", "42", "codex", "--base", self.base, "--check",
+                             "check-touch", "--dry-run")
+        self.assertEqual(code, wf.OK, out)
+        self.assertFalse(marker.exists())
+        self.assertIn("would run check", out)
+
+    def test_abbreviated_sha_and_a_repeated_report_cost_nothing_extra(self):
+        short = wf.git(self.root, "rev-parse", "--short", "HEAD")
+        self.assertEqual(self.record("--apply", "--sha", short, findings=[FINDING])[0], wf.CHANGES)
+        code, out = self.record("--apply", findings=[FINDING])  # the same commit again
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("already recorded", out)
+        self.assertEqual(json.loads(self.state_file().read_text())["review"]["round"], 1)
+
+    def test_updating_state_makes_a_backup(self):
+        self.record("--apply", findings=[FINDING])
+        code, out = self.record("--apply", "--resolve", "F-001=abc")
+        self.assertIn("Backup id:", out)
+        backups = list((Path(self.env["AGENT_WORKFLOW_STATE_DIR"]) / "backups").iterdir())
+        self.assertTrue(backups)
+        self.assertEqual(oct(self.state_file().stat().st_mode & 0o777), "0o600")
+
+
 if __name__ == "__main__":
     unittest.main()

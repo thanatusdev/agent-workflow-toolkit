@@ -1997,33 +1997,47 @@ def _review_state(args, home: Path, env: dict, top: Path):
 
 
 def _gate(args, home: Path, env: dict) -> tuple:
-    """Run the checks and ask the state machine. Returns (decision text, exit code, note or
-    None); the note is set only when a reviewer should be launched."""
+    """Run the checks and ask the state machine, in the current checkout. Returns (decision,
+    exit code, note or None, head); the note is set only when a reviewer should be launched."""
     top = Path(git_toplevel(Path.cwd()) or "")
     if not top.is_dir():
         raise Refused("not inside a git repository")
     _, state, notes, head = _review_state(args, home, env, top)
     for n in notes:
         print(f"Note: {n}")
-    results = _run_checks(args.check, top, env)
-    for cmd, ok, tail in results:
-        print(f"check {'passed' if ok else 'FAILED'}: {cmd}")
-        if not ok and tail:
-            print("  " + tail.replace("\n", "\n  "))
-    d = state.review.decide(gates_passed=all(ok for _, ok, _ in results))
+    if getattr(args, "dry_run", False):  # a dry run never executes anything
+        results = [(c, True, "") for c in args.check]
+        for c in args.check:
+            print(f"dry run: would run check {c}")
+    else:
+        results = _run_checks(args.check, top, env)
+        for cmd, ok, tail in results:
+            print(f"check {'passed' if ok else 'FAILED'}: {cmd}")
+            if not ok and tail:
+                print("  " + tail.replace("\n", "\n  "))
+    rev = state.review
+    d = rev.decide(gates_passed=all(ok for _, ok, _ in results))
+    if d.action == "approved" and rev.round > 0 and rev.last_sha != head:
+        # An approval covers the commit that was reviewed, not what came after it.
+        if rev.round >= rev.policy["max_rounds"]:
+            d = wfreview.Decision("blocked", "commits after the last reviewed one and no review "
+                                  "rounds left: human decision")
+        else:
+            d = wfreview.Decision("review", "commits after the last reviewed one: review the "
+                                  "delta")
     print(f"Review decision: {d.action}: {d.reason}")
     if d.action == "review" and state.lookup(wfreview.request_key(state, head)):
         print(f"A reviewer already ran on this exact request (commit {head[:9]}); "
               "nothing to launch.")
-        return d, CHANGES, None
+        return d, CHANGES, None, head
     note = wfreview.launch_note(state, head, [c for c, ok, _ in results if ok]) \
         if d.action == "review" else None
-    return d, GATE_EXIT[d.action], note
+    return d, GATE_EXIT[d.action], note, head
 
 
 def cmd_review_gate(args, env: dict, home: Path) -> int:
     """Read-only: run the checks, report whether a reviewer should be called and with what."""
-    d, rc, note = _gate(args, home, env)
+    d, rc, note, _ = _gate(args, home, env)
     if note:
         print("Launch note:\n" + note)
     return rc
@@ -2039,8 +2053,10 @@ def _read_findings(path: str) -> dict:
         raise Refused(f"cannot read {path}: {exc}")
     if isinstance(data, list):
         data = {"findings": data}
-    if not isinstance(data, dict) or not isinstance(data.get("findings", []), list):
-        raise Refused(f"{path} must be a JSON list of findings or {{findings, verdicts}}")
+    if (not isinstance(data, dict) or not isinstance(data.get("findings"), list)
+            or set(data) - {"findings", "verdicts"}):
+        raise Refused(f"{path} must be a JSON list of findings or an object with a findings "
+                      "list and optionally verdicts, and no other keys")
     return data
 
 
@@ -2060,7 +2076,11 @@ def cmd_review_record(args, env: dict, home: Path) -> int:
     if not top.is_dir():
         raise Refused("not inside a git repository")
     store, state, notes, head = _review_state(args, home, env, top)
-    sha = args.sha or head
+    sha = head
+    if args.sha:
+        sha = git(top, "rev-parse", "--verify", f"{args.sha}^{{commit}}")
+        if not sha:
+            raise Refused(f"cannot resolve --sha {args.sha!r}")
     for n in notes:
         print(f"Note: {n}")
     data = _read_findings(args.findings) if args.findings else None
@@ -2071,6 +2091,9 @@ def cmd_review_record(args, env: dict, home: Path) -> int:
     rev = state.review
     try:
         if data is not None:
+            if state.lookup(wfreview.request_key(state, sha)):
+                raise Refused(f"a round for commit {sha[:9]} is already recorded; "
+                              "recording it again would spend another round")
             out = rev.report(data.get("findings", []), sha=sha, verdicts=data.get("verdicts"))
             print(f"Round {rev.round}: " + ", ".join(f"{len(v)} {k}" for k, v in out.items() if v)
                   if any(out.values()) else f"Round {rev.round}: no findings")
@@ -2092,35 +2115,44 @@ def cmd_review_record(args, env: dict, home: Path) -> int:
         print("\nDry run: nothing written. Rerun with --apply to record this.")
         return GATE_EXIT[d.action]
     try:
-        store.save(state)
+        new = store.prepare(state)
     except wfreview.ReviewError as exc:
         raise Refused(str(exc))
-    print(f"Saved {store.path}")
+    old = store.path.read_bytes() if store.path.exists() else None
+    bdir = write_with_backup([{"name": "review", "path": store.path, "old": old, "new": new,
+                               "mode": 0o600}], home, env, "review-record")
+    print(f"Saved {store.path}\nBackup id: {bdir.name}")
     return GATE_EXIT[d.action]
 
 
 def _task_has_review_state(args, home: Path, env: dict) -> bool:
     try:
-        return wfreview.Store(state_dir(home, env), args.task_id).peek() is not None
+        store = wfreview.Store(state_dir(home, env), args.task_id)
     except wfreview.ReviewError:
-        return False  # an unusable id or state: aw review keeps behaving as it always did
+        return False  # not a usable id: aw review keeps behaving as it always did
+    try:
+        return store.peek() is not None
+    except wfreview.ReviewError as exc:  # a damaged state must never be skipped over
+        raise Refused(str(exc))
 
 
 def cmd_review(args, env: dict, home: Path) -> int:
-    gate_note = ""
-    if _task_has_review_state(args, home, env):  # a task with review state is gated
-        d, rc, note = _gate(args, home, env)
+    gate_note, gate_head = "", None
+    # A task with review state, or one asked to start under the gate (--base or --check), is
+    # gated. Checks and the diff come from this checkout, so the reviewer must launch in it.
+    if _task_has_review_state(args, home, env) or args.base or args.check:
+        if args.worktree:
+            raise Refused("a gated review runs in the current worktree; omit --worktree")
+        d, rc, note, gate_head = _gate(args, home, env)
         if note is None:
             print("No reviewer launched.")
             return rc
         gate_note = "\n" + note
-    elif args.check:
-        raise Refused("--check needs review state: record a round first with "
-                      "aw review-record, or start with aw review-gate")
-    return _cmd_review(args, env, gate_note)
+        args.worktree = f"path:{git_toplevel(Path.cwd())}"
+    return _cmd_review(args, env, gate_note, gate_head)
 
 
-def _cmd_review(args, env: dict, gate_note: str) -> int:
+def _cmd_review(args, env: dict, gate_note: str, gate_head: str | None) -> int:
     if not args.after_ci:
         if args.pr or args.require:
             raise Refused("--pr and --require only apply with --after-ci")
@@ -2135,6 +2167,9 @@ def _cmd_review(args, env: dict, gate_note: str) -> int:
         sha = "<PR head commit>"
     else:
         sha = wait_for_ci(env, args.pr, args.wait * 60, args.require)
+        if gate_head and sha != gate_head:
+            raise Refused(f"the pull request head {sha[:9]} is not the commit the review gate "
+                          f"checked ({gate_head[:9]}); check out the PR head and rerun")
     note = (REVIEW_NOTE + f"\nCI passed on commit {sha}. Review that commit: check it out and "
             "confirm `git rev-parse HEAD` equals it before reading the diff." + gate_note)
     return _relaunch(args, env, "reviewer", note)
@@ -2733,7 +2768,12 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--check", action="append", default=[], metavar="CMD",
                            help="a deterministic check to run first (repeatable); a failure "
                                 "launches no reviewer. Only for a task with review state")
-            p.set_defaults(base=None, scope=None, complexity="medium")
+            p.add_argument("--base", metavar="REF", help="gate the review (needs --check or "
+                           "review state): the commit the task started from")
+            p.add_argument("--scope", help="gate: acceptance criteria and task scope")
+            p.add_argument("--complexity", default="medium",
+                           choices=sorted(wfreview.DEFAULT_POLICY),
+                           help="gate: round limits for a new review (default: medium)")
     def review_args(p):
         p.add_argument("task_id")
         p.add_argument("--home", help=argparse.SUPPRESS)
