@@ -2364,7 +2364,7 @@ class WorkflowValidateTests(Base):
         self.assertEqual(len(v(two("src", "other/link"))), 1)
         with mock.patch.object(wf.wfgraph.graph, "MAX_WALK", 3):  # scan stops early: refuse
             errs = v(two("src", "other/link"))
-        self.assertTrue(any("holds more than 3 entries" in e for e in errs), errs)
+        self.assertTrue(any("cannot be scanned in full" in e for e in errs), errs)
         (repo / "target").write_text("t")
         (repo / "src" / "link").symlink_to("../target")
         errs = v(two("src", "src/link"))
@@ -2374,6 +2374,45 @@ class WorkflowValidateTests(Base):
         (repo / "esc").symlink_to(self.tmp / "outside")
         with mock.patch("os.walk", side_effect=AssertionError("walked an outside path")):
             self.assertTrue(v(wf_data(wf_task("a", files=["esc"]))))
+
+    def test_ownership_scan_unreadable_dirs_spellings_loops_and_name_cap(self):
+        repo = self.tmp / "repo"
+        (repo / "src" / "closed").mkdir(parents=True)
+        (repo / "src" / "closed" / "file").write_text("x")
+        (repo / "dst").mkdir()
+        os.link(repo / "src" / "closed" / "file", repo / "dst" / "hard")
+        two = lambda a, b: wf_data(wf_task("a", files=[a]), wf_task("b", files=[b]))
+        v = lambda d: wf.wfgraph.validate(d, root=str(repo))
+        os.chmod(repo / "src" / "closed", 0o111)  # searchable, not readable
+        try:
+            if os.access(repo / "src" / "closed", os.R_OK):
+                self.skipTest("running as a user that ignores permissions")
+            errs = v(two("src", "dst/hard"))
+            self.assertTrue(any("cannot be scanned in full" in e for e in errs), errs)
+        finally:
+            os.chmod(repo / "src" / "closed", 0o755)
+        (repo / "target").mkdir()
+        (repo / "src" / "link").symlink_to("../target")
+        for spelling in ("src/link/", "src/link/.", "src/./link"):
+            self.assertEqual(len(v(two("src", spelling))), 1, spelling)
+        (self.tmp / "outside").mkdir()
+        (repo / "exit").symlink_to(self.tmp / "outside")
+        (repo / "target" / "t").write_text("t")
+        (self.tmp / "outside" / "back").symlink_to(repo / "target" / "t")
+        self.assertEqual(wf.wfgraph.graph._file_ids("exit/back", str(repo)), (frozenset(), False))
+        (repo / "many").mkdir()
+        (repo / "many" / "one").write_text("1")
+        for i in range(5):
+            os.link(repo / "many" / "one", repo / "many" / f"n{i}")
+        with mock.patch.object(wf.wfgraph.graph, "MAX_WALK", 3):
+            self.assertTrue(wf.wfgraph.graph._file_ids("many", str(repo))[1])
+
+    def test_many_unique_keys_do_not_take_quadratic_time(self):
+        f = self.tmp / "keys.json"
+        f.write_text("{" + ",".join(f'"k{i}": 1' for i in range(100000)) + "}")
+        start = time.monotonic()
+        wf.wfgraph.load(f)
+        self.assertLess(time.monotonic() - start, 3)
 
     def test_backslash_in_a_path_is_refused_not_rewritten(self):
         errs = self.errors(wf_data(wf_task("a", files=["src\\x.py"])))

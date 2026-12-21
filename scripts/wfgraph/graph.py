@@ -46,10 +46,11 @@ class WorkflowError(Exception):
 
 
 def _no_duplicates(pairs: list) -> dict:
-    keys = [k for k, _ in pairs]
-    dup = sorted({k for k in keys if keys.count(k) > 1})
-    if dup:
-        raise ValueError(f"duplicate member {dup[0]!r}; each key may appear once per object")
+    seen: set = set()
+    for k, _ in pairs:
+        if k in seen:
+            raise ValueError(f"duplicate member {k!r}; each key may appear once per object")
+        seen.add(k)
     return dict(pairs)
 
 
@@ -116,38 +117,54 @@ MAX_WALK = 20000
 
 
 def _file_ids(p: str, root: str | None) -> tuple[frozenset, bool]:
-    """Identities (device, inode) of the entries an owned path claims, and whether the scan hit
-    MAX_WALK (the caller must refuse then: an unfinished scan could miss a shared file).
+    """Identities (device, inode) of the entries an owned path claims, and whether the scan was
+    incomplete (cap reached or an unreadable directory): the caller must refuse then, because
+    an unfinished scan could miss a shared file.
     The entry itself counts, even a symlink (by its own inode), plus its target file, plus
-    every file and symlink under it when it is a directory. A path outside `root` scans nothing.
-    Needs `root`; without it the result is empty."""
+    every file and symlink under it when it is a directory. A path whose entry or target is
+    outside `root` scans nothing. Needs `root`; without it the result is empty."""
     if root is None:
         return frozenset(), False
     real_root = os.path.realpath(root)
-    parent = os.path.realpath(os.path.join(real_root, os.path.dirname(p).lstrip("/")))
-    top = os.path.realpath(os.path.join(real_root, p.lstrip("/")))
-    if not (top == real_root or top.startswith(real_root + os.sep)):
+    inside = lambda q: q == real_root or q.startswith(real_root + os.sep)
+    # `a/b/`, `a/./b` and `a/b/.` all name the entry `b`; `..` stays (it follows symlinks)
+    parts = [c for c in p.split("/") if c not in ("", ".")]
+    rel = "/".join(parts)
+    parent = os.path.realpath(os.path.join(real_root, "/".join(parts[:-1])))
+    top = os.path.realpath(os.path.join(real_root, rel))
+    if not parts or not inside(top) or not inside(parent):
         return frozenset(), False
     ids: set = set()
+    partial = False
 
     def add(path: str, follow: bool) -> None:
         st = os.stat(path) if follow else os.lstat(path)
         if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
             ids.add((st.st_dev, st.st_ino))
 
+    def unreadable(_exc) -> None:
+        nonlocal partial
+        partial = True
+
     try:
-        add(os.path.join(parent, os.path.basename(p)), follow=False)  # the entry, as named
+        if parts[-1] != "..":
+            add(os.path.join(parent, parts[-1]), follow=False)  # the entry, as named
         if os.path.isdir(top):
-            for dirpath, dirs, names in os.walk(top):  # symlinks are listed, not followed
+            visited = 0
+            for dirpath, dirs, names in os.walk(top, onerror=unreadable):  # symlinks are listed
                 for name in names + [d for d in dirs if os.path.islink(os.path.join(dirpath, d))]:
-                    add(os.path.join(dirpath, name), follow=False)
-                if len(ids) >= MAX_WALK:
+                    try:
+                        add(os.path.join(dirpath, name), follow=False)
+                    except OSError:
+                        partial = True
+                visited += len(names) + len(dirs)
+                if visited > MAX_WALK:  # bounds the work, not just the distinct inodes
                     return frozenset(ids), True
         else:
             add(top, follow=True)
     except (OSError, ValueError):
         pass
-    return frozenset(ids), False
+    return frozenset(ids), partial
 
 
 def _overlaps(a: str, b: str) -> bool:
@@ -322,8 +339,8 @@ def validate(data, max_launches: int | None = None, root: str | None = None) -> 
                 if _clean(p) and "\\" not in p:
                     ids, partial = _file_ids(p, root)
                     if partial:
-                        errors.append(f"task {t['id']}: files path {p!r} holds more than "
-                                      f"{MAX_WALK} entries; own a narrower path")
+                        errors.append(f"task {t['id']}: files path {p!r} cannot be scanned in full "
+                                      f"(over {MAX_WALK} entries or unreadable); own a narrower path")
                     owners.append((_norm(p, root), t["id"], p, ids))
     reported: set[tuple[str, str]] = set()
     for i, (pa, ta, wa, ia) in enumerate(owners):
