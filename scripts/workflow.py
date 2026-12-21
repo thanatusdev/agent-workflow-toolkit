@@ -1626,7 +1626,8 @@ REVIEW_NOTE = ("\n<base> is the Base recorded in TASK.md or the latest handoff; 
                "`git merge-base HEAD <the branch it started from>`.")
 
 
-def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca") -> int:
+def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
+              supervised: bool = False) -> int:
     print("$ " + " ".join(shlex.quote(c) for c in cmd))
     if dry_run:
         print("Dry run: nothing launched.")
@@ -1637,7 +1638,9 @@ def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca") 
                       "is, or use --dry-run")
     try:
         rc = subprocess.run([exe, *cmd[1:]], env=env).returncode
-    except (OSError, ValueError) as exc:  # a wrapper that cannot start: nothing was launched
+    except (OSError, ValueError) as exc:
+        if not supervised:  # the shortcut launches keep their earlier behaviour
+            raise
         raise Refused(f"could not run {exe_name}: {exc}; nothing was launched")
     if rc != 0:
         print(f"orca exited with status {rc}")
@@ -1862,7 +1865,8 @@ def _run_worker(selector: str, agent: str, model: str | None, effort: str | None
     try:
         # Orca exports ORCA_CLI_COMMAND in sessions it starts; its guides say to use that
         # executable and never fall back to another. Only the supervised launch does so.
-        return _run_orca(cmd, env, False, env.get("ORCA_CLI_COMMAND") or "orca")
+        return _run_orca(cmd, env, False, env.get("ORCA_CLI_COMMAND") or "orca",
+                         supervised=True)
     finally:
         _unlink_quietly(path)
 

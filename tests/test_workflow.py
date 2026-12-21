@@ -1199,12 +1199,16 @@ class OrcaShortcutTests(Base):
 
     def test_review_uses_orca_cli_command_when_orca_is_not_on_path(self):
         alt = self.tmp / "alt-orca"
-        (self.bin / "orca").rename(alt)
+        shutil.copy(self.bin / "orca", alt)
+        (self.bin / "orca").rename(self.tmp / "orca-hidden")
         env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1", "ORCA_CLI_COMMAND": str(alt)}
         self.assertEqual(self.cli("review", "t3", "codex", env=env)[0], wf.OK)
         self.assertEqual(self.orca_args()[:2], ["orchestration", "worker-start"])
-        missing = {**env, "ORCA_CLI_COMMAND": str(self.tmp / "nope")}  # never falls back to orca
+        (self.tmp / "orca-hidden").rename(self.bin / "orca")  # orca is on PATH again
+        self.log.unlink()
+        missing = {**env, "ORCA_CLI_COMMAND": str(self.tmp / "nope")}
         self.assertEqual(self.cli("review", "t3", "codex", env=missing)[0], wf.REFUSED)
+        self.assertFalse(self.log.exists())  # never falls back to the orca on PATH
 
     def test_a_stale_orca_cli_command_is_ignored_outside_a_supervised_review(self):
         env = {**self.env, "ORCA_CLI_COMMAND": str(self.tmp / "missing-wrapper")}
@@ -1227,6 +1231,12 @@ class OrcaShortcutTests(Base):
         self.assertEqual(code, wf.REFUSED, out)
         self.assertEqual(len(made), 1)
         self.assertFalse(Path(made[0]).exists())  # the spec is removed
+
+    def test_an_unstartable_orca_outside_a_session_keeps_its_earlier_failure(self):
+        bad = self.bin / "orca"
+        bad.write_text("#!/nonexistent/interpreter\n")
+        with self.assertRaises(FileNotFoundError):  # not turned into a refusal
+            self.cli("review", "t3", "codex")
 
     def test_review_outside_an_orca_session_and_other_roles_are_unchanged(self):
         env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1"}
