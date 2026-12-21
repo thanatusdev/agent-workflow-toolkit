@@ -3160,3 +3160,28 @@ class ProviderAdapterTests(Base):
         out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "done\n")[1]
         self.assertIn("terminal handle term-4", out)
         self.assertNotIn("other-chat", out)
+
+    # --- regression tests for the eleventh Codex review
+
+    def test_launch_display_escapes_control_characters(self):
+        path = self.write(wf_data(wf_task("a", provider="codex", objective="x\x1b[2Jy\rz")))
+        for cmd in (("plan",), ("run",)):
+            out = self.cli("workflow", cmd[0], path)[1]
+            self.assertNotIn("\x1b", out)
+            self.assertNotIn("\r", out)
+            self.assertIn("\\x1b[2J", out)
+
+    def test_doctor_and_routing_share_one_effort_table(self):
+        import wfgraph.providers as P
+        self.assertIs(wf.EFFORT_FLAG_AGENTS, P.EFFORT_PROVIDERS)
+
+    def test_malformed_prompt_outcome_is_an_unknown_launch(self):
+        for bad in ("7", "null", '""', '["x"]'):
+            self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "terminal", "handle": "t-1"}, '
+                                  '"prompt": {"outcome": ' + bad + '}}}')
+            path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
+            code, out = self.run_apply(path, "done\ndone\n")
+            self.assertEqual(code, 1, bad)
+            self.assertIn("no usable outcome", out)
+            self.assertEqual(len(self.launches()), 1, bad)
+            self.log.unlink()

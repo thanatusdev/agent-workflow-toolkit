@@ -129,6 +129,11 @@ def parse_launch(stdout: str) -> dict:
     reference = session or handle
     prompt = result.get("prompt")
     state = prompt.get("outcome") if isinstance(prompt, dict) else None
+    if isinstance(prompt, dict) and "outcome" in prompt and not (isinstance(state, str) and state):
+        # a prompt result that names no state may hide an undelivered prompt: unknown launch
+        raise LaunchError("orca prompt result has no usable outcome"
+                          + (f" (reference {reference})" if reference else "") + recover,
+                          ambiguous=True)
     if state == "not-delivered":
         raise LaunchError("the agent started but its prompt was not delivered"
                           + (f" (reference {reference})" if reference else "")

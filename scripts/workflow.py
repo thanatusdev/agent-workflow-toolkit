@@ -1665,7 +1665,7 @@ ROUTES = {
 # Agents whose effort is passed to `orca ... --effort`. Orca's --help documents it for agents
 # launched with a model; each CLI was checked 2026-12: claude --effort, agy --effort, codex
 # via its -c model_reasoning_effort config (orca applies it). Gemini CLI is unchecked: advisory.
-EFFORT_FLAG_AGENTS = ("claude", "antigravity", "codex")
+EFFORT_FLAG_AGENTS = wfgraph.providers.EFFORT_PROVIDERS  # one table for doctor and launch routing
 
 
 def resolve_route(kind: str, agent: str | None = None, model: str | None = None,
@@ -1696,6 +1696,13 @@ def resolve_route(kind: str, agent: str | None = None, model: str | None = None,
         over.append("effort")
     return {"kind": kind, "agent": r_agent, "model": r_model, "effort": r_effort, "mode": mode,
             "escalated": escalate, "overridden": over}
+
+
+def _visible(text: str) -> str:
+    """Display form of a command: control characters (ANSI escapes, CR, ...) are shown as
+    \\xNN escapes so a task objective cannot rewrite the terminal. Newlines stay."""
+    return "".join(c if (c == "\n" or c.isprintable()) else f"\\x{ord(c):02x}" if ord(c) < 256
+                   else f"\\u{ord(c):04x}" for c in text)
 
 
 def effort_status(r: dict) -> str:
@@ -2646,7 +2653,7 @@ def _run_real(data: dict, args, env: dict) -> int:
         for tid in batch:
             sched.start(tid)
             ln = launches[tid]
-            print("$ " + " ".join(shlex.quote(c) for c in ln["cmd"]))
+            print("$ " + _visible(" ".join(shlex.quote(c) for c in ln["cmd"])))
             for note in ln["notes"]:
                 print(f"  note: {note}")
             planned += 1
