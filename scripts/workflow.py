@@ -3486,7 +3486,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     if recover:
         now_fp = wfgraph.runstore.fingerprints(data, Path.cwd(), bases or {})
         changed = {i for i, j in recover.items()
-                   if i in launches and j.get("inputs") and j["inputs"] != now_fp[i]["inputs"]}
+                   if i in launches and j.get("state") == "launched" and j.get("inputs")
+                   and j["inputs"] != now_fp[i]["inputs"]}
     shared = [_visible(f"{a} and {b} ({selector[a]})")
               for a, b in (_concurrent_pairs(data, launchable | _may_retry(recover, resumed, data, launches, env, changed), selector)
                            if args.concurrency > 1 else [])]
@@ -3604,7 +3605,14 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 print("end of input: stopping; launched tasks are left running")
                 return True
             now_inputs = wfgraph.runstore.fingerprints(data, base, bases)[tid]["inputs"]
-            if ok and tid in launches and j.get("inputs") and j["inputs"] != now_inputs:
+            if ok and tid not in launches and j.get("inputs") and j["inputs"] != now_inputs:
+                print(f"{tid}: its definition changed after it was launched and it cannot be "
+                      "routed any more; its work stands as launched, and the next resume refuses it")
+            elif ok and j.get("inputs") and j["inputs"] != now_inputs and tid not in changed:
+                # edited after the preflight: a rerun now was never checked against its siblings
+                print(f"{tid}: its definition or inputs changed after it was launched; "
+                      "it will run again on the next resume")
+            elif ok and j.get("inputs") and j["inputs"] != now_inputs:
                 # the agent worked from an older definition: its work stands as that, but this
                 # task, as it is defined now, has not run
                 print(f"{tid}: its definition or inputs changed after it was launched; "
@@ -3816,7 +3824,8 @@ def cmd_status(args, env: dict, home: Path) -> int:
         return CHANGES
     for tid in sorted(doc["tasks"]):
         t = doc["tasks"][tid]
-        print(f"{_plain(tid)}: {t['status']} (attempts {t['attempts']})")
+        print(f"{_plain(tid)}: {t['status']} (attempts {t['attempts']}"
+              + (", removed from the workflow)" if t.get("removed") else ")"))
     print("run: " + ", ".join(f"{n} {k}" for k, n in R.summary(doc).items()))
     return OK if all(t["status"] == "completed" for t in doc["tasks"].values()
                      if not t.get("removed")) else CHANGES
