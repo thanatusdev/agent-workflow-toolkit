@@ -77,7 +77,8 @@ def check_ledger(ledger: dict) -> None:
             or not all(isinstance(e, dict) and isinstance(e.get("role", ""), str) for e in ls) \
             or isinstance(started, bool) or not isinstance(started, (int, float)) \
             or not math.isfinite(started) \
-            or not isinstance(ledger.get("profile", ""), str):
+            or not isinstance(ledger.get("profile", ""), str) \
+            or not isinstance(ledger.get("limits", {}), dict):
         raise BudgetError("ledger is malformed; fix or remove it")
 
 

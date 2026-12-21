@@ -1083,7 +1083,7 @@ class OrcaShortcutTests(Base):
         super().setUp()
         self.log = self.tmp / "orca.log"
         orca = self.bin / "orca"
-        orca.write_text('#!/bin/sh\nfor a in "$@"; do printf \'%s\\n--\\n\' "$a"; done '
+        orca.write_text('#!/bin/sh\n[ "$2" = show ] && exit 1\nfor a in "$@"; do printf \'%s\\n--\\n\' "$a"; done '
                         '> "$ORCA_LOG"\nexit "${ORCA_EXIT:-0}"\n')
         orca.chmod(0o755)
         self.env["ORCA_LOG"] = str(self.log)
@@ -2655,6 +2655,7 @@ class ProviderAdapterTests(Base):
         self.installed.write_text('{"ok": true, "result": {"agents": [{"id": "claude"}, '
                                   '{"id": "codex"}, {"id": "antigravity"}]}}')
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'[ "$2" = show ] && exit 1\n'
                           f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
                           f'if [ -n "$FAIL_TASK" ]; then echo "boom" >&2; exit 3; fi\n'
                           f'/bin/cat "{self.reply}"')
@@ -2832,6 +2833,7 @@ class ProviderAdapterTests(Base):
 
     def test_undecodable_and_nul_output_are_failed_launches_not_crashes(self):
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'[ "$2" = show ] && exit 1\n'
                           f'printf "LAUNCH\\n" >> "{self.log}"; printf "\\377\\376"')
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
         code, out = self.run_apply(path, "failed\n")
@@ -2879,6 +2881,7 @@ class ProviderAdapterTests(Base):
 
     def test_invalid_utf8_in_a_reply_is_a_failed_launch(self):
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'[ "$2" = show ] && exit 1\n'
                           'printf \'{"ok": true, "result": {"outcome": {"sessionId": "a\\377b"}}}\'')
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
         code, out = self.run_apply(path, "failed\n")
@@ -2994,6 +2997,8 @@ class ProviderAdapterTests(Base):
         for body in ('printf \'{"ok": tr\'; exit 1', "printf '{\"result\": {}}'"):
             self.log.unlink(missing_ok=True)
             self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'[ "$2" = show ] && exit 1\n'
+                              f'[ "$2" = show ] && exit 1\n'
                               f'printf "LAUNCH x\\n" >> "{self.log}"\n{body}')
             out = self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:shared")[1]
             self.assertEqual(len(self.launches()), 1, out)
@@ -3018,7 +3023,9 @@ class ProviderAdapterTests(Base):
     def _slot_kept(self, body):
         self.log.unlink(missing_ok=True)
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
-                          f'printf "LAUNCH x\\n" >> "{self.log}"\n{body}')
+                          f'[ "$2" = show ] && exit 1\n'
+                          f'[ "$2" = show ] && exit 1\n'
+                              f'printf "LAUNCH x\\n" >> "{self.log}"\n{body}')
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
         out = self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:shared")[1]
         self.assertEqual(len(self.launches()), 1, out)
@@ -3140,6 +3147,7 @@ class ProviderAdapterTests(Base):
 
     def test_stderr_control_characters_are_not_printed(self):
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'[ "$2" = show ] && exit 1\n'
                           "printf '\\033[2J' >&2; exit 2")
         out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "failed\n")[1]
         self.assertNotIn("\x1b", out)
@@ -3283,7 +3291,7 @@ class BudgetCommandTests(Base):
         super().setUp()
         self.log = self.tmp / "orca.log"
         exe = self.bin / "orca"  # one log line per launch; a valid launch reply for workflows
-        exe.write_text(f'#!/bin/sh\n[ "$2" = installed ] && exit 1\necho LAUNCH >> "{self.log}"\n'
+        exe.write_text(f'#!/bin/sh\n[ "$2" = installed ] && exit 1\n[ "$2" = show ] && exit 1\necho LAUNCH >> "{self.log}"\n'
                        'case "$*" in *--json*) echo \'{"ok": true, "result": {"outcome": '
                        '{"kind": "structured", "sessionId": "s-1"}}}\';; esac\n')
         exe.chmod(0o755)
@@ -3603,6 +3611,107 @@ class BudgetCommandTests(Base):
             os.umask(old)
         mode = (self.tmp / "state" / "budget" / "usage.json").stat().st_mode & 0o777
         self.assertEqual(mode, 0o600)
+
+    # ---- reviewer findings, round 4
+    def test_a_name_selector_uses_the_budget_of_the_repo_orca_resolves_it_to(self):
+        other = self.repo_with_cap("other3", 1)
+        orca = (self.bin / "orca").read_text()
+        (self.bin / "orca").write_text(orca.replace(
+            '[ "$2" = show ] && exit 1', '[ "$2" = show ] && { echo \'{"result": {"worktree": '
+            '{"path": "%s"}}}\'; exit 0; }' % other))
+        self.assertEqual(self.cli("review", "22", "codex", "--worktree", "name:x")[0], 0)
+        code, out = self.cli("review", "22", "codex", "--worktree", "name:x")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("max_launches 1", out)
+
+    def test_a_ci_wait_does_not_outlive_a_lowered_cap(self):
+        self.assertEqual(self.cli("review", "22", "codex")[0], 0)
+        cfg = self.tmp / "cap.json"
+
+        def wait(*a, **k):
+            cfg.write_text('{"profiles": {"eco": {"max_launches": 1}}}')
+            self.env["AW_BUDGET_CONFIG"] = str(cfg)
+            return "abc123"
+
+        with mock.patch.object(wf, "wait_for_ci", wait):
+            code, out = self.cli("review", "22", "codex", "--after-ci", "--pr", "7")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertEqual(self.launches(), 1)
+
+    def test_a_lowered_concurrency_limit_applies_to_the_next_batch(self):
+        self.env["AW_PROFILE"] = "balanced"
+        path = self.wf_file(wf_task("a"), wf_task("b", ["a"]), wf_task("c", ["a"]))
+        cfg = self.tmp / "conc.json"
+        asked = []
+
+        def ask(tid, *a, **k):
+            asked.append((tid, self.launches()))
+            if tid == "a":
+                cfg.write_text('{"profiles": {"balanced": {"concurrency": 1}}}')
+                self.env["AW_BUDGET_CONFIG"] = str(cfg)
+            return True
+
+        with mock.patch.object(wf, "_ask_completion", side_effect=ask):
+            self.run_wf(path)
+        self.assertEqual(asked[1], ("b", 2), asked)  # b launched alone; c waited for b's answer
+
+    def test_a_dry_run_restore_writes_no_lock_file(self):
+        self.switch()
+        self.cli("usage", "--reset", "22", "--apply")
+        bid = [ln.split()[0] for ln in self.cli("backups")[1].splitlines() if "usage" in ln][-1]
+        for f in (self.tmp / "state" / "budget" / "ledgers").glob("*.lock"):
+            f.unlink()
+        self.cli("restore", bid)
+        self.assertEqual(list((self.tmp / "state" / "budget" / "ledgers").glob("*.lock")), [])
+
+    def test_a_refunded_launch_restores_the_earlier_profile(self):
+        self.assertEqual(self.switch("--profile", "balanced")[0], 0)
+        orca = (self.bin / "orca").read_text()
+        (self.bin / "orca").write_text("not a program\n")
+        self.assertEqual(self.switch("--profile", "eco")[0], wf.REFUSED)
+        (self.bin / "orca").write_text(orca)
+        self.assertEqual(self.switch("--profile", "balanced")[0], 0)  # not an escalation
+
+    def test_a_workflow_with_orca_gone_gives_the_slot_back(self):
+        err = None
+        try:
+            wf._launch_task({"cmd": ["orca", "agent", "launch"]}, dict(self.env, PATH="/nonexistent"))
+        except wf.wfgraph.providers.LaunchError as exc:
+            err = exc
+        self.assertTrue(getattr(err, "not_started", False))
+
+    def test_ledger_fields_of_the_wrong_type_are_refusals_not_tracebacks(self):
+        self.switch()
+        led = next((self.tmp / "state" / "budget" / "ledgers").glob("issue-22@*.json"))
+        for field in ({"profile": []}, {"limits": ["oops"]}):
+            doc = json.loads(led.read_text())
+            led.write_text(json.dumps({**doc, **field}))
+            self.assertEqual(self.switch()[0], wf.REFUSED)
+            self.assertEqual(self.cli("usage", "--task", "22")[0], wf.REFUSED)
+            led.write_text(json.dumps(doc))
+
+    def test_usage_notes_a_cap_that_a_mode_change_moved(self):
+        self.switch()
+        self.cli("usage", "--set-mode", "economic", "--apply")
+        out = self.cli("usage")[1]
+        self.assertIn("1/6 launches (cap recorded at the last launch; 3 under the current mode",
+                      out)
+
+    def test_a_reservation_keeps_a_private_ledger_private(self):
+        self.switch()
+        led = next((self.tmp / "state" / "budget" / "ledgers").glob("issue-22@*.json"))
+        led.chmod(0o600)
+        old = os.umask(0o022)
+        try:
+            self.switch()
+        finally:
+            os.umask(old)
+        self.assertEqual(led.stat().st_mode & 0o777, 0o600)
+
+    def test_the_budget_summary_precedes_the_missing_grilling_note(self):
+        out = self.cli("start", "22", "codex", "--grill", "--dry-run")[1]
+        if "no grilling skill" in out:
+            self.assertLess(out.index("profile:"), out.index("no grilling skill"))
 
     def test_the_budget_summary_precedes_the_ci_wait_and_routing_notes(self):
         out = self.cli("review", "22", "codex", "--after-ci", "--pr", "7", "--dry-run")[1]
