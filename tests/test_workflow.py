@@ -848,7 +848,7 @@ class SkillContentTests(unittest.TestCase):
     def test_full_context_hands_off_to_a_fresh_session(self):
         hygiene = RULES.split("## Session hygiene")[1].split("##")[0]
         self.assertIn("smart zone", hygiene)
-        self.assertIn("write the handoff so a fresh session continues", hygiene)
+        self.assertIn("write the handoff and launch a fresh session to continue it", hygiene)
         self.assertNotIn("When context grows, compact it", hygiene)
         handoff = (wf.SKILLS_DIR / "task-handoff" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("Promote the task to Normal", handoff)
@@ -1509,7 +1509,9 @@ class SafetyTests(unittest.TestCase):
         lines = RULES.splitlines()
         self.assertTrue(40 <= len(lines) <= 80, len(lines))
         lowered = RULES.lower()
-        for word in ("orca", "/users/", "/home/", "@", "api_key", "password"):
+        # orca appears deliberately, only in the rule that routes agent launches through it
+        self.assertEqual(lowered.count("orca"), 2)
+        for word in ("/users/", "/home/", "@", "api_key", "password"):
             self.assertNotIn(word, lowered)
 
     def test_templates_have_no_machine_paths(self):

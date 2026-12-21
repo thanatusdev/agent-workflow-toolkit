@@ -29,6 +29,7 @@ These rules apply to every repository. System, organization and repository instr
 - A task has one owner, a base commit, a scope and acceptance criteria; establish any missing one before editing.
 - Run parallel work only on independent tasks, each in its own worktree and branch, with shared files and interfaces agreed first.
 - Spawn a subagent only for a clear benefit.
+- With the `orca` CLI or `orchestration` skill, launch reviewers and workers through Orca so you can wait for and read their results; then fix review findings.
 - Add planning or review cycles only as the risk justifies.
 - Escalate model or effort after a failed approach or a new material risk, not by default. After two identical failures, or when blocked on a decision, stop and ask one concrete question.
 
@@ -40,7 +41,7 @@ These rules apply to every repository. System, organization and repository instr
 
 ## Session hygiene
 - Start a fresh session for an unrelated task.
-- Stay in the smart zone, about 150k tokens. Near it, or when the next step won't fit, stop at a clean point: compact on the same task, or write the handoff so a fresh session continues. Keep the active constraints.
+- Stay in the smart zone, about 150k tokens. Near it, or when the next step won't fit, stop at a clean point: compact on the same task, or write the handoff and launch a fresh session to continue it (`aw switch`), without asking. Keep the active constraints. Stop for the user only when blocked on a decision.
 - Keep tool configuration, model and system instructions fixed mid-session unless escalating.
 
 ## Output economy
