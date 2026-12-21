@@ -26,6 +26,9 @@ import time
 from pathlib import Path
 from urllib.parse import unquote
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # the wfgraph package sits next to this file
+import wfgraph  # noqa: E402
+
 TOOLKIT_VERSION = "1.0.0"
 TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
 RULES_FILE = TOOLKIT_ROOT / "global" / "AGENT_RULES.md"
@@ -2336,6 +2339,59 @@ def claude_settings_status(home: Path, env: dict) -> str:
 
 # --------------------------------------------------------------------------- CLI
 
+# --------------------------------------------------------------------------- workflow graphs
+
+DEFAULT_CONCURRENCY = 2
+
+
+def _load_workflow(args) -> dict:
+    """Read and validate the workflow file; Refused (exit 2) lists every problem."""
+    path = Path(args.file).expanduser()
+    try:
+        data = wfgraph.load(path)
+        errors = wfgraph.validate(data, args.max_launches)
+    except wfgraph.WorkflowError as exc:
+        errors = exc.errors
+    if errors:
+        raise Refused(f"{path} is not a valid workflow:\n" + "\n".join(f"  - {e}" for e in errors))
+    return data
+
+
+def cmd_validate(args, env: dict, home: Path) -> int:
+    data = _load_workflow(args)
+    print(f"{args.file}: valid ({len(data['tasks'])} tasks, "
+          f"{wfgraph.planned_launches(data)} planned launches)")
+    return OK
+
+
+def cmd_run(args, env: dict, home: Path) -> int:
+    if not args.mock:
+        raise Refused("only --mock is implemented: real launches are not built yet")
+    data = _load_workflow(args)
+    ids = {t["id"] for t in data["tasks"]}
+    unknown = sorted(set(args.fail) - ids)
+    if unknown:
+        raise Refused("--fail names unknown task(s): " + ", ".join(unknown))
+    if args.concurrency < 1:
+        raise Refused("--concurrency must be at least 1")
+    result = wfgraph.run_mock(data, args.concurrency, frozenset(args.fail))
+    shown = {"pending": "retry"}  # a failed attempt with attempts left goes back to pending
+    for n, rnd in enumerate(result["rounds"], 1):
+        print(f"round {n}: " + ", ".join(f"{i} {shown.get(rnd['results'][i], rnd['results'][i])}"
+                                         for i in rnd["start"]))
+    status = result["status"]
+    blocked = sorted(i for i, st in status.items() if st == "blocked")
+    if blocked:
+        print("blocked (a dependency failed, never started): " + ", ".join(blocked))
+    counts = {k: sum(1 for v in status.values() if v == k) for k in wfgraph.STATUSES}
+    print("mock run: " + ", ".join(f"{n} {k}" for k, n in counts.items() if n))
+    return OK if all(v == "done" for v in status.values()) else CHANGES
+
+
+def cmd_workflow(args, env: dict, home: Path) -> int:
+    return {"validate": cmd_validate, "run": cmd_run}[args.wf_cmd](args, env, home)
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="workflow.py", description=__doc__.split("\n\n")[0])
     ap.add_argument("--version", action="version", version=TOOLKIT_VERSION)
@@ -2476,6 +2532,24 @@ def build_parser() -> argparse.ArgumentParser:
                                 "with --after-ci), so a late-registering job cannot be missed")
             p.add_argument("--wait", type=int, default=120, metavar="MINUTES",
                            help="give up waiting for CI after this long (default: 120)")
+    wf = sub.add_parser("workflow", help="validate and run workflow task graphs (JSON)")
+    wfsub = wf.add_subparsers(dest="wf_cmd", required=True)
+    p = common(wfsub.add_parser("validate", help="check a workflow file; never runs anything"),
+               targets=False)
+    p.add_argument("file", help="workflow JSON file (see examples/workflow.example.json)")
+    p.add_argument("--max-launches", type=int, metavar="N",
+                   help=f"cap on planned launches (default: the file's, else "
+                        f"{wfgraph.DEFAULT_MAX_LAUNCHES})")
+    p = common(wfsub.add_parser("run", help="execute a workflow in dependency order (only "
+                                            "--mock for now)"), targets=False)
+    p.add_argument("file", help="workflow JSON file")
+    p.add_argument("--mock", action="store_true",
+                   help="use a mock provider: no subprocess, no network, no writes")
+    p.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, metavar="N",
+                   help=f"tasks running at once (default: {DEFAULT_CONCURRENCY})")
+    p.add_argument("--max-launches", type=int, metavar="N", help="cap on planned launches")
+    p.add_argument("--fail", action="append", default=[], metavar="ID",
+                   help="make this task fail in the mock run (repeatable)")
     return ap
 
 
@@ -2513,7 +2587,8 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
                    "prompt": cmd_prompt, "route": cmd_route, "start": cmd_start, "switch": cmd_switch,
-                   "review": cmd_review, "install-extras": cmd_install_extras}[args.cmd]
+                   "review": cmd_review, "install-extras": cmd_install_extras,
+                   "workflow": cmd_workflow}[args.cmd]
         return handler(args, env, home)
     except Refused as exc:
         print(f"Refused: {exc}")
