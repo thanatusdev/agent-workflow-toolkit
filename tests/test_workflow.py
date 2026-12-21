@@ -59,7 +59,8 @@ class Base(unittest.TestCase):
     def cli(self, *argv, env=None):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            code = wf.main([argv[0], "--home", str(self.home), *argv[1:]],
+            n = 2 if argv[0] == "workflow" else 1  # --home belongs to the leaf command
+            code = wf.main([*argv[:n], "--home", str(self.home), *argv[n:]],
                            env=self.env if env is None else env)
         return code, buf.getvalue()
 
@@ -2212,3 +2213,414 @@ class ContextGuardTests(unittest.TestCase):
         r = subprocess.run([sys.executable, "-I", str(GUARD_PATH)], input="not json",
                            capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+
+# --------------------------------------------------------------------------- workflow graphs
+
+def wf_task(tid, deps=(), **kw):
+    t = {"id": tid, "objective": f"do {tid}", "depends_on": list(deps)}
+    t.update(kw)
+    return t
+
+
+def wf_data(*tasks, **kw):
+    d = {"version": 1, "tasks": list(tasks)}
+    d.update(kw)
+    return d
+
+
+class WorkflowValidateTests(Base):
+    def errors(self, data, **kw):
+        return wf.wfgraph.validate(data, **kw)
+
+    def test_valid_graph(self):
+        self.assertEqual(self.errors(wf_data(wf_task("a"), wf_task("b", ["a"]))), [])
+
+    def test_cycle(self):
+        errs = self.errors(wf_data(wf_task("a", ["c"]), wf_task("b", ["a"]), wf_task("c", ["b"])))
+        self.assertEqual(errs, ["dependency cycle: a -> c -> b -> a"])
+
+    def test_self_dependency(self):
+        self.assertIn("task a: depends on itself", self.errors(wf_data(wf_task("a", ["a"]))))
+
+    def test_missing_dependency(self):
+        self.assertIn("task a: missing dependency 'zz'",
+                      self.errors(wf_data(wf_task("a", ["zz"]))))
+
+    def test_duplicate_id(self):
+        self.assertIn("duplicate task id 'a'", self.errors(wf_data(wf_task("a"), wf_task("a"))))
+
+    def test_shared_file(self):
+        errs = self.errors(wf_data(wf_task("a", files=["src/x.py"]),
+                                   wf_task("b", files=["./src/x.py"])))
+        self.assertEqual(errs, ["tasks a and b both own 'src/x.py'"])
+
+    def test_directory_overlaps_file(self):
+        errs = self.errors(wf_data(wf_task("a", files=["src"]), wf_task("b", files=["src/x.py"])))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("tasks a and b both own", errs[0])
+
+    def test_sibling_paths_do_not_overlap(self):
+        self.assertEqual(self.errors(wf_data(wf_task("a", files=["src/a"]),
+                                             wf_task("b", files=["src/ab"]))), [])
+
+    def test_unknown_provider(self):
+        self.assertIn("task a: unknown provider 'gpt'",
+                      self.errors(wf_data(wf_task("a", provider="gpt")))[0])
+
+    def test_command_outside_allowlist(self):
+        errs = self.errors(wf_data(wf_task("a", validation=[["rm", "-rf", "/"]])))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("'rm' is outside the allowlist", errs[0])
+
+    def test_command_with_path_or_shell_string_refused(self):
+        for cmd in (["/usr/bin/python3", "x"], "python3 -m unittest", []):
+            errs = self.errors(wf_data(wf_task("a", validation=[cmd])))
+            self.assertEqual(len(errs), 1, cmd)
+
+    def test_launch_cap(self):
+        data = wf_data(wf_task("a"), wf_task("b"), wf_task("c", retry={"max_attempts": 2}))
+        self.assertEqual(wf.wfgraph.planned_launches(data), 4)
+        self.assertEqual(self.errors(data, max_launches=4), [])
+        self.assertEqual(self.errors(data, max_launches=3),
+                         ["planned launches 4 exceed the cap 3"])
+        data["max_launches"] = 2
+        self.assertEqual(self.errors(data), ["planned launches 4 exceed the cap 2"])
+
+    def test_schema_shape_errors(self):
+        self.assertIn("version must be 1, got 2", self.errors({"version": 2, "tasks": [wf_task("a")]}))
+        self.assertIn("task a: unknown field 'x'", self.errors(wf_data(wf_task("a", x=1))))
+        self.assertTrue(self.errors(wf_data(wf_task("a", files=["../etc/passwd"]))))
+        self.assertTrue(self.errors(wf_data(wf_task("a", retry={"max_attempts": 9}))))
+        self.assertTrue(self.errors(wf_data(wf_task("a", budget={"max_minutes": 0}))))
+        self.assertTrue(self.errors(wf_data(wf_task("a", status="weird"))))
+        self.assertTrue(self.errors(wf_data()))
+        self.assertTrue(self.errors([]))
+
+    def test_all_problems_reported_together(self):
+        errs = self.errors(wf_data(wf_task("a", ["zz"], provider="gpt"), wf_task("a")))
+        self.assertGreaterEqual(len(errs), 3)
+
+
+    def test_running_is_not_an_initial_status(self):
+        errs = self.errors(wf_data(wf_task("a", status="running"), wf_task("b", status="running")))
+        self.assertEqual(len(errs), 2)
+        self.assertTrue(all("status 'running'" in e for e in errs))
+
+    def test_long_chain_neither_recurses_nor_hides_the_launch_cap(self):
+        chain = [wf_task("t0")] + [wf_task(f"t{i}", [f"t{i - 1}"]) for i in range(1, 1100)]
+        self.assertEqual(self.errors(wf_data(*chain)),
+                         ["planned launches 1100 exceed the cap 10"])
+        self.assertEqual(self.errors(wf_data(*chain, max_launches=1100)), [])
+        looped = [wf_task("t0", ["t1099"])] + chain[1:]
+        self.assertIn("dependency cycle", self.errors(wf_data(*looped, max_launches=1100))[0])
+
+    def test_ownership_compares_names_ignoring_case_and_unicode_form(self):
+        two = lambda a, b: wf_data(wf_task("a", files=[a]), wf_task("b", files=[b]))
+        self.assertEqual(len(self.errors(two("src/main.py", "SRC/main.py"))), 1)
+        self.assertEqual(len(self.errors(two("caf\u00e9.py", "cafe\u0301.py"))), 1)
+        self.assertEqual(len(self.errors(two("src/", "src/./main.py"))), 1)
+
+    def test_ownership_is_by_name_only_and_dotdot_is_refused(self):
+        """Documented limit: a symlink or hard link aliasing two names is not seen."""
+        (self.tmp / "src").mkdir()
+        (self.tmp / "alias").symlink_to(self.tmp / "src")
+        two = lambda a, b: wf_data(wf_task("a", files=[a]), wf_task("b", files=[b]))
+        self.assertEqual(self.errors(two("src/main.py", "alias/main.py")), [])
+        for bad in ("../x.py", "src/../x.py", "/etc/x", "src/.."):
+            errs = self.errors(wf_data(wf_task("a", files=[bad])))
+            self.assertEqual(len(errs), 1, bad)
+            self.assertIn("relative and inside the repo", errs[0])
+
+    def test_control_characters_and_odd_ids_and_versions(self):
+        self.assertEqual(len(self.errors(wf_data(wf_task("a", files=["src/a\x00.py"])))), 1)
+        self.assertEqual(len(self.errors(wf_data(wf_task("a", validation=[["python3", "x\x00"]])))), 1)
+        self.assertEqual(len(self.errors(wf_data(wf_task("a\n")))), 1)
+        for bad in (True, 1.0, "1"):
+            self.assertEqual(len(self.errors(wf_data(wf_task("a"), version=bad))), 1, bad)
+
+    def test_many_unique_keys_do_not_take_quadratic_time(self):
+        f = self.tmp / "keys.json"
+        f.write_text("{" + ",".join(f'"k{i}": 1' for i in range(100000)) + "}")
+        start = time.monotonic()
+        wf.wfgraph.load(f)
+        self.assertLess(time.monotonic() - start, 3)
+
+    def test_invalid_dependency_status_does_not_crash_the_message(self):
+        data = wf_data(wf_task("a", status="\ud800"), wf_task("b", ["a"], status="done"))
+        self.assertTrue(any("initial status done but dependency 'a' is" in e
+                            for e in self.errors(data)))
+        f = self.tmp / "s.json"
+        f.write_text(json.dumps(data))  # ensure_ascii keeps the lone surrogate as an escape
+        self.assertEqual(self.cli("workflow", "validate", str(f))[0], 2)
+
+    def test_drive_qualified_paths_are_refused(self):
+        for bad in ("C:/outside/file.py", "D:outside.py", "c:x"):
+            self.assertEqual(len(self.errors(wf_data(wf_task("a", files=[bad])))), 1, bad)
+
+    def test_ownership_check_is_not_quadratic(self):
+        tasks = [wf_task(f"t{i}", files=[f"d{i}/f{n}.py" for n in range(2000)]) for i in range(10)]
+        start = time.monotonic()
+        self.assertEqual(self.errors(wf_data(*tasks, max_launches=10)), [])
+        self.assertLess(time.monotonic() - start, 2)
+        clash = [wf_task("a", files=["src"]), wf_task("b", files=["x/y", "src/deep/f.py"]),
+                 wf_task("c", files=["x"])]
+        errs = self.errors(wf_data(*clash))
+        self.assertEqual(len(errs), 2, errs)
+
+    def test_ownership_message_survives_an_invalid_id_and_repeats_are_cheap(self):
+        data = wf_data(wf_task("\ud800", files=["src/f.py"]), wf_task("b", files=["src/f.py"]))
+        f = self.tmp / "o.json"
+        f.write_text(json.dumps(data))
+        self.assertEqual(self.cli("workflow", "validate", str(f))[0], 2)
+        n = 3000
+        tasks = [wf_task(f"t{i}", files=[f"src/f{i}.py"]) for i in range(n)]
+        tasks.append(wf_task("z", files=["src"] * n))
+        start = time.monotonic()
+        errs = self.errors(wf_data(*tasks, max_launches=n + 1))
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual(len(errs), n)
+
+    def test_drive_check_sees_the_normalized_name_and_fold_is_renormalized(self):
+        for bad in ("./C:/outside/file.py", "./D:outside.py"):
+            self.assertEqual(len(self.errors(wf_data(wf_task("a", files=[bad])))), 1, bad)
+        two = wf_data(wf_task("a", files=["src/\ufb03\u0301.py"]),
+                      wf_task("b", files=["src/ff\u00ed.py"]))
+        self.assertEqual(len(self.errors(two)), 1)
+
+    def test_invalid_retry_does_not_distort_the_launch_cap_or_crash(self):
+        huge = {"max_attempts": 10 ** 4300 - 1}  # not parsed from a string (digit limit)
+        errs = self.errors(wf_data(wf_task("a", retry=huge), wf_task("b", retry=huge)))
+        self.assertEqual(len(errs), 2, errs)
+        tasks = [wf_task(f"t{i}") for i in range(11)] + [wf_task("x", retry={"max_attempts": -5})]
+        errs = self.errors(wf_data(*tasks))
+        self.assertTrue(any("exceed the cap" in e for e in errs), errs)
+
+    def test_ownership_message_does_not_forge_lines_from_an_id(self):
+        errs = self.errors(wf_data(wf_task("bad\nforged diagnostic", files=["s.py"]),
+                                   wf_task("b", files=["s.py"])))
+        self.assertTrue(errs and all("\n" not in e for e in errs), errs)
+
+    def test_unencodable_names_exit_2_under_an_ascii_terminal(self):
+        data = wf_data(wf_task("a", provider="desconhecid\u00f3"))
+        f = self.tmp / "u.json"
+        f.write_text(json.dumps(data))
+        out = subprocess.run([sys.executable, str(WORKFLOW_PATH), "workflow", "validate", str(f)],
+                             capture_output=True, text=True,
+                             env={**os.environ, "PYTHONIOENCODING": "ascii"})
+        self.assertEqual(out.returncode, 2, out.stderr)
+        self.assertNotIn("Traceback", out.stderr)
+
+    def test_fail_option_does_not_forge_lines(self):
+        f = self.tmp / "ok.json"
+        f.write_text(json.dumps(wf_data(wf_task("a"))))
+        code, out = self.cli("workflow", "run", str(f), "--mock", "--fail", "x\nforged")
+        self.assertEqual(code, 2)
+        self.assertEqual(len(out.strip().splitlines()), 1, out)
+
+    def test_overlong_or_deep_owned_paths_are_refused_before_ownership_runs(self):
+        for bad in ("a/" * 4000 + "f.py", "x" * 5000):
+            errs = self.errors(wf_data(wf_task("a", files=[bad]), wf_task("b", files=[bad])))
+            self.assertEqual(len(errs), 2, errs)
+            self.assertTrue(all("path is longer" in e for e in errs), errs)
+
+    def test_filename_with_a_newline_does_not_forge_output_lines(self):
+        f = self.tmp / "w\nforged.json"
+        f.write_text(json.dumps(wf_data(wf_task("a"))))
+        code, out = self.cli("workflow", "validate", str(f))
+        self.assertEqual((code, len(out.strip().splitlines())), (0, 1), out)
+        f.write_text("{")
+        code, out = self.cli("workflow", "validate", str(f))
+        self.assertEqual(code, 2)
+        self.assertFalse(any(l.startswith("forged") for l in out.splitlines()), out)
+
+    def test_callers_stdout_error_policy_is_kept(self):
+        d = self.tmp / "caf\u00e9"
+        d.mkdir()
+        out = subprocess.run([sys.executable, str(WORKFLOW_PATH), "check-project", str(d)],
+                             capture_output=True, text=True,
+                             env={**os.environ, "PYTHONIOENCODING": "ascii:ignore"})
+        self.assertIn("caf", out.stdout)
+        self.assertNotIn("\\xe9", out.stdout)
+        out = subprocess.run([sys.executable, str(WORKFLOW_PATH), "check-project", str(d)],
+                             capture_output=True, text=True,
+                             env={**os.environ, "PYTHONIOENCODING": "ascii:strict"})
+        self.assertNotIn("\\xe9", out.stdout)  # strict was asked for: other commands keep it
+
+    def test_part_limit_counts_parts_not_slashes_and_unknown_user_name_is_escaped(self):
+        ok = "/".join(["d"] * 63) + "/f.md"
+        self.assertEqual(self.errors(wf_data(wf_task("a", docs=[ok]))), [])
+        self.assertEqual(len(self.errors(wf_data(wf_task("a", docs=[ok + "/g"])))), 1)
+        self.assertEqual(self.errors(wf_data(wf_task("a", files=["src" + "/" * 70 + "f.md"]))), [])
+        code, out = self.cli("workflow", "validate", "~aw-no-such-user-20/x\nforged.json")
+        self.assertEqual(code, 2)
+        self.assertFalse(any(l.startswith("forged") for l in out.splitlines()), out)
+
+    def test_backslash_in_a_path_is_refused_not_rewritten(self):
+        errs = self.errors(wf_data(wf_task("a", files=["src\\x.py"])))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("must use / as the separator", errs[0])
+
+    def test_initial_terminal_states_must_fit_their_dependencies(self):
+        both_failed = wf_data(wf_task("a", status="failed"), wf_task("b", ["a"], status="failed"))
+        self.assertEqual(self.errors(both_failed),
+                         ["task b: initial status failed but dependency 'a' is failed"])
+        self.assertEqual(self.errors(wf_data(wf_task("a", status="blocked"))),
+                         ["task a: initial status blocked needs a failed or blocked dependency"])
+        lonely = wf_data(wf_task("a"), wf_task("b", ["a"], status="blocked"))
+        self.assertEqual(self.errors(lonely), ["task b: initial status blocked needs a failed "
+                                               "or blocked dependency"])
+        ok = wf_data(wf_task("a", status="failed"), wf_task("b", ["a"], status="blocked"))
+        self.assertEqual(self.errors(ok), [])
+
+    def test_done_task_cannot_hide_a_failed_dependency(self):
+        errs = self.errors(wf_data(wf_task("a", status="failed"),
+                                   wf_task("b", ["a"], status="done"), wf_task("c", ["b"])))
+        self.assertEqual(errs, ["task b: initial status done but dependency 'a' is failed"])
+
+    def test_bad_characters_refused_through_the_cli(self):
+        for bad in ("src/a\x00.py", "src/\ud800.py"):
+            f = self.tmp / "bad.json"
+            f.write_text(json.dumps(wf_data(wf_task("a", files=[bad]))))
+            self.assertEqual(self.cli("workflow", "validate", str(f))[0], 2, bad)
+
+    def test_unknown_home_user_in_the_path_is_refused(self):
+        code, out = self.cli("workflow", "validate", "~no-such-user-aw20/x.json")
+        self.assertEqual(code, 2, out)
+
+    def test_non_regular_file_and_deep_nesting_refused(self):
+        fifo = self.tmp / "pipe.json"
+        os.mkfifo(fifo)
+        with self.assertRaises(wf.wfgraph.WorkflowError):
+            wf.wfgraph.load(fifo)
+        for name, text in (("deep.json", '{"version": 1, "budget": ' + "[" * 100000 + "]" * 100000 + "}"),
+                           ("deep2.json", '{"version": ' + "[" * 200 + "]" * 200 + ', "tasks": []}')):
+            f = self.tmp / name
+            f.write_text(text)
+            with self.assertRaises(wf.wfgraph.WorkflowError, msg=name):
+                wf.wfgraph.load(f)
+        code, out = self.cli("workflow", "validate", str(self.tmp / "deep2.json"))
+        self.assertEqual(code, 2, out)
+
+    def test_override_does_not_mask_a_bad_max_launches_field(self):
+        data = wf_data(wf_task("a"), max_launches="bogus")
+        self.assertEqual(self.errors(data, max_launches=5),
+                         ["max_launches must be a positive integer"])
+
+    def test_duplicate_json_members_refused(self):
+        p = self.tmp / "dup.json"
+        p.write_text('{"version": 1, "tasks": [{"id": "a", "objective": "x", '
+                     '"files": ["a.py"], "files": []}]}', encoding="utf-8")
+        with self.assertRaises(wf.wfgraph.WorkflowError) as cm:
+            wf.wfgraph.load(p)
+        self.assertIn("duplicate member 'files'", cm.exception.errors[0])
+
+
+class WorkflowSchedulerTests(Base):
+    def test_ready_sorted_and_capped(self):
+        s = wf.wfgraph.Scheduler(wf_data(*(wf_task(i) for i in "dbca")), cap=3)
+        self.assertEqual(s.ready(), ["a", "b", "c"])
+        for i in s.ready():
+            s.start(i)
+        self.assertEqual(s.ready(), [])  # cap reached
+        s.finish("b", True)
+        self.assertEqual(s.ready(), ["d"])
+
+    def test_never_exceeds_cap_in_a_run(self):
+        data = wf_data(wf_task("root"), *(wf_task(f"t{i}", ["root"]) for i in range(7)))
+        for cap in (1, 2, 3):
+            res = wf.wfgraph.run_mock(data, cap)
+            self.assertTrue(all(len(r["start"]) <= cap for r in res["rounds"]))
+            self.assertEqual(set(res["status"].values()), {"done"})
+
+    def test_dependency_order(self):
+        data = wf_data(wf_task("c", ["a", "b"]), wf_task("b", ["a"]), wf_task("a"))
+        res = wf.wfgraph.run_mock(data, 5)
+        self.assertEqual([r["start"] for r in res["rounds"]], [["a"], ["b"], ["c"]])
+
+    def test_failed_dependency_blocks_transitively_and_never_starts(self):
+        data = wf_data(wf_task("a"), wf_task("b", ["a"]), wf_task("c", ["b"]), wf_task("d"))
+        res = wf.wfgraph.run_mock(data, 5, fail={"a"})
+        self.assertEqual(res["status"], {"a": "failed", "b": "blocked", "c": "blocked",
+                                         "d": "done"})
+        self.assertEqual(res["attempts"], {"a": 1, "b": 0, "c": 0, "d": 1})
+
+    def test_retry_uses_attempts_then_fails(self):
+        data = wf_data(wf_task("a", retry={"max_attempts": 3}), wf_task("b", ["a"]))
+        res = wf.wfgraph.run_mock(data, 2, fail={"a"})
+        self.assertEqual(res["attempts"]["a"], 3)
+        self.assertEqual(res["status"], {"a": "failed", "b": "blocked"})
+
+    def test_start_of_unready_task_refused(self):
+        s = wf.wfgraph.Scheduler(wf_data(wf_task("a"), wf_task("b", ["a"])), cap=2)
+        with self.assertRaises(ValueError):
+            s.start("b")
+
+
+class WorkflowCommandTests(Base):
+    def write(self, data, name="wf.json"):
+        p = self.tmp / name
+        p.write_text(json.dumps(data), encoding="utf-8")
+        return str(p)
+
+    def test_run_mock_writes_no_bytecode_next_to_the_toolkit(self):
+        copy = self.tmp / "toolkit"
+        shutil.copytree(wf.TOOLKIT_ROOT / "scripts", copy / "scripts",
+                        ignore=shutil.ignore_patterns("__pycache__"))
+        example = wf.TOOLKIT_ROOT / "examples" / "workflow.example.json"
+        r = subprocess.run([sys.executable, str(copy / "scripts" / "workflow.py"), "workflow",
+                            "run", str(example), "--mock", "--home", str(self.home)],
+                           capture_output=True, text=True, cwd=str(self.tmp))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(list(copy.rglob("__pycache__")), [])
+
+    def test_validate_ok_and_refused(self):
+        code, out = self.cli("workflow", "validate", self.write(wf_data(wf_task("a"))))
+        self.assertEqual(code, 0)
+        self.assertIn("valid (1 tasks, 1 planned launches)", out)
+        code, out = self.cli("workflow", "validate", self.write(wf_data(wf_task("a", ["a", "x"]))))
+        self.assertEqual(code, 2)
+        self.assertIn("Refused:", out)
+        self.assertIn("missing dependency 'x'", out)
+
+    def test_validate_bad_json_and_missing_file(self):
+        bad = self.tmp / "bad.json"
+        bad.write_text("{nope", encoding="utf-8")
+        self.assertEqual(self.cli("workflow", "validate", str(bad))[0], 2)
+        self.assertEqual(self.cli("workflow", "validate", str(self.tmp / "absent.json"))[0], 2)
+
+    def test_validate_max_launches_flag(self):
+        path = self.write(wf_data(wf_task("a"), wf_task("b")))
+        self.assertEqual(self.cli("workflow", "validate", path, "--max-launches", "1")[0], 2)
+        self.assertEqual(self.cli("workflow", "validate", path, "--max-launches", "2")[0], 0)
+
+    def test_run_requires_mock(self):
+        code, out = self.cli("workflow", "run", self.write(wf_data(wf_task("a"))))
+        self.assertEqual(code, 2)
+        self.assertIn("only --mock", out)
+
+    def test_run_mock_completes_example_without_subprocess_or_writes(self):
+        example = str(Path(__file__).resolve().parent.parent / "examples" / "workflow.example.json")
+        before = snapshot(self.tmp)
+        with mock.patch("subprocess.run", side_effect=AssertionError("subprocess")), \
+                mock.patch("subprocess.Popen", side_effect=AssertionError("subprocess")), \
+                mock.patch("socket.socket", side_effect=AssertionError("network")):
+            code, out = self.cli("workflow", "run", example, "--mock")
+        self.assertEqual(code, 0)
+        self.assertIn("round 2: api done, docs done", out)
+        self.assertIn("mock run: 4 done", out)
+        self.assertEqual(snapshot(self.tmp), before)
+
+    def test_run_mock_failure_blocks_dependents_exit_1(self):
+        path = self.write(wf_data(wf_task("a"), wf_task("b", ["a"])))
+        code, out = self.cli("workflow", "run", path, "--mock", "--fail", "a")
+        self.assertEqual(code, 1)
+        self.assertIn("blocked (a dependency failed, never started): b", out)
+        self.assertNotIn("b done", out)
+
+    def test_run_mock_option_errors(self):
+        path = self.write(wf_data(wf_task("a")))
+        self.assertEqual(self.cli("workflow", "run", path, "--mock", "--fail", "zz")[0], 2)
+        self.assertEqual(self.cli("workflow", "run", path, "--mock", "--concurrency", "0")[0], 2)
+        invalid = self.write(wf_data(wf_task("a", provider="x")), "inv.json")
+        self.assertEqual(self.cli("workflow", "run", invalid, "--mock")[0], 2)

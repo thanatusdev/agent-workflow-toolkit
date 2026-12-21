@@ -9,7 +9,7 @@ This is the canonical instruction file for every coding agent in this repo. `CLA
 
 ## Validation commands
 Run these before reporting a task as done. Replace each TODO with the real, tested command.
-- Build: none (one standard-library script). Syntax check: `python3 -m py_compile scripts/workflow.py`
+- Build: none (a standard-library script plus its `scripts/wfgraph` package). Syntax check: `python3 -m py_compile scripts/workflow.py scripts/wfgraph/*.py`
 - Test (all): `python3 -m unittest discover -s tests -q`
 - Test (single class or test): `python3 -m unittest tests.test_workflow.GlobalTests.test_claude_config_dir -q`
 - Lint / format / type check: none configured

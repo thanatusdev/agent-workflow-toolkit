@@ -1,6 +1,6 @@
 # agent-workflow
 
-A small, provider-neutral workflow toolkit for coding agents (Claude Code, Codex CLI, Antigravity CLI `agy`, and Gemini CLI if you use it), with or without Orca. It is a few Markdown files and one standard-library Python script. There is no daemon, no telemetry and no dependency to install. Nothing touches the network except `install-extras --apply`, which you run yourself to download optional third-party skills, and `review --after-ci`, which asks GitHub through `gh` about one pull request.
+A small, provider-neutral workflow toolkit for coding agents (Claude Code, Codex CLI, Antigravity CLI `agy`, and Gemini CLI if you use it), with or without Orca. It is a few Markdown files and a standard-library Python script with one small package (`scripts/wfgraph`) beside it. There is no daemon, no telemetry and no dependency to install. Nothing touches the network except `install-extras --apply`, which you run yourself to download optional third-party skills, and `review --after-ci`, which asks GitHub through `gh` about one pull request.
 
 It does three things:
 
@@ -18,6 +18,7 @@ hooks/context_guard.py      Claude Code hook that warns when context grows, inst
 templates/                  AGENTS, PROJECT_STATE, ARCHITECTURE, TASK, HANDOFF, REVIEW_CHECKLIST, MULTI_AGENT,
                             issue-tracker-github, triage-labels
 scripts/workflow.py         the CLI (Python 3.9+, standard library only)
+scripts/wfgraph/            workflow graph format, validator and mock scheduler (imported by the CLI)
 tests/test_workflow.py      unit tests (temp dirs and a fake HOME only)
 examples/run_demo.sh        runs every command against throwaway fixtures
 examples/demo-output.txt    the output of the last demo run
@@ -41,6 +42,7 @@ W="python3 /path/to/agent-workflow-toolkit/scripts/workflow.py"   # adjust to wh
 | `$W start TASK-ID AGENT "request"` | runs one `orca worktree create` | New Orca worktree on branch `task/<ID>` with the agent working on the request; for an issue number, branch `issue/<n>`, worktree `issue-<n>`, and the request is optional; `--grill` makes it interview you first |
 | `$W switch TASK-ID AGENT` | runs one `orca agent launch` | Hand the task's worktree to another agent with the takeover prompt |
 | `$W review TASK-ID AGENT` | runs one `orca agent launch` | Launch an independent reviewer in the task's worktree |
+| `$W workflow validate FILE` / `$W workflow run FILE --mock` | never | Check a versioned JSON task graph (`examples/workflow.example.json`): IDs, dependencies, file ownership (by path name only; symlinks are not resolved, worktree-per-task isolation covers real conflicts), command allowlist, launch cap, owned paths of at most 1024 characters and 64 parts. `run --mock` schedules it deterministically with no agent launched, writing nothing; `--concurrency N`, `--max-launches N`, `--fail ID` |
 | `$W install-claude-settings [--apply]` | only with `--apply` | Claude Code only: add the context-guard hook, `CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000` and `model: opusplan` to its `settings.json`, keeping values you set yourself. See [Context budget](#context-budget) |
 | `$W uninstall-claude-settings [--apply]` | only with `--apply` | Remove only what `install-claude-settings` added, and only values nobody changed since |
 | `$W install-extras [--apply]` | only with `--apply`, through `npx skills add` | Download the optional third-party skills the workflow uses (default `grilling`, `grill-me` and the GitHub issue skills `to-spec`, `to-tickets`, `triage`, `implement`, `setup-matt-pocock-skills`) where they are missing |

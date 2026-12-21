@@ -14,6 +14,7 @@ A map for agents and new contributors. Keep it to what the code layout doesn't m
 | Project docs and checks | `scripts/workflow.py` (project docs, check-project) | `bootstrap-project`, `new-task`, `check-project` |
 | Claude settings | `scripts/workflow.py` (claude settings), `hooks/context_guard.py` | Merge the context-guard hook, compact window and model into Claude's `settings.json`; `settings-owned.json` records what the toolkit set |
 | Prompts and Orca | `scripts/workflow.py` (launch prompts, orca shortcuts) | `prompt`, `route`, `start`, `switch`, `review`; `ROUTES` is the one routing table behind `route` and `start --kind` |
+| Workflow graph | `scripts/wfgraph/` (`graph.py`, `scheduler.py`), `workflow validate` and `workflow run` in `scripts/workflow.py` | JSON task DAG (version 1): hand-written validator, deterministic scheduler (sorted IDs, concurrency cap, blocked-on-failure), mock executor. Pure: no subprocess, network or writes; commands are allowlisted argv lists. Real launches come in later tickets |
 | Sources | `global/`, `skills/`, `templates/` | What gets installed; the only place to edit it |
 | Tests and demo | `tests/`, `examples/` | Unit tests; end-to-end demo against temp fixtures |
 
