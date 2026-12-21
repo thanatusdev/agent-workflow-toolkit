@@ -1030,6 +1030,8 @@ class RouteTests(Base):
     def test_override_with_a_newline_is_refused(self):
         self.assertEqual(self.cli("route", "fix", "--model", "x\nagent: bogus")[0], wf.REFUSED)
         self.assertEqual(self.cli("route", "fix", "--effort", "a b")[0], wf.REFUSED)
+        self.assertEqual(self.cli("route", "fix", "--model", "x\u2028agent:bogus")[0],
+                         wf.REFUSED)
 
     def test_escalate_is_the_next_tier_and_stops_at_the_top(self):
         _, base = self.kv("fix")
@@ -1169,7 +1171,12 @@ class OrcaShortcutTests(Base):
         self.assertEqual(self.cli("start", "t", "--kind", "nope", "x")[0], wf.REFUSED)
         self.log.unlink()
         self.assertEqual(self.cli("start", "t", "x", "--kind", "bad")[0], wf.REFUSED)
-        self.assertEqual(self.cli("start", "t")[0], wf.REFUSED)  # no agent, no kind
+        self.assertEqual(self.cli("start", "t", "x", "--kind", "")[0], wf.REFUSED)
+        with contextlib.redirect_stderr(io.StringIO()) as err, \
+                self.assertRaises(SystemExit) as ctx:
+            self.cli("start", "t")  # no agent, no kind: argparse's own error, as before
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("required: agent", err.getvalue())
         self.assertFalse(self.log.exists())
 
     def test_refusals(self):

@@ -1652,7 +1652,7 @@ def resolve_route(kind: str, agent: str | None = None, model: str | None = None,
     if kind not in ROUTES:
         raise Refused(f"unknown kind '{kind}'; valid kinds: {', '.join(ROUTES)}")
     for name, value in (("agent", agent), ("model", model), ("effort", effort)):
-        if value and re.search(r"[\x00-\x20\x7f]", value):  # keeps the output one key per line
+        if value and any(c.isspace() or not c.isprintable() for c in value):  # one key per line
             raise Refused(f"--{name} must not contain whitespace or control characters")
     tiers = ROUTES[kind]
     if escalate and len(tiers) < 2:
@@ -1705,13 +1705,14 @@ def _launch_opts(args) -> list[str]:
 
 
 def cmd_start(args, env: dict, home: Path) -> int:
-    if args.kind:  # the agent comes from the route unless --agent is given
+    if args.kind is not None:  # the agent comes from the route unless --agent is given
         args.request = ([args.agent] if args.agent else []) + args.request
         args.agent = args.agent_opt
     else:
-        if args.agent_opt or not args.agent:
-            raise Refused("name the agent, e.g. aw start fix-login codex \"...\" "
-                          "(or use --kind to pick one by task kind)")
+        if args.agent_opt:
+            raise Refused("--agent needs --kind; without it the agent is the second argument")
+        if not args.agent:  # the same argparse error the command gave before --kind existed
+            args.start_parser.error("the following arguments are required: agent")
     n = issue_number(args.task_id)
     if not n:
         check_task_id(args.task_id)
@@ -1726,7 +1727,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
         raise Refused("say what the task is, e.g. aw start fix-login codex \"login fails on ...\", "
                       "or give a GitHub issue number: aw start 42 codex")
     name = worktree_name(args.task_id)
-    if args.kind:
+    if args.kind is not None:
         r = resolve_route(args.kind, args.agent, args.model, args.effort)
         args.agent, args.model = r["agent"], r["model"]
         args.effort = r["effort"] if r["agent"] in EFFORT_FLAG_AGENTS and r["model"] else None
@@ -2250,9 +2251,11 @@ def build_parser() -> argparse.ArgumentParser:
                                             "codex, antigravity (omit with --kind)")
     p.add_argument("request", nargs="*", help="what the task is, in plain words (optional "
                                               "for an issue number)")
+    p.set_defaults(start_parser=p)
     p.add_argument("--kind", help="pick agent, model and effort from the routing table "
                                   f"({', '.join(ROUTES)}); see 'route'")
-    p.add_argument("--agent", dest="agent_opt", help="with --kind, override the routed agent")
+    p.add_argument("--agent", dest="agent_opt", metavar="AGENT",
+                   help="with --kind, override the routed agent")
     p.add_argument("--model", help="provider model id (see 'orca agent models')")
     p.add_argument("--effort", help="reasoning effort for --model")
     p.add_argument("--dry-run", action="store_true", help="print the orca command only")
