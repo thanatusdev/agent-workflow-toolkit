@@ -2895,7 +2895,7 @@ class ProviderAdapterTests(Base):
         self.assertNotIn("a launched", out)
 
     def test_preflight_asks_orca_about_each_worktrees_host(self):
-        self.fake("orca", f'if [ "$2" = installed ]; then\n'
+        self.fake("orca", f'{SHOW_OK}\nif [ "$2" = installed ]; then\n'
                           f'  case "$*" in *name:remote*) echo \'{{"ok": true, "result": {{"agents": [{{"id": "codex"}}]}}}}\';'
                           f' exit 0;; esac\n  /bin/cat "{self.installed}"; exit 0; fi\n'
                           f'/bin/cat "{self.reply}"')
@@ -3697,8 +3697,8 @@ class BudgetCommandTests(Base):
         self.switch()
         self.cli("usage", "--set-mode", "economic", "--apply")
         out = self.cli("usage")[1]
-        self.assertIn("1/6 launches (cap recorded at the last launch; 3 under the current mode",
-                      out)
+        self.assertIn("1/6 launches (cap recorded at the last launch, under mode normal; "
+                      "the mode is now economic)", out)
 
     def test_a_reservation_keeps_a_private_ledger_private(self):
         self.switch()
@@ -3736,18 +3736,43 @@ class BudgetCommandTests(Base):
         self.assertEqual(code, wf.REFUSED, out)
         self.assertIn("max_launches 1", out)
 
-    def test_a_refund_leaves_a_later_launchs_profile_alone(self):
-        ctx = wf._budget_ctx(types.SimpleNamespace(profile="balanced"), self.env, self.home)
+    def test_a_refund_keeps_the_profile_of_the_last_remaining_launch(self):
         scope = "t@x"
-        undo = {}
-        wf._budget_check(ctx, scope, "implementer", "codex", "1", record=True, undo=undo)
-        first = wf._read_budget_json(wf._scope_file(self.home, self.env, scope), "l")["launches"][-1]
+        bal = wf._budget_ctx(types.SimpleNamespace(profile="balanced"), self.env, self.home)
         eco = wf._budget_ctx(types.SimpleNamespace(profile="eco"), self.env, self.home)
+        path = wf._scope_file(self.home, self.env, scope)
+        wf._budget_check(bal, scope, "implementer", "codex", "1", record=True)
+        first = wf._read_budget_json(path, "l")["launches"][-1]
         wf._budget_check(eco, scope, "implementer", "codex", "2", record=True)
-        wf._budget_release(ctx, scope, first, undo)  # the first one is not the last any more
-        led = wf._read_budget_json(wf._scope_file(self.home, self.env, scope), "l")
-        self.assertEqual(led["profile"], "eco")
-        self.assertEqual(len(led["launches"]), 1)
+        second = wf._read_budget_json(path, "l")["launches"][-1]
+        wf._budget_release(bal, scope, first)  # not the last launch: the ledger stays eco
+        led = wf._read_budget_json(path, "l")
+        self.assertEqual((led["profile"], len(led["launches"])), ("eco", 1))
+        wf._budget_check(eco, scope, "implementer", "codex", "3", record=True)
+        wf._budget_release(eco, scope, wf._read_budget_json(path, "l")["launches"][-1])
+        self.assertEqual(wf._read_budget_json(path, "l")["profile"], "eco")
+        wf._budget_release(eco, scope, second)  # nothing left: no ledger
+        self.assertFalse(path.exists())
+
+    def test_an_unresolvable_name_selector_is_refused_on_a_real_launch_only(self):
+        orca = (self.bin / "orca").read_text()
+        (self.bin / "orca").write_text(orca.replace(SHOW_OK, '[ "$2" = show ] && exit 1;'))
+        code, out = self.cli("review", "22", "codex", "--worktree", "name:x")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("orca cannot find the worktree name:x", out)
+        self.assertEqual(self.launches(), 0)
+        self.assertEqual(self.cli("review", "22", "codex", "--worktree", "name:x", "--dry-run")[0],
+                         wf.OK)
+
+    def test_the_last_refund_restores_the_earlier_launchs_profile(self):
+        scope = "t@x"
+        bal = wf._budget_ctx(types.SimpleNamespace(profile="balanced"), self.env, self.home)
+        eco = wf._budget_ctx(types.SimpleNamespace(profile="eco"), self.env, self.home)
+        path = wf._scope_file(self.home, self.env, scope)
+        wf._budget_check(bal, scope, "implementer", "codex", "1", record=True)
+        wf._budget_check(eco, scope, "implementer", "codex", "2", record=True)
+        wf._budget_release(eco, scope, wf._read_budget_json(path, "l")["launches"][-1])
+        self.assertEqual(wf._read_budget_json(path, "l")["profile"], "balanced")
 
     def test_a_launch_that_lowers_the_concurrency_holds_back_the_next_task(self):
         self.env["AW_PROFILE"] = "balanced"

@@ -2187,11 +2187,12 @@ def _note_missing_grilling(agent: str, home: Path, env: dict) -> None:
 
 
 def _selector_repo(selector: str | None, env: dict | None = None,
-                   strict: bool = False) -> Path | None:
+                   strict: bool = False, roots: dict | None = None) -> Path | None:
     """The repository a worktree selector points into: the directory of `path:<dir>`, or the
     path `orca worktree show` gives for a name:/id: selector. None (the current directory's
     repository) when there is no selector or Orca cannot resolve it. A launch (`strict`) refuses
-    a name:/id: selector Orca cannot resolve, rather than charge the wrong repository."""
+    a name:/id: selector Orca cannot resolve, rather than charge the wrong repository. `roots`
+    caches _repo_root per directory across many lookups."""
     if not selector:
         return None
     if selector.startswith("path:"):
@@ -2210,9 +2211,13 @@ def _selector_repo(selector: str | None, env: dict | None = None,
                 raise Refused(f"orca cannot find the worktree {selector}, so its repository's "
                               "budget is unknown; check the selector or use path:<dir>")
             return None
-    if target.is_dir() and _repo_root(target):
-        return target
-    return None
+    if not target.is_dir():
+        return None
+    if roots is None:
+        return target if _repo_root(target) else None
+    if target not in roots:
+        roots[target] = _repo_root(target)
+    return target if roots[target] else None
 
 
 def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str = "",
@@ -3306,12 +3311,13 @@ def _workflow_target(data: dict, args, env: dict) -> Path | None:
         return _selector_repo(args.worktree, env, strict=args.apply)
     probe = wfgraph.Scheduler(data, 1)
     probe.propagate_blocked()
-    roots = {}
+    roots, cache = {}, {}
     for t in data["tasks"]:
         if probe.status[t["id"]] == "pending":
-            found = _selector_repo(f"name:{worktree_name(t['id'])}", env, strict=args.apply)
+            found = _selector_repo(f"name:{worktree_name(t['id'])}", env, strict=args.apply,
+                                   roots=cache)
             if found:
-                roots[str(_repo_root(found))] = found
+                roots[str(cache[found])] = found
     if len(roots) > 1:
         raise Refused("the tasks' worktrees are in different repositories ("
                       + ", ".join(sorted(roots)) + "), so one budget cannot apply; "

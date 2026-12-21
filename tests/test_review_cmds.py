@@ -22,7 +22,7 @@ class ReviewCmdBase(tw.Base):
         super().setUp()
         self.log = self.tmp / "orca.log"
         orca = self.bin / "orca"
-        orca.write_text('#!/bin/sh\nfor a in "$@"; do printf \'%s\\n--\\n\' "$a"; done '
+        orca.write_text('#!/bin/sh\n' + tw.SHOW_OK + '\nfor a in "$@"; do printf \'%s\\n--\\n\' "$a"; done '
                         '> "$ORCA_LOG"\nexit 0\n')
         orca.chmod(0o755)
         for name, code in (("ok", 0), ("bad", 1)):
