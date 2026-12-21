@@ -193,6 +193,14 @@ def atomic_write(path: Path, data: bytes, mode: int | None = None) -> None:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
+    try:  # make the rename itself durable; not every platform can open a directory
+        dfd = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
 
 
 def read_target(path: Path, follow_symlinks: bool = False) -> tuple[Path, str | None, int | None]:
@@ -3206,6 +3214,13 @@ def cmd_doctor(args, env: dict, home: Path) -> int:
     return OK  # a missing CLI is a report, not a failure
 
 
+def _host_key(env: dict) -> str:
+    """Which Orca host a launch went to, as a digest (a pairing code is a secret): a lost launch
+    can only be retried on the host that took it."""
+    raw = "\0".join(env.get(k, "") for k in ("ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE"))
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
 def _launch_task(launch: dict, env: dict, retry_op: str | None = None) -> dict:
     """Run one launch and parse it; raise LaunchError on any failure. Orca's own error text
     and operation id are kept so a lost reply can be recovered with --retry-launch."""
@@ -3412,7 +3427,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         str(Path(args.file).expanduser().resolve()).encode()).hexdigest()[:8]
     probe = wfgraph.Scheduler(data, args.concurrency)
     probe.propagate_blocked()  # tasks behind an already-failed dependency never launch
-    launchable = {i for i, st in probe.status.items() if st == "pending"}
+    launchable = {i for i, st in probe.status.items() if st == "pending" or i in (recover or {})}
     # only tasks that will launch are routed: a finished task's fields are never used
     launches = {t["id"]: _task_launch(t, args.worktree, ctx) for t in data["tasks"]
                 if t["id"] in launchable}
@@ -3473,16 +3488,25 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             if tid in sched.attempts:
                 sched.attempts[tid] = e["attempts"] if sched.status[tid] != "pending" else 0
     base = Path.cwd()
+    if resumed:  # an unknown launch may still be editing its checkout, however it was settled
+        for tid, e in state["tasks"].items():
+            lj = e.get("launch") or {}
+            if lj.get("state") in ("launching", "unknown") and lj.get("selector") and e["status"] != "completed":
+                held[lj["selector"]] = tid
+                sched.held.add(tid)
 
     def persist() -> None:  # the run state follows every scheduler change
         if store:
             store.record(state, sched.status, sched.attempts)
 
-    def finish_task(tid: str, ok: bool, retry: bool = True) -> str:
-        """Record an outcome; a completed task keeps the fingerprint a resume checks."""
+    def finish_task(tid: str, ok: bool, retry: bool = True, inputs: str | None = None) -> str:
+        """Record an outcome; a completed task keeps the fingerprint a resume checks. `inputs`
+        is the digest the task was launched with, for one finished after a resume: its inputs
+        may have been edited since, and the agent never saw those edits."""
         res = sched.finish(tid, ok, retry)
         if store and res == "done":
-            state["tasks"][tid].update(wfgraph.runstore.fingerprints(data, base)[tid])
+            fp = wfgraph.runstore.fingerprints(data, base)[tid]
+            state["tasks"][tid].update(fp, inputs=inputs or fp["inputs"])
         persist()
         return res
 
@@ -3498,7 +3522,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         for tid in sorted(recover or {}):
             j = recover[tid]
             ref, session, unsure_t = j.get("reference"), j.get("session", True), j.get("state") != "launched"
-            if unsure_t and j.get("operation_id") and j.get("cmd") and j.get("cwd") == str(base):
+            if unsure_t and j.get("operation_id") and j.get("cmd") and j.get("cwd") == str(base) \
+                    and j.get("host") == _host_key(env):
                 print(f"{tid}: re-issuing the lost launch with operation id {j['operation_id']}")
                 try:
                     got = _launch_task({"cmd": j["cmd"]}, env, retry_op=j["operation_id"])
@@ -3506,13 +3531,14 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                     journal(tid, state="launched", reference=ref, session=session)
                 except wfgraph.providers.LaunchError as exc:
                     print(f"{tid}: retry failed: {exc}")
-                    journal(tid, state="unknown", operation_id=exc.operation_id
-                            or j["operation_id"])
+                    journal(tid, state="unknown", operation_id=j["operation_id"])  # keep the original
             elif unsure_t:
                 print(f"{tid}: its launch result was never recorded"
                       + ("" if j.get("operation_id") else " and Orca named no operation id")
                       + ("" if j.get("cwd") in (None, str(base)) else
                          f" (it started in {_plain(j['cwd'])}, not here)")
+                      + ("" if j.get("host") in (None, _host_key(env)) else
+                         " (it started on another Orca host)")
                       + ": check `orca agent list`")
             if unsure_t:
                 if j.get("selector"):
@@ -3522,7 +3548,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             if ok is None:
                 print("end of input: stopping; launched tasks are left running")
                 return True
-            print(f"{tid}: {finish_task(tid, ok, retry=not unsure_t)}")
+            print(f"{tid}: {finish_task(tid, ok, retry=not unsure_t, inputs=j.get('inputs'))}")
         return False
 
     persist()
@@ -3540,6 +3566,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         dry = []
         for tid in batch:
             sched.start(tid)
+            if store:
+                state["tasks"][tid].pop("launch", None)  # a new attempt never inherits the last one's
             persist()
             ln = launches[tid]
             if args.apply:  # mode, limits and quotas may have changed since the preflight
@@ -3582,7 +3610,9 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 dry.append(tid)  # a dry run assumes success, after the whole batch has started
                 continue
             journal(tid, state="launching", cmd=ln["cmd"], selector=selector[tid], cwd=str(base),
-                    attempt=sched.attempts[tid], operation_id=None, reference=None)
+                    host=_host_key(env), attempt=sched.attempts[tid], operation_id=None,
+                    reference=None, inputs=(wfgraph.runstore.fingerprints(data, base)[tid]["inputs"]
+                                            if store else None))
             try:
                 got = _launch_task(ln, env)
                 sessions[tid] = got["reference"]

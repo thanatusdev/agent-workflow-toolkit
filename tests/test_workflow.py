@@ -3004,6 +3004,70 @@ class ProviderAdapterTests(Base):
         self.assertIn("--retry-launch op-7", runs[1])
         self.assertIn("a: done", out)
 
+    def test_recovered_task_with_retries_left_relaunches(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 2})))
+        self.run_apply(path, "")  # launched; input ends while a runs
+        code, out = self.resume(path, "failed\ndone\n")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.launches()), 2)
+        self.assertIn("a: done", out)
+
+    def test_a_new_attempt_never_inherits_the_previous_launch_record(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 2})))
+        self.run_apply(path, "")
+        real = wf._budget_check
+        calls = []
+
+        def crash_on_retry(*a, **k):
+            calls.append(1)
+            if k.get("retry"):
+                raise KeyboardInterrupt
+            return real(*a, **k)
+        with mock.patch.object(wf, "_budget_check", side_effect=crash_on_retry):
+            with self.assertRaises(KeyboardInterrupt):
+                self.resume(path, "failed\n")
+        entry = json.loads(self.state_file().read_text())["tasks"]["a"]
+        self.assertEqual((entry["status"], entry["attempts"]), ("running", 2))
+        self.assertNotIn("launch", entry)
+
+    def test_task_finished_after_resume_is_stamped_with_its_launch_inputs(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "")
+        Path(path).write_text(json.dumps(wf_data(wf_task("a", provider="codex",
+                                                         objective="a new prompt"))))
+        self.assertEqual(self.resume(path, "done\n")[0], 0)
+        code, out = self.resume(path, "done\n")  # the edit was never seen by the agent: rerun
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.launches()), 2)
+
+    def test_resume_reruns_a_task_whose_declared_doc_changed(self):
+        self.in_tmp()
+        (self.tmp / "spec.md").write_text("one")
+        path = self.write(wf_data(wf_task("a", provider="codex", docs=["spec.md"])))
+        self.run_apply(path, "done\n")
+        self.assertEqual(self.resume(path, "")[0], 0)
+        self.assertEqual(len(self.launches()), 1)
+        (self.tmp / "spec.md").write_text("two")
+        self.assertEqual(self.resume(path, "done\n")[0], 0)
+        self.assertEqual(len(self.launches()), 2)
+
+    def test_unknown_launch_hold_survives_a_later_resume(self):
+        self.in_tmp()
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          "printf 'connection reset'; exit 3")
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        extra = ("--concurrency", "1", "--worktree", "name:w")
+        self.run_apply(path, "", None, *extra)
+        self.assertEqual(len(self.launches()), 1, "first run")
+        self.resume(path, "failed\n", *extra)
+        self.assertEqual(len(self.launches()), 1, "first resume")
+        self.resume(path, "", *extra)  # a is failed, but may still be editing the checkout
+        self.assertEqual(len(self.launches()), 1)
+
     def test_resume_needs_a_stored_run_and_apply(self):
         path = self.write(wf_data(wf_task("a", provider="codex")))
         self.assertEqual(self.cli("workflow", "run", path, "--resume")[0], 2)

@@ -199,7 +199,8 @@ def fingerprints(data: dict, base: Path) -> dict[str, dict]:
                 later.append(tid)
                 continue
             outputs = {p: _hash_file(Path(base) / p) for p in tasks[tid].get("outputs", [])}
-            body = {"task": {k: v for k, v in tasks[tid].items() if k != "status"},
+            docs = {p: _hash_file(Path(base) / p) for p in tasks[tid].get("docs", [])}
+            body = {"task": {k: v for k, v in tasks[tid].items() if k != "status"}, "docs": docs,
                     "deps": {d: [out[d]["inputs"], out[d]["outputs"]] for d in sorted(deps)}}
             out[tid] = {"inputs": hashlib.sha256(
                 json.dumps(body, sort_keys=True).encode()).hexdigest(), "outputs": outputs}
