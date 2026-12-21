@@ -58,14 +58,12 @@ def capabilities(provider: str, cli_found: bool, orca_found: bool) -> dict[str, 
     }
 
 
-def visible(text, keep_newlines: bool = False) -> str:
+def visible(text) -> str:
     """Display form of text that came from outside (Orca replies, selectors, task fields):
-    control characters (ANSI escapes, CR, LF, ...) show as \\xNN escapes so it cannot rewrite
-    the operator's terminal or forge a status line. `keep_newlines` leaves LF alone, for a
-    multi-line plan layout we own."""
-    return "".join(c if (c.isprintable() or (keep_newlines and c == "\n"))
-                   else f"\\x{ord(c):02x}" if ord(c) < 256 else f"\\u{ord(c):04x}"
-                   for c in str(text))
+    every control character (ANSI escapes, CR, LF, ...) shows as a \\xNN escape, so it cannot
+    rewrite the operator's terminal or forge a line that looks like a status message."""
+    return "".join(c if c.isprintable() else f"\\x{ord(c):02x}" if ord(c) < 256
+                   else f"\\u{ord(c):04x}" for c in str(text))
 
 
 class LaunchError(Exception):

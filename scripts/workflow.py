@@ -2956,7 +2956,7 @@ def _run_real(data: dict, args, env: dict) -> int:
         for tid in batch:
             sched.start(tid)
             ln = launches[tid]
-            print("$ " + _visible(" ".join(shlex.quote(c) for c in ln["cmd"]), keep_newlines=True))
+            print("$ " + _visible(" ".join(shlex.quote(c) for c in ln["cmd"])))
             for note in ln["notes"]:
                 print(f"  note: {note}")
             planned += 1

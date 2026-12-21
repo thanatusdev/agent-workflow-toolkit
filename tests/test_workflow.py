@@ -3328,6 +3328,16 @@ class ProviderAdapterTests(Base):
             self.assertIn("prompt receipt is not a known shape", out, body)
             self.assertEqual(len(self.launches()), 1, body)
 
+    def test_launch_display_is_one_line_per_task(self):
+        path = self.write(wf_data(wf_task("a", provider="codex", objective="one\ntwo")))
+        for argv in (("plan", path), ("plan", path, "--worktree", "name:first\nsecond")):
+            out = self.cli("workflow", *argv)[1]
+            cmd = [ln for ln in out.splitlines() if ln.startswith("$ ")]
+            self.assertEqual(len(cmd), 1, out)
+            self.assertIn("--agent codex", cmd[0])
+            self.assertTrue(all(ln.startswith(("$ ", "  ", "plan", "Dry", "run", "workflow")) or not ln
+                                for ln in out.splitlines()), out)
+
     def test_external_text_is_escaped_in_every_diagnostic(self):
         esc = "\\u001b[2J"
         self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "structured", '
