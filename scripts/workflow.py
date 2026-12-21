@@ -2470,14 +2470,13 @@ def _launch_task(launch: dict, env: dict) -> dict:
     except UnicodeDecodeError:
         raise P.LaunchError("orca output is not valid UTF-8", ambiguous=True)
     if done.returncode != 0:
-        unreadable = False
+        unreadable = True  # a signal, a crash or an odd reply may follow a dispatch: unknown
         try:
             doc = P.load_json(out)
             detail = P.error_detail(doc)
-            unreadable = not P.clear_refusal(doc)
+            unreadable = not P.clear_refusal(doc)  # only an explicit refusal is definite
         except ValueError:
-            detail = ""
-            unreadable = bool(out.strip())  # a reply was started but cannot be read
+            detail = ''
         if not detail:
             tail = " ".join(done.stderr.decode("utf-8", errors="replace").split())[:200]
             detail = f": {tail}" if tail else ""
@@ -2502,7 +2501,8 @@ def _orca_installed(env: dict, selector: str | None = None) -> set | None:
         if not isinstance(doc, dict) or doc.get("ok") is not True:
             return None
         agents = doc["result"]["agents"]
-        if not isinstance(agents, list) or not all(isinstance(a, dict) for a in agents):
+        if not isinstance(agents, list) or not all(
+                isinstance(a, dict) and isinstance(a.get("id"), str) and a["id"] for a in agents):
             return None
         return {a["id"] for a in agents}
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):

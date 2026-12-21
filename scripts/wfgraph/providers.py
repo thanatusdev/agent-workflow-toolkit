@@ -109,7 +109,8 @@ def parse_launch(stdout: str) -> dict:
     if not isinstance(result, dict):
         raise LaunchError("orca JSON has no result object", ambiguous=True)
     outcome = result.get("outcome")
-    if not isinstance(outcome, dict):  # a launch always reports how it started
+    if not (isinstance(outcome, dict) and isinstance(outcome.get("kind"), str)
+            and outcome["kind"]):  # a launch always reports which surface it started
         raise LaunchError("orca result has no launch outcome", ambiguous=True)
     session = outcome.get("sessionId") if isinstance(outcome, dict) else None
     if not (isinstance(session, str) and session):

@@ -2748,9 +2748,9 @@ class ProviderAdapterTests(Base):
 
     def test_orca_nonzero_exit_is_a_failed_launch(self):
         path = self.write(wf_data(wf_task("a", provider="codex")))
-        code, out = self.run_apply(path, "", dict(self.env, FAIL_TASK="a"))
+        code, out = self.run_apply(path, "failed\n", dict(self.env, FAIL_TASK="a"))
         self.assertEqual(code, 1)
-        self.assertIn("launch failed: orca exited with status 3", out)
+        self.assertIn("launch result unknown: orca exited with status 3", out)  # may have dispatched
 
     def test_missing_session_id_still_launches_and_falls_back_to_manual(self):
         self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "chat"}}}')
@@ -2779,7 +2779,7 @@ class ProviderAdapterTests(Base):
         self.assertEqual(set(P.capabilities("gemini", True, True).values()) - {"unavailable"},
                          {"supported", "manual"})
         self.assertEqual(P.capabilities("gemini", True, True)["effort"], "manual")
-        self.assertEqual(P.parse_launch('{"ok": true, "result": {"outcome": {}, "agent": {"orca_session_id": "x"}}}')
+        self.assertEqual(P.parse_launch('{"ok": true, "result": {"outcome": {"kind": "chat"}, "agent": {"orca_session_id": "x"}}}')
                          ["session_id"], "x")
         with self.assertRaises(ValueError):
             P.capabilities("nope", True, True)
@@ -2916,13 +2916,13 @@ class ProviderAdapterTests(Base):
 
     def test_prompt_not_delivered_is_ambiguous_and_unconfirmed_warns(self):
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
-        self.reply.write_text('{"ok": true, "result": {"outcome": {"sessionId": "c-1"}, '
+        self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "chat", "sessionId": "c-1"}, '
                               '"prompt": {"outcome": "not-delivered"}}}')
         code, out = self.run_apply(path, "failed\n")
         self.assertEqual(code, 1)
         self.assertIn("prompt was not delivered (reference c-1)", out)
         self.assertEqual(len(self.launches()), 1)
-        self.reply.write_text('{"ok": true, "result": {"outcome": {"sessionId": "c-1"}, '
+        self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "chat", "sessionId": "c-1"}, '
                               '"prompt": {"outcome": "unconfirmed"}}}')
         out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "done\n")[1]
         self.assertIn("a: warning: orca could not confirm the prompt was delivered", out)
@@ -3022,3 +3022,16 @@ class ProviderAdapterTests(Base):
             code, out = self.cli("doctor")
             self.assertEqual(code, 0, bad)
             self.assertIn("`orca agent installed` failed", out)
+
+    # --- regression tests for the sixth Codex review
+
+    def test_orca_killed_by_a_signal_keeps_the_slot(self):
+        self._slot_kept('kill -TERM $$')
+
+    def test_empty_outcome_is_an_unknown_launch(self):
+        self._slot_kept("printf '{\"ok\": true, \"result\": {\"outcome\": {}}}'")
+
+    def test_installed_ids_must_be_strings(self):
+        self.installed.write_text('{"ok":true,"result":{"agents":[{"id":null}]}}')
+        out = self.cli("doctor")[1]
+        self.assertIn("`orca agent installed` failed", out)
