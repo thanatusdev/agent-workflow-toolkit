@@ -1654,8 +1654,10 @@ ROUTES = {
     "review": [("codex", "gpt-6.2-sol", "high", "independent reviewer"),
                ("claude", "claude-opus-5-5", "high", "independent reviewer")],
 }
-EFFORT_FLAG_AGENTS = ("claude", "antigravity")  # CLIs whose --help documents --effort (checked
-# 2026-12: claude --effort, agy --effort; codex sets effort through -c config, gemini unchecked)
+# Agents whose effort is passed to `orca ... --effort`. Orca's --help documents it for agents
+# launched with a model; each CLI was checked 2026-12: claude --effort, agy --effort, codex
+# via its -c model_reasoning_effort config (orca applies it). Gemini CLI is unchecked: advisory.
+EFFORT_FLAG_AGENTS = ("claude", "antigravity", "codex")
 
 
 def resolve_route(kind: str, agent: str | None = None, model: str | None = None,
@@ -1663,38 +1665,50 @@ def resolve_route(kind: str, agent: str | None = None, model: str | None = None,
     if kind not in ROUTES:
         raise Refused(f"unknown kind '{kind}'; valid kinds: {', '.join(ROUTES)}")
     for name, value in (("agent", agent), ("model", model), ("effort", effort)):
-        if value and any(c.isspace() or not c.isprintable() for c in value):  # one key per line
-            raise Refused(f"--{name} must not contain whitespace or control characters")
+        if value is not None and (not value or any(c.isspace() or not c.isprintable()
+                                                   for c in value)):  # one key per line
+            raise Refused(f"--{name} must be non-empty and free of whitespace and "
+                          "control characters")
     tiers = ROUTES[kind]
     if escalate and len(tiers) < 2:
         raise Refused(f"'{kind}' is already at its top tier; escalate by hand "
                       "(split the task or ask the user)")
     r_agent, r_model, r_effort, mode = tiers[1 if escalate else 0]
     over = []
-    if agent and agent != r_agent:
+    if agent is not None and agent != r_agent:
         r_agent, r_model, r_effort = agent, None, None  # table model and effort fit the table's agent
         over.append("agent")
-    elif agent:
+    elif agent is not None:
         over.append("agent")
-    if model:
+    if model is not None:
         r_model = model
         over.append("model")
-    if effort:
+    if effort is not None:
         r_effort = effort
         over.append("effort")
     return {"kind": kind, "agent": r_agent, "model": r_model, "effort": r_effort, "mode": mode,
             "escalated": escalate, "overridden": over}
 
 
+def effort_status(r: dict) -> str:
+    """Why the effort does or doesn't reach orca: 'passed', or 'not passed, <reason>'."""
+    if not r["effort"]:
+        return "not passed, no effort set"
+    if r["agent"] not in EFFORT_FLAG_AGENTS:
+        return f"not passed, advisory ({r['agent']} has no checked effort path)"
+    if not r["model"]:
+        return "not passed, advisory (orca needs a model with --effort)"
+    return "passed"
+
+
 def cmd_route(args, env: dict, home: Path) -> int:
     r = resolve_route(args.kind, args.agent, args.model, args.effort, args.escalate)
-    flagged = r["effort"] and r["agent"] in EFFORT_FLAG_AGENTS and r["model"]
     print(f"kind: {r['kind']}")
     print(f"agent: {r['agent']}")
     print(f"model: {r['model'] or 'provider default'}")
     print(f"effort: {r['effort'] or 'provider default'}")
-    print("effort_passed: " + ("yes" if flagged else
-          f"no, advisory ({r['agent']} has no checked effort flag or no model is set)"))
+    status = effort_status(r)
+    print("effort_passed: " + ("yes" if status == "passed" else "no, " + status.split(", ", 1)[1]))
     print(f"mode: {r['mode']}")
     print(f"escalated: {'yes' if r['escalated'] else 'no'}")
     print(f"overridden: {', '.join(r['overridden']) or 'none'}")
@@ -1720,7 +1734,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
         args.request = ([args.agent] if args.agent else []) + args.request
         args.agent = args.agent_opt
     else:
-        if args.agent_opt:
+        if args.agent_opt is not None:
             raise Refused("--agent needs --kind; without it the agent is the second argument")
         if not args.agent:  # the same argparse error the command gave before --kind existed
             args.start_parser.error("the following arguments are required: agent")
@@ -1741,10 +1755,11 @@ def cmd_start(args, env: dict, home: Path) -> int:
     if args.kind is not None:
         r = resolve_route(args.kind, args.agent, args.model, args.effort)
         args.agent, args.model = r["agent"], r["model"]
-        args.effort = r["effort"] if r["agent"] in EFFORT_FLAG_AGENTS and r["model"] else None
+        status = effort_status(r)
+        args.effort = r["effort"] if status == "passed" else None
         print(f"Route {r['kind']}: {r['agent']}, model {r['model'] or 'default'}, "
               f"effort {r['effort'] or 'default'} "
-              f"({'passed' if args.effort else 'advisory, not passed'}); {r['mode']}; "
+              f"({status}); {r['mode']}; "
               f"overridden: {', '.join(r['overridden']) or 'none'}")
     else:
         args.model = args.model or START_MODELS.get(args.agent)
@@ -2465,7 +2480,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None, env: dict | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    ap = build_parser()
+    args, extra = ap.parse_known_args(argv)
+    if extra:
+        # Python before 3.12 fills the optional positionals with nothing before an option, so
+        # words after it are left over; re-read `start` with its own intermixed parser. Words
+        # after a "--" are literal request words (intermixed parsing would drop that marker).
+        raw = list(sys.argv[1:] if argv is None else argv)
+        if args.cmd != "start" or raw[0] != "start":
+            ap.error("unrecognized arguments: " + " ".join(extra))
+        rest = raw[1:]
+        head, tail = (rest[:rest.index("--")], rest[rest.index("--") + 1:]) \
+            if "--" in rest else (rest, [])
+        ns = args.start_parser.parse_intermixed_args(head, namespace=argparse.Namespace(cmd="start"))
+        words = ([] if ns.agent is None else [ns.agent]) + ns.request + tail
+        ns.agent, ns.request = (words[0], words[1:]) if ns.kind is None and words else (None, words)
+        args = ns
     env = dict(os.environ) if env is None else env
     home = Path(args.home).expanduser() if args.home else Path(env.get("HOME") or Path.home())
     if args.cmd == "plan-global":
