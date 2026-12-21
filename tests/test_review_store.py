@@ -305,5 +305,14 @@ class ReviewFixTests(StoreBase):
             self.fresh()
 
 
+    def test_severity_blocking_mismatch_refused(self):
+        for sev, blocking in (("P1", False), ("P3", True)):
+            with self.subTest(sev=sev):
+                self.mutated(lambda d: d["review"]["findings"][0].update(
+                    severity=sev, blocking=blocking, evidence="e"))
+                with self.assertRaises(rv.ReviewError):
+                    self.fresh()
+
+
 if __name__ == "__main__":
     unittest.main()
