@@ -109,13 +109,9 @@ def _norm(p: str) -> str:
 
 
 def _show(s: str) -> str:
-    """An id for a message: as is when it can be printed, else its repr (a lone surrogate would
-    crash the UTF-8 output)."""
-    try:
-        s.encode("utf-8")
-    except UnicodeEncodeError:
-        return repr(s)
-    return s
+    """An id for a message: as is when printable, else its repr (a lone surrogate would crash the
+    UTF-8 output, a newline would forge a line)."""
+    return s if s.isprintable() else repr(s)
 
 
 def _overlaps(a: str, b: str) -> bool:
@@ -124,8 +120,8 @@ def _overlaps(a: str, b: str) -> bool:
 
 def task_attempts(task: dict) -> int:
     retry = task.get("retry")
-    return retry.get("max_attempts", 1) if isinstance(retry, dict) and _int(
-        retry.get("max_attempts", 1)) else 1
+    n = retry.get("max_attempts", 1) if isinstance(retry, dict) else 1
+    return n if _int(n) and 1 <= n <= 5 else 1  # an invalid policy is reported by the schema
 
 
 def planned_launches(data: dict) -> int:

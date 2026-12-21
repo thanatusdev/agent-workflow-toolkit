@@ -2388,6 +2388,19 @@ class WorkflowValidateTests(Base):
                       wf_task("b", files=["src/ff\u00ed.py"]))
         self.assertEqual(len(self.errors(two)), 1)
 
+    def test_invalid_retry_does_not_distort_the_launch_cap_or_crash(self):
+        huge = {"max_attempts": int("9" * 4300)}
+        errs = self.errors(wf_data(wf_task("a", retry=huge), wf_task("b", retry=huge)))
+        self.assertEqual(len(errs), 2, errs)
+        tasks = [wf_task(f"t{i}") for i in range(11)] + [wf_task("x", retry={"max_attempts": -5})]
+        errs = self.errors(wf_data(*tasks))
+        self.assertTrue(any("exceed the cap" in e for e in errs), errs)
+
+    def test_ownership_message_does_not_forge_lines_from_an_id(self):
+        errs = self.errors(wf_data(wf_task("bad\nforged diagnostic", files=["s.py"]),
+                                   wf_task("b", files=["s.py"])))
+        self.assertTrue(errs and all("\n" not in e for e in errs), errs)
+
     def test_backslash_in_a_path_is_refused_not_rewritten(self):
         errs = self.errors(wf_data(wf_task("a", files=["src\\x.py"])))
         self.assertEqual(len(errs), 1)
