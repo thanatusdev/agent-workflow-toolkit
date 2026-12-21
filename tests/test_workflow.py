@@ -2335,6 +2335,46 @@ class WorkflowValidateTests(Base):
         for bad in (True, 1.0, "1"):
             self.assertEqual(len(self.errors(wf_data(wf_task("a"), version=bad))), 1, bad)
 
+    def test_ownership_resolves_dotdot_after_symlink_and_hard_links_and_unicode(self):
+        (self.tmp / "sub" / "inner").mkdir(parents=True)
+        (self.tmp / "alias").symlink_to(self.tmp / "sub" / "inner")
+        (self.tmp / "sub" / "file").write_text("x")
+        two = lambda a, b: wf_data(wf_task("a", files=[a]), wf_task("b", files=[b]))
+        v = lambda d: wf.wfgraph.validate(d, root=str(self.tmp))
+        self.assertEqual(len(v(two("alias/../file", "sub/file"))), 1)
+        (self.tmp / "outer").mkdir()
+        (self.tmp.parent / "outside-target").mkdir(exist_ok=True)
+        (self.tmp / "esc").symlink_to(self.tmp.parent / "outside-target")
+        self.assertTrue(v(wf_data(wf_task("a", files=["esc/../file"]))))
+        os.link(self.tmp / "sub" / "file", self.tmp / "hard")
+        self.assertEqual(len(v(two("hard", "sub/file"))), 1)
+        self.assertEqual(len(self.errors(two("caf\u00e9.py", "cafe\u0301.py"))), 1)
+
+    def test_done_task_cannot_hide_a_failed_dependency(self):
+        errs = self.errors(wf_data(wf_task("a", status="failed"),
+                                   wf_task("b", ["a"], status="done"), wf_task("c", ["b"])))
+        self.assertEqual(errs, ["task b: initial status done but dependency 'a' is failed"])
+
+    def test_bad_characters_refused_with_root_set(self):
+        for bad in ("src/a\x00.py", "src/\ud800.py"):
+            errs = wf.wfgraph.validate(wf_data(wf_task("a", files=[bad])), root=str(self.tmp))
+            self.assertEqual(len(errs), 1, bad)
+
+    def test_non_regular_file_and_deep_nesting_refused(self):
+        fifo = self.tmp / "pipe.json"
+        os.mkfifo(fifo)
+        with self.assertRaises(wf.wfgraph.WorkflowError):
+            wf.wfgraph.load(fifo)
+        deep = self.tmp / "deep.json"
+        deep.write_text('{"version": 1, "budget": ' + "[" * 100000 + "]" * 100000 + "}")
+        with self.assertRaises(wf.wfgraph.WorkflowError):
+            wf.wfgraph.load(deep)
+
+    def test_override_does_not_mask_a_bad_max_launches_field(self):
+        data = wf_data(wf_task("a"), max_launches="bogus")
+        self.assertEqual(self.errors(data, max_launches=5),
+                         ["max_launches must be a positive integer"])
+
     def test_duplicate_json_members_refused(self):
         p = self.tmp / "dup.json"
         p.write_text('{"version": 1, "tasks": [{"id": "a", "objective": "x", '

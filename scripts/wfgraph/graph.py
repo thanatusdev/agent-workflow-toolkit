@@ -16,6 +16,8 @@ import json
 import os
 import posixpath
 import re
+import stat
+import unicodedata
 from pathlib import Path
 
 SCHEMA_VERSION = 1
@@ -52,12 +54,14 @@ def _no_duplicates(pairs: list) -> dict:
 
 def load(path: Path) -> dict:
     try:
+        if not stat.S_ISREG(os.stat(path).st_mode):  # a named pipe would block forever
+            raise WorkflowError([f"cannot read {path}: not a regular file"])
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise WorkflowError([f"cannot read {path}: {exc}"])
     try:
         data = json.loads(text, object_pairs_hook=_no_duplicates)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:  # RecursionError: absurdly nested arrays
         raise WorkflowError([f"{path} is not valid JSON: {exc}"])
     return data
 
@@ -77,15 +81,29 @@ def _clean(s: str) -> bool:
 
 def _norm(p: str, root: str | None = None) -> str:
     """Case-folded repo-relative path; with `root`, symlinks are resolved first."""
-    n = posixpath.normpath(p.replace("\\", "/")).strip("/")
+    raw = p.replace("\\", "/")
+    n = posixpath.normpath(raw).strip("/")
     if root is not None:
+        # Resolve the raw path: `..` after a symlink means the link target's parent, so it
+        # must not be collapsed textually first.
         real_root = os.path.realpath(root)
-        real = os.path.realpath(os.path.join(real_root, n))
+        real = os.path.realpath(os.path.join(real_root, raw.lstrip("/")))
         if real == real_root or real.startswith(real_root + os.sep):
             n = os.path.relpath(real, real_root).replace(os.sep, "/")
         else:
             n = "../" + n  # resolves outside the repo: _check_task refuses it
-    return n.casefold()
+    return unicodedata.normalize("NFC", n).casefold()
+
+
+def _identity(p: str, root: str | None):
+    """(device, inode) of an existing owned file, so hard links count as one owner."""
+    if root is None:
+        return None
+    try:
+        st = os.stat(os.path.join(os.path.realpath(root), p.replace("\\", "/").lstrip("/")))
+    except (OSError, ValueError):
+        return None
+    return (st.st_dev, st.st_ino) if stat.S_ISREG(st.st_mode) else None
 
 
 def _overlaps(a: str, b: str) -> bool:
@@ -126,10 +144,11 @@ def _check_task(t: dict, where: str, errors: list[str], root: str | None = None)
             errors.append(f"{where}: {key} must be a list of non-empty strings")
     for key in ("files", "docs", "outputs"):
         for p in t.get(key, []) if _strs(t.get(key, [])) else []:
-            n = _norm(p, root)
             if not _clean(p):
                 errors.append(f"{where}: {key} path {p!r} has control characters")
-            elif p.startswith("/") or n == ".." or n.startswith("../") or n in ("", "."):
+                continue
+            n = _norm(p, root)
+            if p.startswith("/") or n == ".." or n.startswith("../") or n in ("", "."):
                 errors.append(f"{where}: {key} path {p!r} must be relative and inside the repo")
     if "validation" in t:
         cmds = t["validation"]
@@ -196,7 +215,11 @@ def validate(data, max_launches: int | None = None, root: str | None = None) -> 
         errors.append("name must be a string")
     cap = max_launches if max_launches is not None else data.get("max_launches",
                                                                    DEFAULT_MAX_LAUNCHES)
-    if not _int(cap) or cap < 1:
+    declared = data.get("max_launches", DEFAULT_MAX_LAUNCHES)
+    if not _int(declared) or declared < 1:  # a runtime override must not mask a bad field
+        errors.append("max_launches must be a positive integer")
+        cap = None
+    elif not _int(cap) or cap < 1:
         errors.append("max_launches must be a positive integer")
         cap = None
     tasks = data.get("tasks")
@@ -223,7 +246,14 @@ def validate(data, max_launches: int | None = None, root: str | None = None) -> 
                 deps.setdefault(tid, list(t.get("depends_on", [])))
         _check_task(t, where, errors, root)
 
+    status = {t["id"]: t.get("status", "pending") for t in tasks
+              if isinstance(t, dict) and isinstance(t.get("id"), str)}
     for tid in sorted(deps):
+        if status.get(tid) == "done":
+            for d in deps[tid]:
+                if d in status and status[d] != "done":
+                    errors.append(f"task {tid}: initial status done but dependency {d!r} "
+                                  f"is {status[d]}")
         for d in deps[tid]:
             if d == tid:
                 errors.append(f"task {tid}: depends on itself")
@@ -233,14 +263,15 @@ def validate(data, max_launches: int | None = None, root: str | None = None) -> 
     if cycle:
         errors.append("dependency cycle: " + " -> ".join(cycle))
 
-    owners: list[tuple[str, str, str]] = []  # (normalized path, task id, as written)
+    owners: list[tuple[str, str, str, object]] = []  # (path, task id, as written, file identity)
     for t in tasks:
         if isinstance(t, dict) and isinstance(t.get("id"), str) and _strs(t.get("files", [])):
-            owners += [(_norm(p, root), t["id"], p) for p in t.get("files", []) if _clean(p)]
+            owners += [(_norm(p, root), t["id"], p, _identity(p, root)) for p in t.get("files", []) if _clean(p)]
     reported: set[tuple[str, str]] = set()
-    for i, (pa, ta, wa) in enumerate(owners):
-        for pb, tb, wb in owners[i + 1:]:
-            if ta != tb and _overlaps(pa, pb) and (ta, tb) not in reported:
+    for i, (pa, ta, wa, ia) in enumerate(owners):
+        for pb, tb, wb, ib in owners[i + 1:]:
+            same = ia is not None and ia == ib  # hard links to one file
+            if ta != tb and (same or _overlaps(pa, pb)) and (ta, tb) not in reported:
                 reported.add((ta, tb))
                 errors.append(f"tasks {ta} and {tb} both own {wa!r}"
                               + ("" if pa == pb else f" / {wb!r}"))

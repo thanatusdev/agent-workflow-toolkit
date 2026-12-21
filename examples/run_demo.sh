@@ -84,3 +84,7 @@ printf '# Claude-only notes\n' > "$R/CLAUDE.md"
 run bootstrap-project "$R" --home "$H" --apply
 run check-project "$R" --home "$H"
 echo; echo "--- resulting CLAUDE.md ---"; cat "$R/CLAUDE.md"
+
+echo; echo "### Workflow graph: validate, then a mock run (no agent is launched)"
+cp "$(dirname "$0")/workflow.example.json" "$T/workflow.json"
+(cd "$T" && run workflow validate workflow.json && run workflow run workflow.json --mock && run workflow run workflow.json --mock --fail plan)
