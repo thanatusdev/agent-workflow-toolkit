@@ -2434,10 +2434,16 @@ def _host_state(env: dict) -> dict:
 def cmd_doctor(args, env: dict, home: Path) -> int:
     host = _host_state(env)
     print(f"orca: {host['orca'] or 'not found on PATH (launches become manual)'}")
+    listed = _orca_installed(env)  # authoritative when readable: custom commands, disabled agents
     for prov, (exe, orca_id) in wfgraph.providers.PROVIDERS.items():
         path = host["cli"][prov]
-        caps = wfgraph.providers.capabilities(prov, bool(path), bool(host["orca"]))
-        print(f"{prov}: {'available (' + path + ')' if path else 'unavailable (' + exe + ' not on PATH)'}")
+        if listed is not None:
+            ok, shown = orca_id in listed, f"orca lists {orca_id}"
+            why = "orca does not list it"
+        else:
+            ok, shown, why = bool(path), str(path), f"{exe} not on PATH"
+        caps = wfgraph.providers.capabilities(prov, ok, bool(host["orca"]))
+        print(f"{prov}: {'available (' + shown + ')' if ok else 'unavailable (' + why + ')'}")
         print("  " + ", ".join(f"{c} {caps[c]}" for c in wfgraph.providers.CAPABILITIES))
     return OK  # a missing CLI is a report, not a failure
 
@@ -2454,7 +2460,10 @@ def _launch_task(launch: dict, env: dict) -> dict:
                               timeout=LAUNCH_TIMEOUT_SECONDS)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:  # ValueError: NUL in an argument
         raise P.LaunchError(f"could not run orca: {exc}")
-    out = done.stdout.decode("utf-8", errors="replace")
+    try:
+        out = done.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        raise P.LaunchError("orca output is not valid UTF-8")
     if done.returncode != 0:
         try:
             detail = P.error_detail(json.loads(out))
@@ -2467,36 +2476,43 @@ def _launch_task(launch: dict, env: dict) -> dict:
     return P.parse_launch(out)
 
 
-def _orca_installed(env: dict) -> set | None:
-    """Agent ids `orca agent installed --json` lists (it knows custom commands and SSH hosts),
-    or None when that cannot be read, in which case nothing is refused on its account."""
+def _orca_installed(env: dict, selector: str | None = None) -> set | None:
+    """Agent ids `orca agent installed --json` lists (it knows custom commands, disabled agents
+    and, with a worktree selector, that workspace's SSH or WSL host), or None when that cannot
+    be read, in which case nothing is refused on its account."""
     exe = shutil.which("orca", path=env.get("PATH", ""))
     if not exe:
         return None
+    cmd = [exe, "agent", "installed"] + (["--worktree", selector] if selector else []) + ["--json"]
     try:
-        done = subprocess.run([exe, "agent", "installed", "--json"], env=env,
-                              capture_output=True, timeout=LAUNCH_TIMEOUT_SECONDS)
+        done = subprocess.run(cmd, env=env, capture_output=True, timeout=LAUNCH_TIMEOUT_SECONDS)
         agents = json.loads(done.stdout.decode("utf-8", errors="replace"))["result"]["agents"]
         return {a["id"] for a in agents}
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
         return None
 
 
-def _concurrent_pairs(data: dict) -> list[tuple[str, str]]:
-    """Task pairs where neither depends (transitively) on the other: they may run together."""
-    deps = {t["id"]: set(t.get("depends_on", [])) for t in data["tasks"]}
+def _concurrent_pairs(data: dict, launchable: set) -> list[tuple[str, str]]:
+    """Launchable task pairs where neither depends (transitively) on the other: they may run
+    together. Iterative, so a deep chain cannot overflow the stack."""
+    deps = {t["id"]: list(t.get("depends_on", [])) for t in data["tasks"]}
     up: dict[str, set] = {}
-
-    def anc(i):
-        if i not in up:
-            up[i] = set()
-            for d in deps[i]:
-                up[i] |= {d} | anc(d)
-        return up[i]
-
-    ids = sorted(deps)
+    for root in sorted(deps):
+        stack = [root]
+        while stack:
+            node = stack[-1]
+            if node in up:
+                stack.pop()
+                continue
+            todo = [d for d in deps[node] if d not in up]
+            if todo:
+                stack.extend(todo)
+                continue
+            up[node] = set().union(*[{d} | up[d] for d in deps[node]]) if deps[node] else set()
+            stack.pop()
+    ids = sorted(launchable)
     return [(a, b) for n, a in enumerate(ids) for b in ids[n + 1:]
-            if a not in anc(b) and b not in anc(a)]
+            if a not in up[b] and b not in up[a]]
 
 
 def _ask_completion(tid: str, session: str | None) -> bool | None:
@@ -2514,22 +2530,29 @@ def _ask_completion(tid: str, session: str | None) -> bool | None:
 def _run_real(data: dict, args, env: dict) -> int:
     launches = {t["id"]: _task_launch(t, args.worktree) for t in data["tasks"]}
     selector = {i: launches[i]["cmd"][launches[i]["cmd"].index("--worktree") + 1] for i in launches}
-    shared = [f"{a} and {b} ({selector[a]})" for a, b in _concurrent_pairs(data)
+    probe = wfgraph.Scheduler(data, args.concurrency)
+    probe.propagate_blocked()  # tasks behind an already-failed dependency never launch
+    launchable = {i for i, st in probe.status.items() if st == "pending"}
+    shared = [f"{a} and {b} ({selector[a]})"
+              for a, b in (_concurrent_pairs(data, launchable) if args.concurrency > 1 else [])
               if selector[a] == selector[b]]
     if shared:
         raise Refused("tasks that can run at the same time would share one worktree: "
                       + "; ".join(shared) + ". Give each its own worktree: use distinct task "
-                      "IDs (21 and issue-21 both map to name:issue-21), or drop --worktree.")
+                      "IDs (21 and issue-21 both map to name:issue-21), drop --worktree, or "
+                      "use --concurrency 1.")
     if args.apply:
         if not shutil.which("orca", path=env.get("PATH", "")):
             raise Refused("'orca' is not on PATH; nothing was launched")
-        installed = _orca_installed(env)
-        pending = {launches[t["id"]]["agent"] for t in data["tasks"]
-                   if t.get("status", "pending") == "pending"}
-        missing = sorted(pending - installed) if installed is not None else []
+        missing = set()
+        for sel in sorted({selector[i] for i in launchable}):  # each workspace's own host
+            installed = _orca_installed(env, sel)
+            if installed is not None:
+                missing |= {launches[i]["agent"] for i in launchable
+                            if selector[i] == sel and launches[i]["agent"] not in installed}
         if missing:
-            raise Refused("orca does not list these agents as installed: " + ", ".join(missing)
-                          + "; nothing was launched")
+            raise Refused("orca does not list these agents as installed: "
+                          + ", ".join(sorted(missing)) + "; nothing was launched")
     planned = 0
     sched = wfgraph.Scheduler(data, args.concurrency)
     stopped = False

@@ -2667,7 +2667,7 @@ class ProviderAdapterTests(Base):
         self.assertEqual(code, 0)
         self.assertIn("claude: available", out)
         self.assertIn("antigravity: available", out)
-        self.assertIn("gemini: unavailable (gemini not on PATH)", out)
+        self.assertIn("gemini: unavailable (orca does not list it)", out)
         self.assertIn("launch supported", out)
         self.assertIn("structured_result manual", out)
         self.assertIn("usage unavailable", out)
@@ -2814,7 +2814,7 @@ class ProviderAdapterTests(Base):
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
         code, out = self.run_apply(path, "")
         self.assertEqual(code, 1)
-        self.assertIn("a: launch failed: orca did not print JSON", out)
+        self.assertIn("a: launch failed: orca output is not valid UTF-8", out)
         self.assertIn("blocked (a dependency failed, never started): b", out)
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
                           f'/bin/cat "{self.reply}"')
@@ -2851,3 +2851,56 @@ class ProviderAdapterTests(Base):
     def test_plan_counts_only_launches_it_prints(self):
         out = self.cli("workflow", "plan", self.write(wf_data(wf_task("a", status="done"))))[1]
         self.assertIn("plan: 0 launches", out)
+
+    # --- regression tests for the second Codex review
+
+    def test_invalid_utf8_in_a_reply_is_a_failed_launch(self):
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          'printf \'{"ok": true, "result": {"outcome": {"sessionId": "a\\377b"}}}\'')
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
+        code, out = self.run_apply(path, "done\ndone\n")
+        self.assertEqual(code, 1)
+        self.assertIn("not valid UTF-8", out)
+        self.assertNotIn("a launched", out)
+
+    def test_preflight_asks_orca_about_each_worktrees_host(self):
+        self.fake("orca", f'if [ "$2" = installed ]; then\n'
+                          f'  case "$*" in *name:remote*) echo \'{{"ok": true, "result": {{"agents": [{{"id": "codex"}}]}}}}\';'
+                          f' exit 0;; esac\n  /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'/bin/cat "{self.reply}"')
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.assertEqual(self.run_apply(path, "done\n", None, "--worktree", "name:remote")[0], 0)
+        path = self.write(wf_data(wf_task("a", provider="claude")))
+        code, out = self.run_apply(path, "", None, "--worktree", "name:remote")
+        self.assertEqual(code, 2)
+        self.assertIn("claude", out)
+
+    def test_doctor_follows_orcas_installed_list_not_only_path(self):
+        self.installed.write_text('{"ok": true, "result": {"agents": [{"id": "claude"}]}}')
+        out = self.cli("doctor")[1]  # codex is on the fake PATH but orca does not list it
+        self.assertIn("codex: unavailable (orca does not list it)", out)
+        self.assertIn("claude: available (orca lists claude)", out)
+
+    def test_a_provider_behind_a_failed_dependency_does_not_block_other_work(self):
+        path = self.write(wf_data(wf_task("a", provider="codex", status="failed"),
+                                  wf_task("b", ["a"], provider="gemini"),
+                                  wf_task("c", provider="codex")))
+        code, out = self.run_apply(path, "done\n")
+        self.assertEqual(code, 1, out)  # b blocked, c ran
+        self.assertIn("c launched", out)
+        self.assertIn("blocked (a dependency failed, never started): b", out)
+
+    def test_deep_chains_do_not_overflow_the_worktree_check(self):
+        n = 1100
+        tasks = [wf_task(f"t{i}", [f"t{i-1}"] if i else [], provider="codex") for i in range(n)]
+        tasks.reverse()
+        path = self.write(wf_data(*tasks, max_launches=n))
+        code, out = self.cli("workflow", "plan", path)
+        self.assertEqual(code, 0, out[-300:])
+
+    def test_shared_worktree_is_fine_when_tasks_cannot_overlap(self):
+        two = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        self.assertEqual(self.cli("workflow", "plan", two, "--worktree", "name:s", "--concurrency", "1")[0], 0)
+        done = self.write(wf_data(wf_task("a", provider="codex", status="done"),
+                                  wf_task("b", provider="codex")))
+        self.assertEqual(self.cli("workflow", "plan", done, "--worktree", "name:s")[0], 0)
