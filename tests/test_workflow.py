@@ -832,7 +832,7 @@ class SkillContentTests(unittest.TestCase):
         # These load into agent sessions (the rules every session, a skill on each use),
         # so every word costs tokens. Raise a budget only deliberately.
         budgets = {wf.RULES_FILE: 650,
-                   wf.SKILLS_DIR / "task-sizing" / "SKILL.md": 1100,
+                   wf.SKILLS_DIR / "task-sizing" / "SKILL.md": 840,
                    wf.SKILLS_DIR / "task-handoff" / "SKILL.md": 650}
         for path, budget in budgets.items():
             words = len(path.read_text(encoding="utf-8").split())
@@ -1030,6 +1030,10 @@ class RouteTests(Base):
     def test_override_with_a_newline_is_refused(self):
         self.assertEqual(self.cli("route", "fix", "--model", "x\nagent: bogus")[0], wf.REFUSED)
         self.assertEqual(self.cli("route", "fix", "--effort", "a b")[0], wf.REFUSED)
+        for flag in ("--agent", "--model", "--effort"):
+            self.assertEqual(self.cli("route", "fix", flag, "")[0], wf.REFUSED, flag)
+        self.assertEqual(self.cli("start", "t", "--kind", "plan", "--agent", "", "x",
+                                  "--dry-run")[0], wf.REFUSED)
         self.assertEqual(self.cli("route", "fix", "--model", "x\u2028agent:bogus")[0],
                          wf.REFUSED)
 
@@ -1043,7 +1047,11 @@ class RouteTests(Base):
 
     def test_effort_is_passed_only_for_clis_with_a_flag(self):
         self.assertTrue(self.kv("plan")[1]["effort_passed"].startswith("yes"))
-        self.assertTrue(self.kv("fix")[1]["effort_passed"].startswith("no, advisory"))
+        self.assertTrue(self.kv("fix")[1]["effort_passed"].startswith("yes"))
+        self.assertFalse(self.kv("fix", "--agent", "gemini", "--model", "m", "--effort", "high")[1]
+                         ["effort_passed"].startswith("yes"))
+        no_effort = self.kv("fix", "--agent", "claude", "--model", "opusplan")[1]
+        self.assertEqual(no_effort["effort_passed"], "no, no effort set")
 
     def test_route_agents_are_known_clis(self):
         for tiers in wf.ROUTES.values():
@@ -1139,13 +1147,17 @@ class OrcaShortcutTests(Base):
         self.assertEqual(args[args.index("--model") + 1], "claude-sonnet-5-5")
         self.assertEqual(args[args.index("--effort") + 1], "medium")
         self.assertIn("Task t: x", args[args.index("--prompt") + 1])
-        # codex has no checked effort flag: the model is passed, the effort is advisory
-        code, out = self.cli("start", "t", "--kind", "fix", "x")
+        code, out = self.cli("start", "t", "--kind", "fix", "--effort", "high", "x")
         self.assertEqual(code, wf.OK, out)
         args = self.orca_args()
         self.assertEqual(args[args.index("--agent") + 1], "codex")
         self.assertEqual(args[args.index("--model") + 1], "gpt-6.2-sol")
-        self.assertNotIn("--effort", args)
+        self.assertEqual(args[args.index("--effort") + 1], "high")
+        # an agent whose effort path is unchecked (gemini): model passed, effort advisory
+        code, out = self.cli("start", "t", "--kind", "fix", "--agent", "gemini", "--model", "m",
+                             "--effort", "high", "x")
+        self.assertEqual(code, wf.OK, out)
+        self.assertNotIn("--effort", self.orca_args())
         self.assertIn("advisory", out)
 
     def test_start_accepts_an_option_between_agent_and_request(self):
