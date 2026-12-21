@@ -1824,14 +1824,17 @@ def _relaunch(args, env: dict, role: str, note: str) -> int:
     root = Path(git_toplevel(Path.cwd()) or ".")
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
-    if role == "reviewer" and env.get(ORCA_SESSION_ENV):
+    if role == "reviewer" and any(env.get(v) for v in ORCA_SESSION_ENVS):
         return _run_worker(selector, args.agent, args.model, args.effort, prompt, env,
                            args.dry_run)
     cmd = _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
     return _run_orca(cmd, env, args.dry_run)
 
 
-ORCA_SESSION_ENV = "ORCA_AGENT_SESSION_ID"  # set by Orca in an agent's terminal
+# Orca documents no single "inside an agent session" marker. ORCA_TERMINAL_HANDLE is documented
+# (a terminal agent's own handle, "when set"); ORCA_AGENT_SESSION_ID is only observed in agent
+# chats (Orca's guides say "Orca session ID" but never name this variable).
+ORCA_SESSION_ENVS = ("ORCA_TERMINAL_HANDLE", "ORCA_AGENT_SESSION_ID")
 
 
 def _run_worker(selector: str, agent: str, model: str | None, effort: str | None, prompt: str,

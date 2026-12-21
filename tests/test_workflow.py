@@ -1169,6 +1169,11 @@ class OrcaShortcutTests(Base):
         self.assertEqual(opt("--spec-file"), (self.tmp / "spec.copy.path").read_text())
         self.assertFalse(Path(opt("--spec-file")).exists())  # temp file removed
 
+    def test_review_detects_a_terminal_agent_by_its_handle(self):
+        env = {**self.env, "ORCA_TERMINAL_HANDLE": "term_1"}
+        self.assertEqual(self.cli("review", "t3", "codex", env=env)[0], wf.OK)
+        self.assertEqual(self.orca_args()[:2], ["orchestration", "worker-start"])
+
     def test_review_dry_run_in_an_orca_session_writes_no_spec_file(self):
         env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1", "TMPDIR": str(self.tmp / "t")}
         (self.tmp / "t").mkdir()
