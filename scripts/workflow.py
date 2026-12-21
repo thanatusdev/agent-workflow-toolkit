@@ -3413,14 +3413,17 @@ def _workflow_target(data: dict, args, env: dict) -> Path | None:
     return next(iter(roots.values()), None)
 
 
-def _may_retry(recover: dict | None, resumed: dict | None, data: dict, launches: dict) -> set:
+def _may_retry(recover: dict | None, resumed: dict | None, data: dict, launches: dict,
+               env: dict) -> set:
     """Recovered tasks that may launch again: a known launch with attempts left. One whose launch
     is unknown, refused or out of attempts is only settled, never relaunched. A lost launch with an operation id may be replayed
     and then answered failed, so it counts."""
     tasks = {t["id"]: t for t in data["tasks"]}
     return {tid for tid, j in (recover or {}).items()
             if tid in launches and j.get("state") != "refused"
-            and (j.get("state") == "launched" or (j.get("operation_id") and j.get("cmd")))
+            and (j.get("state") == "launched"
+                 or (j.get("operation_id") and j.get("cmd") and j.get("cwd") == str(Path.cwd())
+                     and j.get("host") == _host_key(env)))  # replay only works from where it began
             and resumed["tasks"][tid]["attempts"] < wfgraph.graph.task_attempts(tasks[tid])}
 
 
@@ -3479,7 +3482,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                       "no process can receive: "
                       + ", ".join(bad) + "; nothing was launched")
     shared = [_visible(f"{a} and {b} ({selector[a]})")
-              for a, b in (_concurrent_pairs(data, launchable | _may_retry(recover, resumed, data, launches), selector)
+              for a, b in (_concurrent_pairs(data, launchable | _may_retry(recover, resumed, data, launches, env), selector)
                            if args.concurrency > 1 else [])]
     if shared:
         raise Refused("tasks that can run at the same time would share one worktree: "
@@ -3594,6 +3597,17 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             if ok is None:
                 print("end of input: stopping; launched tasks are left running")
                 return True
+            now_inputs = wfgraph.runstore.fingerprints(data, base, bases)[tid]["inputs"]
+            if ok and j.get("inputs") and j["inputs"] != now_inputs:
+                # the agent worked from an older definition: its work stands as that, but this
+                # task, as it is defined now, has not run
+                print(f"{tid}: its definition or inputs changed after it was launched; "
+                      "it will run again")
+                sched.defer(tid)  # running -> pending through the scheduler's own bookkeeping
+                sched.attempts[tid] = 0
+                state["tasks"][tid].pop("launch", None)
+                persist()
+                continue
             print(f"{tid}: {finish_task(tid, ok, retry=not unsure_t and tid in launches, inputs=j.get('inputs'))}")
         return False
 

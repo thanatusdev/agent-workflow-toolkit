@@ -3038,9 +3038,11 @@ class ProviderAdapterTests(Base):
         self.run_apply(path, "")
         Path(path).write_text(json.dumps(wf_data(wf_task("a", provider="codex",
                                                          objective="a new prompt"))))
-        self.assertEqual(self.resume(path, "done\n")[0], 0)
-        code, out = self.resume(path, "done\n")  # the edit was never seen by the agent: rerun
+        code, out = self.resume(path, "done\ndone\n")  # the edit was never seen: it runs again
         self.assertEqual(code, 0, out)
+        self.assertIn("will run again", out)
+        self.assertEqual(len(self.launches()), 2)
+        self.assertEqual(self.resume(path, "")[0], 0)
         self.assertEqual(len(self.launches()), 2)
 
     def test_resume_reruns_a_task_whose_declared_doc_changed(self):
@@ -3174,10 +3176,10 @@ class ProviderAdapterTests(Base):
         self.run_apply(path, "")  # p running
         Path(path).write_text(json.dumps(wf_data(wf_task("p", provider="codex", objective="new"),
                                                  wf_task("c", ["p"], provider="codex"))))
-        self.resume(path, "done\ndone\n")
-        self.assertEqual(len(self.launches()), 2)
-        self.resume(path, "done\ndone\n")  # p's inputs changed after it ran: both run again
-        self.assertEqual(len(self.launches()), 4)
+        self.resume(path, "done\ndone\ndone\n")  # p settles, runs again, then c runs
+        self.assertEqual(len(self.launches()), 3)
+        self.assertEqual(self.resume(path, "")[0], 0)
+        self.assertEqual(len(self.launches()), 3)
 
     def test_resume_refuses_a_running_task_removed_from_the_graph(self):
         self.in_tmp()
@@ -3263,6 +3265,39 @@ class ProviderAdapterTests(Base):
         Path(path).write_text(json.dumps(wf_data(wf_task("a", provider="codex"))))
         self.assertEqual(self.resume(path, "")[0], 0)
         self.assertEqual(self.cli("workflow", "status", path)[0], 0)
+
+    def test_removed_then_readded_unknown_launch_is_never_launched_twice(self):
+        self.in_tmp()
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'case "$*" in *"task b"*) /bin/cat "{self.reply}"; exit 0;; esac\n'
+                          "printf 'connection reset'; exit 3")
+        both = wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex"))
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "")  # a: unknown launch
+        self.resume(path, "failed\n")
+        Path(path).write_text(json.dumps(wf_data(wf_task("b", provider="codex"))))
+        self.resume(path, "done\n")
+        Path(path).write_text(json.dumps(both))
+        self.resume(path, "")
+        self.assertEqual(sum("task a" in x for x in self.launches()), 1)
+
+    def test_replay_unavailable_from_another_directory_is_not_a_retry_risk(self):
+        self.in_tmp()
+        lost = '{"ok": false, "error": {"message": "reply lost", "operationId": "op-7"}}'
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          'case "$*" in *--retry-launch*) ;; *) printf \'%s\' \''
+                          + lost + f"' ; exit 3;; esac\n/bin/cat \"{self.reply}\"")
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 2}),
+                                  wf_task("b", provider="codex")))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        other = self.tmp / "elsewhere"
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        os.chdir(other)  # in_tmp restores the original directory afterwards
+        code, out = self.resume(path, "failed\ndone\n", "--concurrency", "2",
+                                "--worktree", "name:w")
+        self.assertNotEqual(code, 2, out)
 
     def test_resume_needs_a_stored_run_and_apply(self):
         path = self.write(wf_data(wf_task("a", provider="codex")))

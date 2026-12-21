@@ -228,7 +228,10 @@ def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None) -> t
                                 "in the workflow; put it back to settle it, or remove the run "
                                 "state after checking `orca agent list`")
     for tid in [i for i in doc["tasks"] if i not in in_graph]:
-        del doc["tasks"][tid]  # a task taken out of the graph is no longer part of the run
+        # a task taken out of the graph leaves the run, unless an agent may still be working on
+        # it: that journal stays, so putting the task back never launches it a second time
+        if (doc["tasks"][tid].get("launch") or {}).get("state") not in ("launching", "unknown"):
+            del doc["tasks"][tid]
     status: dict[str, str] = {}
     recover: dict[str, dict] = {}
     for t in data["tasks"]:
