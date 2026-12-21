@@ -106,7 +106,7 @@ class Scheduler:
         """Take back a start that never launched (the cap dropped meanwhile): pending again."""
         if self.status[tid] != "running":
             raise ValueError(f"task {tid} is not running")
-        self.status[tid] = "pending"
+        self._set(tid, "pending")  # keeps the running and ready sets in step
         self.attempts[tid] -= 1
 
     def finish(self, tid: str, ok: bool, retry: bool = True) -> str:

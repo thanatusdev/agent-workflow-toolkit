@@ -31,8 +31,8 @@ $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply
   task-handoff: install (1 file)
   task-sizing: install (1 file)
 
-Applied to 2 file(s) and 4 skill(s). Backup id: 20261221T212605Z
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T212605Z --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261221T214422Z
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T214422Z --apply
 [exit 0]
 
 $ workflow.py check-global --home <tmp>/home --targets claude,codex
@@ -109,8 +109,8 @@ $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply --
   task-handoff: no change (already current)
   task-sizing: update in place (1 file changed)
 
-Applied to 1 skill(s). Backup id: 20261221T212605Z-1
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T212605Z-1 --apply
+Applied to 1 skill(s). Backup id: 20261221T214422Z-1
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T214422Z-1 --apply
 [exit 0]
 
 ### Precedence problem: a Codex override file hides AGENTS.md
@@ -134,20 +134,20 @@ $ workflow.py uninstall-global --home <tmp>/home --targets claude,codex --apply
   task-handoff: remove the files agent-workflow installed
   task-sizing: remove the files agent-workflow installed
 
-Applied to 2 file(s) and 4 skill(s). Backup id: 20261221T212606Z
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T212606Z --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261221T214422Z-2
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T214422Z-2 --apply
 [exit 0]
 --- CLAUDE.md after uninstall ---
 # My personal preferences
 Use British spelling.
 
 $ workflow.py backups --home <tmp>/home
-20261221T212605Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
-20261221T212605Z-1  install-global  <tmp>/home/.agents/skills/task-sizing/SKILL.md
-20261221T212606Z  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
+20261221T214422Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
+20261221T214422Z-1  install-global  <tmp>/home/.agents/skills/task-sizing/SKILL.md
+20261221T214422Z-2  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
 [exit 0]
 
-$ workflow.py restore 20261221T212606Z --home <tmp>/home --apply
+$ workflow.py restore 20261221T214422Z-2 --home <tmp>/home --apply
 <tmp>/home/.claude/CLAUDE.md: restore previous content
 <tmp>/home/.codex/AGENTS.md: restore previous content
 <tmp>/home/.claude/skills/task-handoff/SKILL.md: restore previous content
@@ -159,7 +159,7 @@ $ workflow.py restore 20261221T212606Z --home <tmp>/home --apply
 <tmp>/home/.agents/skills/task-sizing/SKILL.md: restore previous content
 <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json: restore previous content
 
-Restored. The state before this restore is saved as backup 20261221T212606Z-1.
+Restored. The state before this restore is saved as backup 20261221T214422Z-3.
 [exit 0]
 --- CLAUDE.md after restore (first 4 lines) ---
 # My personal preferences
@@ -236,7 +236,7 @@ Dry run: nothing downloaded. --apply runs the command(s) above: npx fetches skil
 $ workflow.py new-task <tmp>/new-repo T-1 --home <tmp>/home --apply
   create docs/agent/tasks/T-1/TASK.md
   create docs/agent/tasks/T-1/HANDOFF.md
-  base 506aada, branch feat/T-1
+  base f018167, branch feat/T-1
 
 Created. Commit these files on the task's branch.
 [exit 0]
@@ -424,20 +424,10 @@ profile: eco, mode: normal
 provider antigravity: no quota entered
 provider claude: no quota entered
 provider codex: no quota entered
-$ orca agent launch --worktree name:plan --agent claude --model claude-opus-5-5 --effort high --prompt 'Workflow task plan: Plan the change
-Read first: AGENTS.md
-Write: docs/plan.md
-Acceptance: plan lists scope and checks
-Follow AGENTS.md. Don'"'"'t push or merge. Say clearly when you are done.' --json
-$ orca agent launch --worktree name:api --agent codex --model gpt-6.2-sol --effort medium --prompt 'Workflow task api: Implement the API
-Files you own: src/api.py
-Validation: python3 -m unittest discover -s tests -q
-Follow AGENTS.md. Don'"'"'t push or merge. Say clearly when you are done.' --json
-$ orca agent launch --worktree name:docs --agent antigravity --model gemini-4-hydrogen --effort low --prompt 'Workflow task docs: Write the docs
-Files you own: docs/api.md
-Follow AGENTS.md. Don'"'"'t push or merge. Say clearly when you are done.' --json
-$ orca agent launch --worktree name:review --agent codex --model gpt-6.2-sol --effort high --prompt 'Workflow task review: Review the result
-Follow AGENTS.md. Don'"'"'t push or merge. Say clearly when you are done.' --json
+$ orca agent launch --worktree name:plan --agent claude --model claude-opus-5-5 --effort high --prompt 'Workflow task plan: Plan the change\x0aRead first: AGENTS.md\x0aWrite: docs/plan.md\x0aAcceptance: plan lists scope and checks\x0aFollow AGENTS.md. Don'"'"'t push or merge. Say clearly when you are done.' --json
+$ orca agent launch --worktree name:api --agent codex --model gpt-6.2-sol --effort medium --prompt 'Workflow task api: Implement the API\x0aFiles you own: src/api.py\x0aValidation: python3 -m unittest discover -s tests -q\x0aFollow AGENTS.md. Don'"'"'t push or merge. Say clearly when you are done.' --json
+$ orca agent launch --worktree name:docs --agent antigravity --model gemini-4-hydrogen --effort low --prompt 'Workflow task docs: Write the docs\x0aFiles you own: docs/api.md\x0aFollow AGENTS.md. Don'"'"'t push or merge. Say clearly when you are done.' --json
+$ orca agent launch --worktree name:review --agent codex --model gpt-6.2-sol --effort high --prompt 'Workflow task review: Review the result\x0aFollow AGENTS.md. Don'"'"'t push or merge. Say clearly when you are done.' --json
 Dry run: nothing launched. Add --apply to launch (worktrees must exist; see aw start).
 plan: 4 launches in dependency order, 0 blocked
 [exit 0]

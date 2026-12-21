@@ -1397,8 +1397,17 @@ class OrcaShortcutTests(Base):
             info = queue.pop(0) if len(queue) > 1 else queue[0]
             return subprocess.CompletedProcess(args, 0, json.dumps(info), "")
 
-        sleeps = []
-        for target, repl in ((wf, ("_gh", fake)), (wf.time, ("sleep", sleeps.append))):
+        sleeps, real_sleep = [], time.sleep
+
+        def fake_sleep(seconds):
+            # only the CI poll's own waits count; subprocess.run(timeout=) polls through
+            # time.sleep on Python 3.9, and those sleeps must still really sleep
+            if sys._getframe(1).f_code.co_name == "wait_for_ci":
+                sleeps.append(seconds)
+            else:
+                real_sleep(seconds)
+
+        for target, repl in ((wf, ("_gh", fake)), (wf.time, ("sleep", fake_sleep))):
             patcher = mock.patch.object(target, repl[0], repl[1])
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -2652,6 +2661,14 @@ class WorkflowValidateTests(Base):
 
 
 class WorkflowSchedulerTests(Base):
+    def test_a_deferred_task_is_ready_again_and_not_counted_as_running(self):
+        s = wf.wfgraph.Scheduler(wf_data(wf_task("a"), wf_task("b")), cap=2)
+        s.start("a")
+        s.defer("a")
+        self.assertEqual(s.running(), [])
+        self.assertEqual(s.ready(), ["a", "b"])
+        self.assertEqual(s.attempts["a"], 0)
+
     def test_ready_sorted_and_capped(self):
         s = wf.wfgraph.Scheduler(wf_data(*(wf_task(i) for i in "dbca")), cap=3)
         self.assertEqual(s.ready(), ["a", "b", "c"])
@@ -2889,11 +2906,17 @@ class ProviderAdapterTests(Base):
         self.assertEqual(code, 1)
         self.assertIn("launch result unknown: orca exited with status 3", out)  # may have dispatched
 
-    def test_missing_session_id_still_launches_and_falls_back_to_manual(self):
+    def test_structured_launch_with_no_session_id_or_handle_is_an_unknown_launch(self):
         self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "structured"}}}')
-        code, out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "done\n")
-        self.assertEqual(code, 0, out)
-        self.assertIn("a launched. Type 'done'", out)
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
+        code, out = self.run_apply(path, "failed\n")
+        self.assertEqual(code, 1, out)
+        self.assertIn("a: launch result unknown: orca launch reported no session id or handle", out)
+        self.assertEqual(len(self.launches()), 1)  # b never launched
+        self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "structured", '
+                              '"handle": "term-2"}}}')  # a handle alone is enough
+        out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "done\n")[1]
+        self.assertIn("a launched", out)
 
     def test_apply_refuses_before_launching_when_a_cli_or_orca_is_missing(self):
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="gemini")))
@@ -3324,6 +3347,58 @@ class ProviderAdapterTests(Base):
         import wfgraph.providers as P
         self.assertIs(wf.EFFORT_FLAG_AGENTS, P.EFFORT_PROVIDERS)
 
+    def test_prompt_receipt_accepts_only_orcas_known_shapes(self):
+        ok = ('{"outcome": "journaled", "messageId": "m-1"}', '{"outcome": "handed-to-terminal"}',
+              '{"outcome": "unconfirmed"}')
+        bad = ('{"outcome": "journaled"}', '{"outcome": "journaled", "messageId": 5}',
+               '{"outcome": "journaled", "messageId": ""}', '{"outcome": "delivered"}',
+               '"journaled"', '7', 'null', '[]', '{}')
+        head = '{"ok": true, "result": {"outcome": {"kind": "structured", "sessionId": "c-1"}, "prompt": '
+        self.big_budget()  # the loop launches more often than the default profile allows
+        for body in ok:
+            self.reply.write_text(head + body + '}}')
+            out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "done\n")[1]
+            self.assertNotIn("launch result unknown", out, body)
+        for body in bad:
+            self.reply.write_text(head + body + '}}')
+            path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
+            self.log.unlink(missing_ok=True)
+            code, out = self.run_apply(path, "failed\n")
+            self.assertIn("prompt receipt is not a known shape", out, body)
+            self.assertEqual(len(self.launches()), 1, body)
+
+    def test_launch_display_is_one_line_per_task(self):
+        path = self.write(wf_data(wf_task("a", provider="codex", objective="one\ntwo")))
+        for argv in (("plan", path), ("plan", path, "--worktree", "name:first\nsecond")):
+            out = self.cli("workflow", *argv)[1]
+            cmd = [ln for ln in out.splitlines() if ln.startswith("$ ")]
+            self.assertEqual(len(cmd), 1, out)
+            self.assertIn("--agent codex", cmd[0])
+            self.assertFalse(any(ln.startswith(("two", "second")) for ln in out.splitlines()), out)
+
+    def test_external_text_is_escaped_in_every_diagnostic(self):
+        esc = "\\u001b[2J"
+        self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "structured", '
+                              '"sessionId": "c-\\u001b[2J\\r1"}}}')
+        out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "done\n")[1]
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("\r", out)
+        self.assertIn("c-\\x1b[2J\\x0d1", out)
+        self.reply.write_text('{"ok": true, "operationId": "op\\u001b[2J", "result": {"outcome": '
+                              '{"kind": "terminal"}}}')
+        out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "failed\n")[1]
+        self.assertNotIn("\x1b", out)
+        self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "structured", '
+                              '"sessionId": "c-1"}, "prompt": {"outcome": "not-delivered"}}}')
+        out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "failed\n")[1]
+        self.assertNotIn("\x1b", out)
+        self.reply.write_text('{"ok": false, "error": {"message": "refused\\nrun: 2 done"}}')
+        out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "")[1]
+        self.assertIn("refused\\x0arun: 2 done", out)
+        self.assertNotIn("\nrun: 2 done", out)
+        P = wf.wfgraph.providers
+        self.assertNotIn("\x1b", P.error_detail({"error": {"message": "x\x1b[2Jy"}, "operationId": "o\x07"}))
+
     def test_malformed_prompt_outcome_is_an_unknown_launch(self):
         for bad in ("7", "null", '""', '["x"]'):
             self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "terminal", "handle": "t-1"}, '
@@ -3331,7 +3406,7 @@ class ProviderAdapterTests(Base):
             path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
             code, out = self.run_apply(path, "done\ndone\n")
             self.assertEqual(code, 1, bad)
-            self.assertIn("no usable outcome", out)
+            self.assertIn("prompt receipt is not a known shape", out)
             self.assertEqual(len(self.launches()), 1, bad)
             self.log.unlink()
 

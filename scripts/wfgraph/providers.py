@@ -58,6 +58,14 @@ def capabilities(provider: str, cli_found: bool, orca_found: bool) -> dict[str, 
     }
 
 
+def visible(text) -> str:
+    """Display form of text that came from outside (Orca replies, selectors, task fields):
+    every control character (ANSI escapes, CR, LF, ...) shows as a \\xNN escape, so it cannot
+    rewrite the operator's terminal or forge a line that looks like a status message."""
+    return "".join(c if c.isprintable() else f"\\x{ord(c):02x}" if ord(c) < 256
+                   else f"\\u{ord(c):04x}" for c in str(text))
+
+
 class LaunchError(Exception):
     """The launch failed, or its output could not be parsed. `ambiguous` means an agent may
     already be running (the reply was lost, unparseable or its prompt undelivered), so the
@@ -96,9 +104,9 @@ LAUNCH_KINDS = ("structured", "terminal")  # outcome.kind values of Orca 1.4.314
 def parse_launch(stdout: str) -> dict:
     """Parse `orca agent launch --json`: {"ok": true, "result": {...}}. Anything else raises
     LaunchError, whose message carries Orca's error text and operation id when it gave them.
-    Returns {"session_id", "reference", "kind"}: `reference` is the chat session id, else the
-    terminal handle, else None (completion is then a manual signal with nothing to look up).
-    A prompt Orca reports as not delivered is an ambiguous failure: the agent exists."""
+    Returns {"session_id", "reference", "kind", "prompt"}: `reference` is the chat session id,
+    else the terminal handle. A launch with neither is an ambiguous LaunchError, and so is a
+    prompt receipt that is not one of PROMPT_STATES. A prompt Orca reports as not delivered is an ambiguous failure: the agent exists."""
     try:
         doc = load_json(stdout)
     except ValueError:
@@ -109,7 +117,7 @@ def parse_launch(stdout: str) -> dict:
         detail = error_detail(doc)
         raise LaunchError("orca reported failure" + detail, ambiguous=not clear_refusal(doc))
     op = _find(doc, "operationId")
-    recover = (f" (operationId {op}; recover with --retry-launch, do not relaunch)" if op else "")
+    recover = (f" (operationId {visible(op)}; recover with --retry-launch, do not relaunch)" if op else "")
     result = doc.get("result")
     if not isinstance(result, dict):
         raise LaunchError("orca JSON has no result object" + recover, ambiguous=True)
@@ -127,19 +135,43 @@ def parse_launch(stdout: str) -> dict:
         if not (isinstance(session, str) and session):
             session = _find(result, "orca_session_id")
     reference = session or handle
-    prompt = result.get("prompt")
-    state = prompt.get("outcome") if isinstance(prompt, dict) else None
-    if isinstance(prompt, dict) and "outcome" in prompt and not (isinstance(state, str) and state):
-        # a prompt result that names no state may hide an undelivered prompt: unknown launch
-        raise LaunchError("orca prompt result has no usable outcome"
-                          + (f" (reference {reference})" if reference else "") + recover,
+    if not reference:
+        # Orca gives every launch a session id or a handle; with neither, nothing says
+        # whether an agent exists or how to find it
+        raise LaunchError("orca launch reported no session id or handle" + recover,
                           ambiguous=True)
+    where = f" (reference {visible(reference)})"
+    state = None
+    if "prompt" in result:
+        state = _prompt_state(result["prompt"])
+        if state is None:
+            # a prompt receipt that is not one of Orca's known shapes may hide an undelivered
+            # prompt: unknown launch
+            raise LaunchError("orca prompt receipt is not a known shape" + where + recover,
+                              ambiguous=True)
     if state == "not-delivered":
-        raise LaunchError("the agent started but its prompt was not delivered"
-                          + (f" (reference {reference})" if reference else "")
+        raise LaunchError("the agent started but its prompt was not delivered" + where
                           + recover, ambiguous=True)
     return {"session_id": session, "reference": reference, "kind": _kind(result),
-            "prompt": state if isinstance(state, str) else None}
+            "prompt": state}
+
+
+PROMPT_STATES = ("journaled", "handed-to-terminal", "not-delivered", "unconfirmed")  # Orca 1.4.314
+
+
+def _prompt_state(prompt) -> str | None:
+    """The outcome of a prompt receipt, or None when the receipt is not a shape Orca documents:
+    an object whose `outcome` is one of PROMPT_STATES, and `journaled` also has a string
+    `messageId`."""
+    if not isinstance(prompt, dict):
+        return None
+    state = prompt.get("outcome")
+    if state not in PROMPT_STATES:
+        return None
+    if state == "journaled" and not (isinstance(prompt.get("messageId"), str)
+                                     and prompt["messageId"]):
+        return None
+    return state
 
 
 def _find(node, key: str, depth: int = 0):
@@ -191,7 +223,7 @@ def error_detail(doc) -> str:
     err = doc.get("error")
     msg = err.get("message") if isinstance(err, dict) else err
     op = _find(doc, "operationId")
-    out = f": {msg}" if isinstance(msg, str) and msg else ""
+    out = f": {visible(msg)}" if isinstance(msg, str) and msg else ""
     if op:
-        out += f" (operationId {op}; recover with --retry-launch, do not relaunch)"
-    return out if out.isprintable() else repr(out)
+        out += f" (operationId {visible(op)}; recover with --retry-launch, do not relaunch)"
+    return out
