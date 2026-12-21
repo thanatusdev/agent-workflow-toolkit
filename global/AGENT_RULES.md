@@ -29,7 +29,7 @@ These rules apply to every repository. System, organization and repository instr
 - A task has one owner, a base commit, a scope and acceptance criteria; establish any missing one before editing.
 - Run parallel work only on independent tasks, each in its own worktree and branch, with shared files and interfaces agreed first.
 - Spawn a subagent only for a clear benefit.
-- If the `orca` CLI or `orchestration` skill is available, launch every reviewer or worker through Orca (`aw review`, `aw switch`, `orca agent launch`) so you can wait for and read its result; after a review, wait, then fix the findings.
+- With the `orca` CLI or `orchestration` skill, launch reviewers and workers through Orca so you can wait for and read their results; then fix review findings.
 - Add planning or review cycles only as the risk justifies.
 - Escalate model or effort after a failed approach or a new material risk, not by default. After two identical failures, or when blocked on a decision, stop and ask one concrete question.
 

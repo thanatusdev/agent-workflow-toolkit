@@ -1510,7 +1510,7 @@ class SafetyTests(unittest.TestCase):
         self.assertTrue(40 <= len(lines) <= 80, len(lines))
         lowered = RULES.lower()
         # orca appears deliberately, only in the rule that routes agent launches through it
-        self.assertEqual(lowered.count("orca"), 3)
+        self.assertEqual(lowered.count("orca"), 2)
         for word in ("/users/", "/home/", "@", "api_key", "password"):
             self.assertNotIn(word, lowered)
 
