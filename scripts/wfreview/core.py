@@ -125,10 +125,30 @@ class Review:
 
     @classmethod
     def from_dict(cls, data: dict) -> "Review":
-        if data.get("version") != SCHEMA_VERSION:
-            raise ReviewError(f"unsupported review state version {data.get('version')!r}")
-        rev = cls(data["complexity"], stagnation=data["stagnation"])
-        rev.policy = data["policy"]
+        """Rebuild a review from stored state. Anything malformed is refused, never repaired:
+        resetting a damaged round counter would quietly reopen an unbounded loop."""
+        if not isinstance(data, dict) or data.get("version") != SCHEMA_VERSION:
+            raise ReviewError(f"unsupported review state version "
+                              f"{data.get('version') if isinstance(data, dict) else None!r}")
+        try:
+            rev = cls(data["complexity"], stagnation=data["stagnation"])
+            pol = data["policy"]
+            ok = (type(data["round"]) is int and data["round"] >= 0
+                  and (data["last_sha"] is None or isinstance(data["last_sha"], str))
+                  and isinstance(data["history"], list) and len(data["history"]) == data["round"]
+                  and all(type(n) is int and n >= 0 for n in data["history"])
+                  and isinstance(data["findings"], list)
+                  and all(type(pol[k]) is int and pol[k] >= 0 for k in ("initial", "followups", "max_rounds"))
+                  and pol["max_rounds"] == pol["initial"] + pol["followups"])
+            for i, f in enumerate(data["findings"], 1):
+                ok = ok and (f["id"] == f"F-{i:03d}" and f["status"] in STATUSES
+                             and f["severity"] in SEVERITIES and type(f["blocking"]) is bool
+                             and type(f["disputed"]) is bool and isinstance(f["fingerprint"], str))
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ReviewError(f"review state is damaged ({type(exc).__name__}: {exc})") from None
+        if not ok:
+            raise ReviewError("review state is damaged: inconsistent rounds, policy or findings")
+        rev.policy = dict(pol)
         rev.round, rev.last_sha = data["round"], data["last_sha"]
         rev.findings, rev.history = data["findings"], data["history"]
         return rev
