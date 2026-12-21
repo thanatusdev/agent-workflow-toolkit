@@ -2970,7 +2970,7 @@ class ProviderAdapterTests(Base):
         for body in ('printf \'{"ok": tr\'; exit 1', "printf '{\"result\": {}}'"):
             self.log.unlink(missing_ok=True)
             self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
-                              f'printf "LAUNCH\\n" >> "{self.log}"\n{body}')
+                              f'printf "LAUNCH x\\n" >> "{self.log}"\n{body}')
             out = self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:shared")[1]
             self.assertEqual(len(self.launches()), 1, out)
             self.assertIn("a: launch result unknown", out)
