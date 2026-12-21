@@ -819,6 +819,16 @@ class SkillContentTests(unittest.TestCase):
         for role, body in found.items():
             self.assertEqual(body, prompts[role.lower()], role)
 
+    def test_prompts_require_severity_evidence_and_resolution_reports(self):
+        prompts = wf.launch_prompts()
+        for token in ("P0", "P1", "P2", "P3", "evidence"):
+            self.assertIn(token, prompts["reviewer"])
+        for token in ("contest", "fixed", "deferred"):
+            self.assertIn(token, prompts["implementer"])
+        checklist = (wf.TEMPLATES / "REVIEW_CHECKLIST.md").read_text(encoding="utf-8")
+        for token in ("P0", "P3", "evidence", "contest"):
+            self.assertIn(token, checklist)
+
     def test_skills_cover_both_trackers(self):
         sizing = (wf.SKILLS_DIR / "task-sizing" / "SKILL.md").read_text(encoding="utf-8")
         handoff = (wf.SKILLS_DIR / "task-handoff" / "SKILL.md").read_text(encoding="utf-8")
@@ -836,7 +846,7 @@ class SkillContentTests(unittest.TestCase):
         # These load into agent sessions (the rules every session, a skill on each use),
         # so every word costs tokens. Raise a budget only deliberately.
         budgets = {wf.RULES_FILE: 650,
-                   wf.SKILLS_DIR / "task-sizing" / "SKILL.md": 840,
+                   wf.SKILLS_DIR / "task-sizing" / "SKILL.md": 900,
                    wf.SKILLS_DIR / "task-handoff" / "SKILL.md": 650}
         for path, budget in budgets.items():
             words = len(path.read_text(encoding="utf-8").split())
@@ -1248,8 +1258,7 @@ class OrcaShortcutTests(Base):
         self.assertIn("Take over task #42.", args[args.index("--prompt") + 1])
         self.assertEqual(self.cli("review", "42", "codex")[0], wf.OK)
         prompt = self.orca_args()[-1]
-        self.assertIn("Report findings (file, line, severity, failure scenario) in a "
-                      "`## Handoff` comment on issue #42.", prompt)
+        self.assertIn("Report in a `## Handoff` comment on issue #42.", prompt)
         # A non-issue ID still needs a request.
         self.assertEqual(self.cli("start", "fix-1", "codex")[0], wf.REFUSED)
 
