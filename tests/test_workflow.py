@@ -1027,6 +1027,10 @@ class RouteTests(Base):
         self.assertEqual((kv["agent"], kv["model"]), ("claude", "provider default"))
         self.assertEqual(kv["overridden"], "agent")
 
+    def test_override_with_a_newline_is_refused(self):
+        self.assertEqual(self.cli("route", "fix", "--model", "x\nagent: bogus")[0], wf.REFUSED)
+        self.assertEqual(self.cli("route", "fix", "--effort", "a b")[0], wf.REFUSED)
+
     def test_escalate_is_the_next_tier_and_stops_at_the_top(self):
         _, base = self.kv("fix")
         code, up = self.kv("fix", "--escalate")
@@ -1141,6 +1145,20 @@ class OrcaShortcutTests(Base):
         self.assertEqual(args[args.index("--model") + 1], "gpt-6.2-sol")
         self.assertNotIn("--effort", args)
         self.assertIn("advisory", out)
+
+    def test_start_accepts_an_option_between_agent_and_request(self):
+        code, out = self.cli("start", "t", "codex", "--dry-run", "do it")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("Task t: do it", out)
+        code, out = self.cli("start", "t", "--kind", "plan", "--dry-run", "do it")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("Task t: do it", out)
+
+    def test_start_kind_reports_overrides(self):
+        code, out = self.cli("start", "t", "--kind", "plan", "--agent", "claude", "--model",
+                             "custom", "--effort", "low", "x", "--dry-run")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("overridden: agent, model, effort", out)
 
     def test_start_kind_overrides_and_refusals(self):
         self.assertEqual(self.cli("start", "t", "--kind", "fix", "--agent", "claude", "x")[0],
