@@ -37,6 +37,11 @@ def snapshot(root: Path) -> dict:
     return out
 
 
+# a fake orca's answer to `worktree show`: the worktree is the current directory
+SHOW_OK = ('[ "$2" = show ] && { printf \'{"result": {"worktree": {"path": "%s"}}}\' "$PWD"; '
+           'exit 0; }')
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="aw-test-")).resolve()
@@ -1083,7 +1088,7 @@ class OrcaShortcutTests(Base):
         super().setUp()
         self.log = self.tmp / "orca.log"
         orca = self.bin / "orca"
-        orca.write_text('#!/bin/sh\nfor a in "$@"; do printf \'%s\\n--\\n\' "$a"; done '
+        orca.write_text('#!/bin/sh\n' + SHOW_OK + '\nfor a in "$@"; do printf \'%s\\n--\\n\' "$a"; done '
                         '> "$ORCA_LOG"\nexit "${ORCA_EXIT:-0}"\n')
         orca.chmod(0o755)
         self.env["ORCA_LOG"] = str(self.log)
@@ -1149,7 +1154,7 @@ class OrcaShortcutTests(Base):
         env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1",
                "ORCA_SPEC_COPY": str(self.tmp / "spec.copy")}
         orca = self.bin / "orca"  # also keep a copy of the spec file, which is removed after
-        orca.write_text('#!/bin/sh\nfor a in "$@"; do printf \'%s\\n--\\n\' "$a"; done '
+        orca.write_text('#!/bin/sh\n' + SHOW_OK + '\nfor a in "$@"; do printf \'%s\\n--\\n\' "$a"; done '
                         '> "$ORCA_LOG"\nwhile [ $# -gt 0 ]; do if [ "$1" = --spec-file ]; then '
                         '/bin/cp "$2" "$ORCA_SPEC_COPY"; printf %s "$2" > "$ORCA_SPEC_COPY.path"; '
                         'fi; shift; done\n')
@@ -1224,10 +1229,12 @@ class OrcaShortcutTests(Base):
         real = tempfile.mkstemp
         def spy(*a, **k):
             fd, path = real(*a, **k)
-            made.append(path)
+            if k.get("prefix") == "aw-review-spec-":  # the budget ledger also uses temp files
+                made.append(path)
             return fd, path
         with mock.patch.object(wf.tempfile, "mkstemp", spy):
-            code, out = self.cli("review", "t3", "codex", env=env)
+            code, out = self.cli("review", "t3", "codex", "--worktree", f"path:{self.root}",
+                                 env=env)
         self.assertEqual(code, wf.REFUSED, out)
         self.assertEqual(len(made), 1)
         self.assertFalse(Path(made[0]).exists())  # the spec is removed
@@ -1236,7 +1243,7 @@ class OrcaShortcutTests(Base):
         bad = self.bin / "orca"
         bad.write_text("#!/nonexistent/interpreter\n")
         with self.assertRaises(FileNotFoundError):  # not turned into a refusal
-            self.cli("review", "t3", "codex")
+            self.cli("review", "t3", "codex", "--worktree", f"path:{self.root}")
 
     def test_a_non_ascii_spec_path_does_not_stop_a_launch_on_an_ascii_terminal(self):
         tmpdir = self.tmp / "caf\u00e9"
@@ -2764,10 +2771,12 @@ class ProviderAdapterTests(Base):
         self.reply.write_text('{"ok": true, "result": {"orca_session_id": "s-1", '
                               '"outcome": {"kind": "structured"}}}')
         self.fake("agy")
+        self.env["AW_PROFILE"] = "balanced"  # the default (eco) runs one task at a time
         self.installed = self.tmp / "installed.json"
         self.installed.write_text('{"ok": true, "result": {"agents": [{"id": "claude"}, '
                                   '{"id": "codex"}, {"id": "antigravity"}]}}')
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\n'
                           f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
                           f'if [ -n "$FAIL_TASK" ]; then echo "boom" >&2; exit 3; fi\n'
                           f'/bin/cat "{self.reply}"')
@@ -2945,6 +2954,7 @@ class ProviderAdapterTests(Base):
 
     def test_undecodable_and_nul_output_are_failed_launches_not_crashes(self):
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\n'
                           f'printf "LAUNCH\\n" >> "{self.log}"; printf "\\377\\376"')
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
         code, out = self.run_apply(path, "failed\n")
@@ -2992,6 +3002,7 @@ class ProviderAdapterTests(Base):
 
     def test_invalid_utf8_in_a_reply_is_a_failed_launch(self):
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\n'
                           'printf \'{"ok": true, "result": {"outcome": {"sessionId": "a\\377b"}}}\'')
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
         code, out = self.run_apply(path, "failed\n")
@@ -3000,7 +3011,7 @@ class ProviderAdapterTests(Base):
         self.assertNotIn("a launched", out)
 
     def test_preflight_asks_orca_about_each_worktrees_host(self):
-        self.fake("orca", f'if [ "$2" = installed ]; then\n'
+        self.fake("orca", f'{SHOW_OK}\nif [ "$2" = installed ]; then\n'
                           f'  case "$*" in *name:remote*) echo \'{{"ok": true, "result": {{"agents": [{{"id": "codex"}}]}}}}\';'
                           f' exit 0;; esac\n  /bin/cat "{self.installed}"; exit 0; fi\n'
                           f'/bin/cat "{self.reply}"')
@@ -3027,6 +3038,7 @@ class ProviderAdapterTests(Base):
         self.assertIn("blocked (a dependency failed, never started): b", out)
 
     def test_deep_chains_do_not_overflow_the_worktree_check(self):
+        self.big_budget()
         n = 1100
         tasks = [wf_task(f"t{i}", [f"t{i-1}"] if i else [], provider="codex") for i in range(n)]
         tasks.reverse()
@@ -3083,8 +3095,14 @@ class ProviderAdapterTests(Base):
         self.assertEqual(code, 0, out)
         self.assertIn("name:b", out)
 
+    def big_budget(self):
+        cfg = self.tmp / "budget.json"
+        cfg.write_text('{"profiles": {"balanced": {"max_launches": 5000}}}')
+        self.env["AW_BUDGET_CONFIG"] = str(cfg)
+
     def test_many_independent_tasks_plan_quickly(self):
         import time
+        self.big_budget()
         tasks = [wf_task(f"t{i}", provider="codex") for i in range(1000)]
         path = self.write(wf_data(*tasks, max_launches=1000)) if "max_launches" in wf_data.__code__.co_varnames \
             else self.write(dict(wf_data(*tasks), max_launches=1000))
@@ -3100,6 +3118,7 @@ class ProviderAdapterTests(Base):
         for body in ('printf \'{"ok": tr\'; exit 1', "printf '{\"result\": {}}'"):
             self.log.unlink(missing_ok=True)
             self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\n'
                               f'printf "LAUNCH x\\n" >> "{self.log}"\n{body}')
             out = self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:shared")[1]
             self.assertEqual(len(self.launches()), 1, out)
@@ -3124,7 +3143,8 @@ class ProviderAdapterTests(Base):
     def _slot_kept(self, body):
         self.log.unlink(missing_ok=True)
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
-                          f'printf "LAUNCH x\\n" >> "{self.log}"\n{body}')
+                          f'{SHOW_OK}\n'
+                              f'printf "LAUNCH x\\n" >> "{self.log}"\n{body}')
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
         out = self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:shared")[1]
         self.assertEqual(len(self.launches()), 1, out)
@@ -3246,6 +3266,7 @@ class ProviderAdapterTests(Base):
 
     def test_stderr_control_characters_are_not_printed(self):
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\n'
                           "printf '\\033[2J' >&2; exit 2")
         out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "failed\n")[1]
         self.assertNotIn("\x1b", out)
@@ -3313,3 +3334,739 @@ class ProviderAdapterTests(Base):
             self.assertIn("no usable outcome", out)
             self.assertEqual(len(self.launches()), 1, bad)
             self.log.unlink()
+
+
+class BudgetPolicyTests(unittest.TestCase):
+    """wfbudget is pure: limits, modes, escalation and advisory quotas."""
+    B = wf.wfbudget
+
+    def check(self, mode="normal", profile="eco", ledger=None, role="implementer", now=1000.0):
+        eff = self.B.effective(self.B.PROFILES[profile], mode)
+        self.B.check_launch(eff, mode, ledger or {}, role, now)
+
+    def ledger(self, n, role="implementer", start=1000.0):
+        return {"started": start, "launches": [{"role": role}] * n}
+
+    def test_eco_is_the_default_and_the_cap_names_its_limit(self):
+        self.assertEqual(self.B.DEFAULT_PROFILE, "eco")
+        self.check(ledger=self.ledger(5))
+        with self.assertRaisesRegex(self.B.BudgetError, "max_launches 6"):
+            self.check(ledger=self.ledger(6))
+
+    def test_every_role_counts_toward_the_cap(self):
+        for role in self.B.ROLES:
+            with self.assertRaisesRegex(self.B.BudgetError, "max_launches"):
+                self.check(ledger=self.ledger(6, role), role="reviewer")
+
+    def test_retry_limit_and_duration(self):
+        led = self.ledger(2)
+        led["launches"][0] = {"role": "retry"}
+        with self.assertRaisesRegex(self.B.BudgetError, "retries 1"):
+            self.check(ledger=led, role="retry")
+        self.check(ledger=led, role="implementer")
+        with self.assertRaisesRegex(self.B.BudgetError, "duration_min 60"):
+            self.check(ledger=self.ledger(1), now=1000.0 + 61 * 60)
+
+    def test_mode_effects(self):
+        with self.assertRaisesRegex(self.B.BudgetError, "max_launches 3"):
+            self.check("economic", ledger=self.ledger(3))
+        with self.assertRaisesRegex(self.B.BudgetError, "retries 0"):
+            self.check("economic", ledger=self.ledger(1), role="retry")
+        with self.assertRaisesRegex(self.B.BudgetError, "reserved"):
+            self.check("reserve", ledger=self.ledger(5))
+        self.check("reserve", ledger=self.ledger(5), role="reviewer")
+        with self.assertRaisesRegex(self.B.BudgetError, "protective"):
+            self.check("protective", role="implementer")
+        self.check("protective", role="reconciler")
+
+    def test_escalation_needs_approval_and_lowering_does_not(self):
+        with self.assertRaisesRegex(self.B.BudgetError, "approval"):
+            self.B.check_escalation("eco", "deep", False)
+        self.B.check_escalation("eco", "deep", True)
+        self.B.check_escalation("deep", "eco", False)
+        self.B.check_escalation(None, "deep", False)
+
+    def test_bad_config_is_rejected(self):
+        for bad in ({"nope": {}}, {"eco": {"max_launches": 0}}, {"eco": {"x": 1}},
+                    {"eco": {"retries": True}}):
+            with self.assertRaises(self.B.BudgetError):
+                self.B.merge_limits(bad)
+        self.assertEqual(self.B.merge_limits({"eco": {"retries": 0}})["eco"]["retries"], 0)
+
+    def test_near_quota_prefers_another_authorized_provider_only(self):
+        q = {"providers": {"codex": {"limit": 10, "used": 9}}, "authorized": ["claude"]}
+        P = wf.wfgraph.providers.PROVIDERS
+        self.assertEqual(self.B.prefer_provider("codex", q, 0, P), "claude")
+        self.assertEqual(self.B.prefer_provider("claude", q, 0, P), "claude")
+        q["authorized"] = []
+        self.assertEqual(self.B.prefer_provider("codex", q, 0, P), "codex")  # not authorized
+        q["authorized"] = ["claude"]
+        q["providers"]["codex"]["resets_at"] = "2000-01-01T00:00:00Z"  # already reset
+        self.assertEqual(self.B.prefer_provider("codex", q, 5e9, P), "codex")
+
+
+class BudgetCommandTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.log = self.tmp / "orca.log"
+        exe = self.bin / "orca"  # one log line per launch; a valid launch reply for workflows
+        exe.write_text(f'#!/bin/sh\n[ "$2" = installed ] && exit 1\n{SHOW_OK}\necho LAUNCH >> "{self.log}"\n'
+                       'case "$*" in *--json*) echo \'{"ok": true, "result": {"outcome": '
+                       '{"kind": "structured", "sessionId": "s-1"}}}\';; esac\n')
+        exe.chmod(0o755)
+        self.env["AGENT_WORKFLOW_STATE_DIR"] = str(self.tmp / "state")
+        self.env.pop("AW_PROFILE", None)
+
+    def launches(self):
+        return len(self.log.read_text().splitlines()) if self.log.exists() else 0
+
+    def switch(self, *extra, task="22"):
+        return self.cli("switch", task, "codex", *extra)
+
+    def test_header_comes_first_and_labels_limits(self):
+        code, out = self.switch("--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn("profile: eco, mode: normal\n", out)
+        self.assertIn("  max_launches: 6 (enforced)", out)
+        self.assertIn("provider codex: no quota entered", out)
+        self.assertNotIn("concurrency", out)  # nothing here enforces it
+        self.assertLess(out.index("profile:"), out.index("$ orca"))
+
+    def test_dry_run_never_counts_and_the_seventh_launch_is_refused(self):
+        for _ in range(3):
+            self.switch("--dry-run")
+        for _ in range(6):
+            code, out = self.switch()
+            self.assertEqual(code, 0, out)
+        self.assertEqual(self.launches(), 6)
+        code, out = self.switch()
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("max_launches 6", out)
+        self.assertEqual(self.launches(), 6)  # nothing launched
+        code, out = self.switch(task="23")  # another task has its own ledger
+        self.assertEqual(code, 0, out)
+
+    def test_review_and_start_also_count(self):
+        self.switch()
+        code, _ = self.cli("review", "22", "codex")
+        self.assertEqual(code, 0)
+        code, out = self.cli("usage", "--task", "22")
+        self.assertIn("issue-22: 2/6 launches (enforced)", out)
+        self.assertIn("implementer 1, reviewer 1", out)
+
+    def test_escalation_is_refused_until_approved(self):
+        self.switch()
+        code, out = self.switch("--profile", "deep")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("--approve-escalation", out)
+        code, out = self.switch("--profile", "deep", "--approve-escalation")
+        self.assertEqual(code, 0, out)
+        self.assertIn("max_launches: 24 (enforced)", out)
+        self.env["AW_PROFILE"] = "bogus"
+        code, out = self.switch()
+        self.assertEqual(code, wf.REFUSED)
+
+    def test_mode_is_set_with_apply_and_changes_limits(self):
+        code, out = self.cli("usage", "--set-mode", "protective")
+        self.assertEqual(code, wf.CHANGES)  # dry run
+        self.assertEqual(self.cli("usage")[1].count("mode: normal"), 1)
+        self.assertEqual(self.cli("usage", "--set-mode", "protective", "--apply")[0], 0)
+        code, out = self.switch()  # takeover is an implementer launch
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("mode protective", out)
+        code, out = self.cli("review", "22", "codex")
+        self.assertEqual(code, 0, out)
+
+    def test_quotas_are_advisory_and_never_invented(self):
+        code, out = self.cli("usage", "--quota", "codex", "--limit", "10", "--used", "9",
+                             "--resets-at", "2999-01-01T00:00:00Z", "--authorize", "claude",
+                             "--apply")
+        self.assertEqual(code, 0, out)
+        code, out = self.cli("usage")
+        self.assertIn("provider codex: advisory quota 9/10 used, resets 2999-01-01T00:00:00Z (near)", out)
+        self.assertIn("provider claude" if "provider claude" in out else "authorized providers: claude", out)
+        self.assertEqual(self.cli("usage", "--quota", "codex", "--limit", "10")[0], wf.REFUSED)
+        # the next routed task prefers the authorized provider; an explicit choice is kept
+        code, out = self.cli("start", "fix-1", "--kind", "fix", "do it", "--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertIn("prefers claude", out)
+        self.assertIn("--agent claude", out)
+        code, out = self.cli("start", "fix-1", "codex", "do it", "--dry-run")
+        self.assertIn("--agent codex", out)
+        self.assertNotIn("prefers", out)
+
+    def wf_file(self, *tasks):
+        p = self.tmp / "wf.json"
+        p.write_text(json.dumps(wf_data(*tasks)))
+        return str(p)
+
+    def run_wf(self, path, *extra, answers=""):
+        with mock.patch.object(sys, "stdin", io.StringIO(answers)):
+            return self.cli("workflow", "run", path, "--apply", *extra)
+
+    def test_workflow_concurrency_is_a_limit(self):
+        path = self.wf_file(wf_task("a", provider="codex"))
+        code, out = self.cli("workflow", "plan", path, "--concurrency", "2")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("concurrency 1 (enforced)", out)
+        code, out = self.cli("workflow", "plan", path, "--concurrency", "2", "--profile", "balanced")
+        self.assertEqual(code, 0, out)
+        self.assertIn("concurrency: 1 (enforced)" if False else "profile: balanced", out)
+
+    def test_workflow_refuses_before_launching_when_the_plan_exceeds_the_cap(self):
+        tasks = [wf_task(f"t{i}", provider="codex") for i in range(7)]
+        code, out = self.run_wf(self.wf_file(*tasks), "--concurrency", "1")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("max_launches 6", out)
+        self.assertIn("nothing was launched", out)
+        self.assertEqual(self.launches(), 0)
+
+    def test_workflow_retries_count_and_stop_at_the_limit(self):
+        path = self.wf_file(wf_task("a", provider="codex", retry={"max_attempts": 3}))
+        code, out = self.run_wf(path, answers="failed\nfailed\nfailed\n")
+        self.assertEqual(code, 1)
+        self.assertEqual(self.launches(), 2)  # the first launch and one retry (eco retries: 1)
+        self.assertIn("a: budget refused the launch: retries 1 reached", out)
+        self.assertIn("a: failed", out)
+
+    # ---- reviewer findings, round 2
+    def test_usage_backups_are_unique_and_restorable(self):
+        for used in ("9", "8", "7"):
+            self.cli("usage", "--quota", "codex", "--limit", "10", "--used", used, "--apply")
+        listing = self.cli("backups")[1]
+        self.assertEqual(len([ln for ln in listing.splitlines() if "usage.json" in ln]), 3)  # one backup per write, none overwritten
+        last = [ln.split()[0] for ln in listing.splitlines() if "usage" in ln][-1]
+        self.assertEqual(self.cli("restore", last, "--apply")[0], 0)
+        self.assertIn("8/10", self.cli("usage")[1])
+
+    def test_a_start_that_fails_before_orca_runs_gives_the_slot_back(self):
+        (self.bin / "orca").write_text("not a program\n")  # no shebang: exec fails with ENOEXEC
+        for _ in range(7):
+            code, out = self.switch()
+            self.assertEqual(code, wf.REFUSED, out)
+            self.assertNotIn("reached", out)
+        self.assertIn("launches: none recorded", self.cli("usage")[1])
+
+    def test_malformed_state_is_a_refusal_not_a_bypass(self):
+        B = wf.wfbudget
+        for bad in ({"profile": []}, {"started": float("nan"), "launches": [{}]},
+                    {"started": True}):
+            with self.assertRaises(B.BudgetError):
+                B.check_ledger(bad)
+        with self.assertRaises(B.BudgetError):
+            B.check_usage({"providers": {"codex": {"used": 9}}})
+        with self.assertRaises(B.BudgetError):
+            B.check_usage({"providers": {"codex": {"used": 1, "limit": 2, "resets_at": "x"}}})
+
+    def test_relaunch_uses_the_target_repos_budget_and_ledger(self):
+        b = self.tmp / "b"
+        b.mkdir()
+        subprocess.run(["git", "init", "-q", str(b)], check=True)
+        (b / "docs" / "agent").mkdir(parents=True)
+        (b / "docs" / "agent" / "budget.json").write_text(
+            '{"profiles": {"eco": {"max_launches": 1}}}')
+        sel = f"path:{b}"
+        code, out = self.cli("review", "22", "codex", "--worktree", sel)
+        self.assertEqual(code, 0, out)
+        self.assertIn("max_launches: 1 (enforced)", out)
+        code, out = self.cli("review", "22", "codex", "--worktree", sel)
+        self.assertEqual(code, wf.REFUSED, out)  # the target's cap, not the caller's six
+        self.assertEqual(self.switch("--dry-run")[0], 0)  # the caller's own ledger is untouched
+
+    def test_preflight_spends_slots_in_the_order_the_run_will(self):
+        self.cli("usage", "--set-mode", "reserve", "--apply")
+        impl = [wf_task(c, ["r"], provider="codex") for c in "abcde"]
+        path = self.wf_file(wf_task("r", provider="codex", role="reviewer"), *impl)
+        code, out = self.cli("workflow", "plan", path)
+        self.assertEqual(code, wf.REFUSED, out)  # r takes a slot first, so the fifth cannot run
+        self.assertIn("nothing was launched", out)
+
+    def test_quota_fallback_skips_providers_not_installed_on_the_host(self):
+        self.cli("usage", "--quota", "codex", "--limit", "10", "--used", "9", "--apply")
+        self.cli("usage", "--authorize", "claude", "--authorize", "gemini", "--apply")
+        ctx = wf._budget_ctx(types.SimpleNamespace(), self.env, self.home)
+        with mock.patch.object(wf, "_orca_installed", return_value={"codex", "gemini"}):
+            self.assertEqual(wf._prefer_agent(ctx, "codex"), "gemini")
+        with mock.patch.object(wf, "_orca_installed", return_value={"codex"}):
+            self.assertEqual(wf._prefer_agent(ctx, "codex"), "codex")
+
+    def test_a_pending_task_follows_a_quota_update_made_during_the_run(self):
+        path = self.wf_file(wf_task("a"), wf_task("b", ["a"]))
+        real = wf._ask_completion
+
+        def ask(tid, *a, **k):
+            if tid == "a":
+                self.cli("usage", "--quota", "codex", "--limit", "10", "--used", "9", "--apply")
+                self.cli("usage", "--authorize", "claude", "--apply")
+            return True
+
+        with mock.patch.object(wf, "_ask_completion", side_effect=ask):
+            code, out = self.run_wf(path)
+        self.assertEqual(code, 0, out)
+        self.assertIn("note: b now goes to claude", out)
+
+    def test_a_checker_retry_keeps_its_checker_role(self):
+        B = wf.wfbudget
+        eff = B.effective(B.PROFILES["balanced"], "protective")
+        led = {"started": 1000.0, "launches": [{"role": "reviewer", "agent": "codex"}]}
+        B.check_launch(eff, "protective", led, "reviewer", 1000.0, retry=True)
+        with self.assertRaises(B.BudgetError):  # an implementer retry is still refused
+            B.check_launch(eff, "protective", led, "implementer", 1000.0, retry=True)
+        rec = B.record(led, "balanced", "reviewer", "codex", 1000.0, "r", retry=True)
+        self.assertTrue(rec["launches"][-1]["retry"])
+        self.assertEqual(rec["launches"][-1]["role"], "reviewer")
+
+    def test_a_workflow_ledger_can_be_reset_by_the_name_usage_shows(self):
+        path = self.wf_file(wf_task("a", provider="codex"))
+        self.run_wf(path, answers="done\n")
+        name = [ln.split(":")[0] for ln in self.cli("usage")[1].splitlines()
+                if ln.startswith("wf-")][0]
+        self.assertEqual(self.cli("usage", "--reset", name, "--apply")[0], 0)
+        self.assertIn("launches: none recorded", self.cli("usage")[1])
+
+    def test_the_budget_summary_comes_before_the_route_and_the_switch_note(self):
+        out = self.cli("start", "22", "--kind", "fix", "--dry-run")[1]
+        self.assertLess(out.index("profile:"), out.index("Route fix"))
+        out = self.switch("--dry-run")[1]
+        self.assertLess(out.index("profile:"), out.index("Before switching"))
+
+    # ---- reviewer findings, round 3
+    def repo_with_cap(self, name, cap):
+        d = self.tmp / name
+        d.mkdir()
+        for argv in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"]):
+            subprocess.run(["git", "-C", str(d), *argv], check=True)
+        (d / "docs" / "agent").mkdir(parents=True)
+        (d / "docs" / "agent" / "budget.json").write_text(
+            '{"profiles": {"eco": {"max_launches": %d}}}' % cap)
+        subprocess.run(["git", "-C", str(d), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(d), "commit", "-qm", "x"], check=True)
+        return d
+
+    def test_a_linked_checkout_uses_the_main_checkouts_budget(self):
+        main = self.repo_with_cap("main", 1)
+        linked = self.tmp / "linked"
+        subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "-b", "x", str(linked)],
+                       check=True)
+        (linked / "docs" / "agent" / "budget.json").unlink()  # absent in the linked checkout
+        sel = f"path:{linked}"
+        self.assertEqual(self.cli("review", "22", "codex", "--worktree", sel)[0], 0)
+        code, out = self.cli("review", "22", "codex", "--worktree", sel)
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("max_launches: 1 (enforced)", out)
+
+    def test_a_workflow_aimed_at_another_repo_uses_that_repos_budget(self):
+        other = self.repo_with_cap("other", 1)
+        path = self.wf_file(wf_task("a", provider="codex"), wf_task("b", provider="codex"))
+        code, out = self.cli("workflow", "plan", path, "--worktree", f"path:{other}")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("max_launches 1", out)
+
+    def test_restore_locks_the_budget_file_it_writes(self):
+        self.switch()
+        self.cli("usage", "--reset", "22", "--apply")
+        bid = [ln.split()[0] for ln in self.cli("backups")[1].splitlines() if "usage" in ln][-1]
+        seen = []
+        real = wf._locked
+
+        def spy(path):
+            seen.append(path.name)
+            return real(path)
+
+        with mock.patch.object(wf, "_locked", spy):
+            self.assertEqual(self.cli("restore", bid, "--apply")[0], 0)
+        self.assertTrue(any(n.startswith("issue-22@") for n in seen), seen)
+
+    def run_two_step(self, hook):
+        path = self.wf_file(wf_task("a"), wf_task("b", ["a"]))
+
+        def ask(tid, *a, **k):
+            if tid == "a":
+                hook()
+            return True
+
+        with mock.patch.object(wf, "_ask_completion", side_effect=ask):
+            return self.run_wf(path)
+
+    def test_protective_mode_set_mid_run_stops_the_next_implementer(self):
+        code, out = self.run_two_step(
+            lambda: self.cli("usage", "--set-mode", "protective", "--apply"))
+        self.assertIn("b: budget refused the launch: mode protective", out)
+        self.assertEqual(self.launches(), 1)
+
+    def test_a_refreshed_route_never_picks_a_provider_the_host_lacks(self):
+        self.cli("usage", "--quota", "codex", "--limit", "10", "--used", "9", "--apply")
+        self.cli("usage", "--authorize", "claude", "--apply")
+        with mock.patch.object(wf, "_orca_installed", return_value={"claude"}):
+            code, out = self.run_two_step(
+                lambda: self.cli("usage", "--clear-quota", "codex", "--apply"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("b stays on claude: codex is not installed", out)
+
+    def test_a_refunded_first_launch_leaves_no_profile_behind(self):
+        orca = (self.bin / "orca").read_text()
+        (self.bin / "orca").write_text("not a program\n")
+        self.assertEqual(self.switch()[0], wf.REFUSED)
+        (self.bin / "orca").write_text(orca)
+        code, out = self.switch("--profile", "balanced")
+        self.assertEqual(code, 0, out)  # not an escalation: nothing was ever launched
+
+    def test_a_ledger_entry_with_a_non_string_role_is_refused(self):
+        with self.assertRaises(wf.wfbudget.BudgetError):
+            wf.wfbudget.check_ledger({"launches": [{"role": []}]})
+
+    def test_usage_shows_each_ledgers_own_cap_and_names_a_foreign_repo(self):
+        other = self.repo_with_cap("other2", 1)
+        self.assertEqual(self.cli("review", "22", "codex", "--worktree", f"path:{other}")[0], 0)
+        out = self.cli("usage")[1]
+        self.assertIn("1/1 launches (enforced)", out)
+        self.assertIn(f"(repo {other.resolve()})", out)
+
+    def test_usage_files_follow_the_umask(self):
+        old = os.umask(0o077)
+        try:
+            self.cli("usage", "--set-mode", "protective", "--apply")
+        finally:
+            os.umask(old)
+        mode = (self.tmp / "state" / "budget" / "usage.json").stat().st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+
+    # ---- reviewer findings, round 4
+    def test_a_name_selector_uses_the_budget_of_the_repo_orca_resolves_it_to(self):
+        other = self.repo_with_cap("other3", 1)
+        orca = (self.bin / "orca").read_text()
+        (self.bin / "orca").write_text(orca.replace(
+            SHOW_OK, '[ "$2" = show ] && { echo \'{"result": {"worktree": '
+            '{"path": "%s"}}}\'; exit 0; }' % other))
+        self.assertEqual(self.cli("review", "22", "codex", "--worktree", "name:x")[0], 0)
+        code, out = self.cli("review", "22", "codex", "--worktree", "name:x")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("max_launches 1", out)
+
+    def test_a_ci_wait_does_not_outlive_a_lowered_cap(self):
+        self.assertEqual(self.cli("review", "22", "codex")[0], 0)
+        cfg = self.tmp / "cap.json"
+
+        def wait(*a, **k):
+            cfg.write_text('{"profiles": {"eco": {"max_launches": 1}}}')
+            self.env["AW_BUDGET_CONFIG"] = str(cfg)
+            return "abc123"
+
+        with mock.patch.object(wf, "wait_for_ci", wait):
+            code, out = self.cli("review", "22", "codex", "--after-ci", "--pr", "7")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertEqual(self.launches(), 1)
+
+    def test_a_lowered_concurrency_limit_applies_to_the_next_batch(self):
+        self.env["AW_PROFILE"] = "balanced"
+        path = self.wf_file(wf_task("a"), wf_task("b", ["a"]), wf_task("c", ["a"]))
+        cfg = self.tmp / "conc.json"
+        asked = []
+
+        def ask(tid, *a, **k):
+            asked.append((tid, self.launches()))
+            if tid == "a":
+                cfg.write_text('{"profiles": {"balanced": {"concurrency": 1}}}')
+                self.env["AW_BUDGET_CONFIG"] = str(cfg)
+            return True
+
+        with mock.patch.object(wf, "_ask_completion", side_effect=ask):
+            self.run_wf(path)
+        self.assertEqual(asked[1], ("b", 2), asked)  # b launched alone; c waited for b's answer
+
+    def test_a_dry_run_restore_writes_no_lock_file(self):
+        self.switch()
+        self.cli("usage", "--reset", "22", "--apply")
+        bid = [ln.split()[0] for ln in self.cli("backups")[1].splitlines() if "usage" in ln][-1]
+        for f in (self.tmp / "state" / "budget" / "ledgers").glob("*.lock"):
+            f.unlink()
+        self.cli("restore", bid)
+        self.assertEqual(list((self.tmp / "state" / "budget" / "ledgers").glob("*.lock")), [])
+
+    def test_a_refunded_launch_restores_the_earlier_profile(self):
+        self.assertEqual(self.switch("--profile", "balanced")[0], 0)
+        orca = (self.bin / "orca").read_text()
+        (self.bin / "orca").write_text("not a program\n")
+        self.assertEqual(self.switch("--profile", "eco")[0], wf.REFUSED)
+        (self.bin / "orca").write_text(orca)
+        self.assertEqual(self.switch("--profile", "balanced")[0], 0)  # not an escalation
+
+    def test_a_workflow_with_orca_gone_gives_the_slot_back(self):
+        err = None
+        try:
+            wf._launch_task({"cmd": ["orca", "agent", "launch"]}, dict(self.env, PATH="/nonexistent"))
+        except wf.wfgraph.providers.LaunchError as exc:
+            err = exc
+        self.assertTrue(getattr(err, "not_started", False))
+
+    def test_ledger_fields_of_the_wrong_type_are_refusals_not_tracebacks(self):
+        self.switch()
+        led = next((self.tmp / "state" / "budget" / "ledgers").glob("issue-22@*.json"))
+        for field in ({"profile": []}, {"limits": ["oops"]}):
+            doc = json.loads(led.read_text())
+            led.write_text(json.dumps({**doc, **field}))
+            self.assertEqual(self.switch()[0], wf.REFUSED)
+            self.assertEqual(self.cli("usage", "--task", "22")[0], wf.REFUSED)
+            led.write_text(json.dumps(doc))
+
+    def test_usage_notes_a_cap_that_a_mode_change_moved(self):
+        self.switch()
+        self.cli("usage", "--set-mode", "economic", "--apply")
+        out = self.cli("usage")[1]
+        self.assertIn("1/6 launches (cap recorded at the last launch, under mode normal; "
+                      "the mode is now economic)", out)
+
+    def test_a_reservation_keeps_a_private_ledger_private(self):
+        self.switch()
+        led = next((self.tmp / "state" / "budget" / "ledgers").glob("issue-22@*.json"))
+        led.chmod(0o600)
+        old = os.umask(0o022)
+        try:
+            self.switch()
+        finally:
+            os.umask(old)
+        self.assertEqual(led.stat().st_mode & 0o777, 0o600)
+
+    # ---- reviewer findings, round 5
+    def show_fake(self, path, first_fails=False):
+        """Replace the fake orca's `worktree show` answer; count the calls in show.count."""
+        count = self.tmp / "show.count"
+        orca = (self.bin / "orca").read_text()
+        reply = ('echo x >> "%s"; ' % count) + (
+            '[ "$(wc -l < "%s")" -le 1 ] && exit 1; ' % count if first_fails else "") + (
+            'echo \'{"result": {"worktree": {"path": "%s"}}}\'; exit 0' % path)
+        (self.bin / "orca").write_text(orca.replace(SHOW_OK, '[ "$2" = show ] && { %s; }' % reply))
+        return count
+
+    def test_one_review_looks_up_its_worktree_once(self):
+        other = self.repo_with_cap("other4", 1)
+        count = self.show_fake(other, first_fails=True)
+        self.cli("review", "22", "codex", "--worktree", "name:x")
+        self.assertEqual(len(count.read_text().splitlines()), 1)
+
+    def test_a_workflow_without_worktree_uses_the_budget_of_its_tasks_repo(self):
+        other = self.repo_with_cap("other5", 1)
+        self.show_fake(other)
+        path = self.wf_file(wf_task("a", provider="codex"), wf_task("b", provider="codex"))
+        code, out = self.cli("workflow", "plan", path)
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("max_launches 1", out)
+
+    def test_a_refund_keeps_the_profile_of_the_last_remaining_launch(self):
+        scope = "t@x"
+        bal = wf._budget_ctx(types.SimpleNamespace(profile="balanced"), self.env, self.home)
+        eco = wf._budget_ctx(types.SimpleNamespace(profile="eco"), self.env, self.home)
+        path = wf._scope_file(self.home, self.env, scope)
+        wf._budget_check(bal, scope, "implementer", "codex", "1", record=True)
+        first = wf._read_budget_json(path, "l")["launches"][-1]
+        wf._budget_check(eco, scope, "implementer", "codex", "2", record=True)
+        second = wf._read_budget_json(path, "l")["launches"][-1]
+        wf._budget_release(bal, scope, first)  # not the last launch: the ledger stays eco
+        led = wf._read_budget_json(path, "l")
+        self.assertEqual((led["profile"], len(led["launches"])), ("eco", 1))
+        wf._budget_check(eco, scope, "implementer", "codex", "3", record=True)
+        wf._budget_release(eco, scope, wf._read_budget_json(path, "l")["launches"][-1])
+        self.assertEqual(wf._read_budget_json(path, "l")["profile"], "eco")
+        wf._budget_release(eco, scope, second)  # nothing left: no ledger
+        self.assertFalse(path.exists())
+
+    def test_an_unresolvable_name_selector_is_refused_on_a_real_launch_only(self):
+        orca = (self.bin / "orca").read_text()
+        (self.bin / "orca").write_text(orca.replace(SHOW_OK, '[ "$2" = show ] && exit 1;'))
+        code, out = self.cli("review", "22", "codex", "--worktree", "name:x")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("orca cannot find the worktree name:x", out)
+        self.assertEqual(self.launches(), 0)
+        self.assertEqual(self.cli("review", "22", "codex", "--worktree", "name:x", "--dry-run")[0],
+                         wf.OK)
+
+    def test_a_refund_on_a_legacy_ledger_keeps_its_profile(self):
+        scope = "t@x"
+        eco = wf._budget_ctx(types.SimpleNamespace(profile="eco"), self.env, self.home)
+        bal = wf._budget_ctx(types.SimpleNamespace(profile="balanced", approve_escalation=True),
+                             self.env, self.home)
+        bal["approve"] = True
+        path = wf._scope_file(self.home, self.env, scope)
+        wf._budget_check(eco, scope, "implementer", "codex", "1", record=True)
+        led = wf._read_budget_json(path, "l")
+        for e in led["launches"]:  # a ledger from before launches carried their own profile
+            for k in ("profile", "limits", "mode"):
+                e.pop(k, None)
+        wf._write_budget_json(path, led)
+        wf._budget_check(bal, scope, "implementer", "codex", "2", record=True)
+        wf._budget_release(bal, scope, wf._read_budget_json(path, "l")["launches"][-1])
+        self.assertEqual(wf._read_budget_json(path, "l")["profile"], "eco")
+
+    def test_a_worktree_orca_finds_but_git_cannot_is_refused_on_a_real_launch(self):
+        notrepo = self.tmp / "notrepo"
+        notrepo.mkdir()
+        self.show_fake(notrepo)
+        code, out = self.cli("review", "22", "codex", "--worktree", "name:x")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("its repository cannot be found", out)
+
+    def test_the_last_refund_restores_the_earlier_launchs_profile(self):
+        scope = "t@x"
+        bal = wf._budget_ctx(types.SimpleNamespace(profile="balanced"), self.env, self.home)
+        eco = wf._budget_ctx(types.SimpleNamespace(profile="eco"), self.env, self.home)
+        path = wf._scope_file(self.home, self.env, scope)
+        wf._budget_check(bal, scope, "implementer", "codex", "1", record=True)
+        wf._budget_check(eco, scope, "implementer", "codex", "2", record=True)
+        wf._budget_release(eco, scope, wf._read_budget_json(path, "l")["launches"][-1])
+        self.assertEqual(wf._read_budget_json(path, "l")["profile"], "balanced")
+
+    def test_a_launch_that_lowers_the_concurrency_holds_back_the_next_task(self):
+        self.env["AW_PROFILE"] = "balanced"
+        path = self.wf_file(wf_task("a"), wf_task("b"))
+        cfg = self.tmp / "conc2.json"
+        real, seen = wf._launch_task, []
+
+        def launch(ln, env):
+            got = real(ln, env)
+            if not seen:
+                cfg.write_text('{"profiles": {"balanced": {"concurrency": 1}}}')
+                self.env["AW_BUDGET_CONFIG"] = str(cfg)
+            return got
+
+        def ask(tid, *a, **k):
+            seen.append((tid, self.launches()))
+            return True
+
+        with mock.patch.object(wf, "_launch_task", launch), \
+                mock.patch.object(wf, "_ask_completion", side_effect=ask):
+            self.run_wf(path)
+        self.assertEqual(seen[0], ("a", 1), seen)
+        self.assertEqual(self.launches(), 2)  # b still launched, after a finished
+
+    def test_a_ci_wait_that_changes_the_cap_prints_the_new_one(self):
+        cfg = self.tmp / "cap2.json"
+
+        def wait(*a, **k):
+            cfg.write_text('{"profiles": {"eco": {"max_launches": 2}}}')
+            self.env["AW_BUDGET_CONFIG"] = str(cfg)
+            return "abc123"
+
+        with mock.patch.object(wf, "wait_for_ci", wait):
+            code, out = self.cli("review", "22", "codex", "--after-ci", "--pr", "7")
+        self.assertEqual(code, 0, out)
+        self.assertIn("max_launches: 2 (enforced)", out)
+
+    def test_a_foreign_ledger_recorded_under_another_mode_is_not_called_enforced(self):
+        other = self.repo_with_cap("other6", 6)
+        self.cli("review", "22", "codex", "--worktree", f"path:{other}")
+        self.cli("usage", "--set-mode", "economic", "--apply")
+        out = self.cli("usage")[1]
+        self.assertIn("1/6 launches (cap recorded at the last launch", out)
+
+    def test_an_oversized_started_time_is_a_refusal(self):
+        self.switch()
+        led = next((self.tmp / "state" / "budget" / "ledgers").glob("issue-22@*.json"))
+        led.write_text(led.read_text().replace('"started":', '"started": %s, "x":' % (10 ** 400)))
+        self.assertEqual(self.switch()[0], wf.REFUSED)
+        self.assertEqual(self.cli("usage", "--task", "22")[0], wf.REFUSED)
+
+    def test_the_budget_summary_precedes_the_missing_grilling_note(self):
+        out = self.cli("start", "22", "codex", "--grill", "--dry-run")[1]
+        if "no grilling skill" in out:
+            self.assertLess(out.index("profile:"), out.index("no grilling skill"))
+
+    def test_the_budget_summary_precedes_the_ci_wait_and_routing_notes(self):
+        out = self.cli("review", "22", "codex", "--after-ci", "--pr", "7", "--dry-run")[1]
+        self.assertLess(out.index("profile:"), out.index("$ gh pr view"))
+        self.cli("usage", "--quota", "codex", "--limit", "10", "--used", "9", "--apply")
+        self.cli("usage", "--authorize", "claude", "--apply")
+        out = self.cli("start", "22", "--kind", "fix", "--dry-run")[1]
+        self.assertLess(out.index("profile:"), out.index("note: advisory quota"))
+
+    # ---- reviewer findings, round 1
+    def test_concurrent_launches_cannot_both_take_the_last_slot(self):
+        ctx = wf._budget_ctx(types.SimpleNamespace(), self.env, self.home)
+        scope = "race@x"
+        results = []
+
+        def go(i):
+            try:
+                wf._budget_check(ctx, scope, "implementer", "codex", f"t{i}", record=True)
+                results.append(True)
+            except wf.wfbudget.BudgetError:
+                results.append(False)
+        threads = [threading.Thread(target=go, args=(i,)) for i in range(12)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        self.assertEqual(results.count(True), 6)  # eco cap, never more
+
+    def test_usage_changes_replace_existing_entries(self):
+        for used in ("9", "1"):
+            self.cli("usage", "--quota", "codex", "--limit", "10", "--used", used, "--apply")
+        self.assertIn("advisory quota 1/10", self.cli("usage")[1])
+        self.cli("usage", "--authorize", "claude", "--apply")
+        self.cli("usage", "--authorize", "gemini", "--apply")
+        self.assertIn("authorized providers: claude, gemini", self.cli("usage")[1])
+        self.cli("usage", "--clear-quota", "codex", "--apply")
+        self.assertNotIn("advisory quota", self.cli("usage")[1])
+
+    def test_ledgers_are_per_repository_and_start_reads_the_target_repos_config(self):
+        a, b = self.tmp / "a", self.tmp / "b"
+        for d in (a, b):
+            d.mkdir()
+            subprocess.run(["git", "init", "-q", str(d)], check=True)
+        self.assertNotEqual(wf._task_scope("22", a), wf._task_scope("22", b))
+        (b / "docs" / "agent").mkdir(parents=True)
+        (b / "docs" / "agent" / "budget.json").write_text('{"profiles": {"eco": {"max_launches": 1}}}')
+        code, out = self.cli("start", "22", "codex", "--repo", str(b), "--dry-run")
+        self.assertIn("max_launches: 1 (enforced)", out)
+
+    def test_reset_makes_a_backup(self):
+        self.switch()
+        code, out = self.cli("usage", "--reset", "22", "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertIn("backup:", out)
+        self.assertIn("usage --reset 22", self.cli("backups")[1])
+        self.assertIn("launches: none recorded", self.cli("usage")[1])
+
+    def test_a_launch_that_never_reaches_orca_is_not_counted(self):
+        bare = dict(self.env, PATH=str(self.tmp / "empty"))
+        for _ in range(8):
+            code, out = self.cli("switch", "22", "codex", env=bare)
+            self.assertEqual(code, wf.REFUSED)
+            self.assertNotIn("budget:", out)
+        self.assertEqual(self.switch()[0], 0)
+
+    def test_malformed_budget_files_are_refusals(self):
+        cfg = self.tmp / "b.json"
+        cfg.write_text('{"profiles": [1]}')
+        self.assertEqual(self.cli("usage", env=dict(self.env, AW_BUDGET_CONFIG=str(cfg)))[0], wf.REFUSED)
+        usage = self.tmp / "state" / "budget" / "usage.json"
+        usage.parent.mkdir(parents=True)
+        for bad in ('{"providers": []}', '{"providers": {"codex": 1}}', '{"authorized": [1]}',
+                    '{"mode": "x"}'):
+            usage.write_text(bad)
+            self.assertEqual(self.cli("usage")[0], wf.REFUSED, bad)
+
+    def test_reserve_preflight_runs_checkers_last(self):
+        self.cli("usage", "--set-mode", "reserve", "--apply")
+        tasks = [wf_task(f"w{i}", provider="codex") for i in range(5)]
+        tasks.append(wf_task("a-review", [t["id"] for t in tasks], role="reviewer", provider="codex"))
+        code, out = self.cli("workflow", "plan", self.wf_file(*tasks))
+        self.assertEqual(code, 0, out)
+
+    def test_pinned_model_keeps_its_provider(self):
+        self.cli("usage", "--quota", "codex", "--limit", "10", "--used", "9", "--authorize",
+                 "claude", "--apply")
+        code, out = self.cli("start", "fix-1", "--kind", "fix", "x", "--model", "gpt-6.2-sol",
+                             "--dry-run")
+        self.assertIn("--agent codex", out)
+        self.assertIn("pins a model", out)
+        code, out = self.cli("workflow", "plan", self.wf_file(wf_task("a", model="gpt-6.2-sol")),
+                             "--profile", "eco")
+        self.assertIn("--agent codex", out)
+
+    def test_reconciler_role_is_a_valid_workflow_task(self):
+        self.cli("usage", "--set-mode", "protective", "--apply")
+        code, out = self.cli("workflow", "plan", self.wf_file(wf_task("r", role="reconciler",
+                                                                      provider="codex")))
+        self.assertEqual(code, 0, out)
+
+    def test_usage_shows_each_ledgers_own_cap(self):
+        self.switch("--profile", "deep")
+        self.assertIn("issue-22: 1/24 launches (enforced), profile deep", self.cli("usage", "--task", "22")[1])

@@ -31,8 +31,8 @@ $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply
   task-handoff: install (1 file)
   task-sizing: install (1 file)
 
-Applied to 2 file(s) and 4 skill(s). Backup id: 20261221T205848Z
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T205848Z --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261221T212605Z
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T212605Z --apply
 [exit 0]
 
 $ workflow.py check-global --home <tmp>/home --targets claude,codex
@@ -109,8 +109,8 @@ $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply --
   task-handoff: no change (already current)
   task-sizing: update in place (1 file changed)
 
-Applied to 1 skill(s). Backup id: 20261221T205848Z-1
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T205848Z-1 --apply
+Applied to 1 skill(s). Backup id: 20261221T212605Z-1
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T212605Z-1 --apply
 [exit 0]
 
 ### Precedence problem: a Codex override file hides AGENTS.md
@@ -134,20 +134,20 @@ $ workflow.py uninstall-global --home <tmp>/home --targets claude,codex --apply
   task-handoff: remove the files agent-workflow installed
   task-sizing: remove the files agent-workflow installed
 
-Applied to 2 file(s) and 4 skill(s). Backup id: 20261221T205848Z-2
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T205848Z-2 --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261221T212606Z
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T212606Z --apply
 [exit 0]
 --- CLAUDE.md after uninstall ---
 # My personal preferences
 Use British spelling.
 
 $ workflow.py backups --home <tmp>/home
-20261221T205848Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
-20261221T205848Z-1  install-global  <tmp>/home/.agents/skills/task-sizing/SKILL.md
-20261221T205848Z-2  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
+20261221T212605Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
+20261221T212605Z-1  install-global  <tmp>/home/.agents/skills/task-sizing/SKILL.md
+20261221T212606Z  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
 [exit 0]
 
-$ workflow.py restore 20261221T205848Z-2 --home <tmp>/home --apply
+$ workflow.py restore 20261221T212606Z --home <tmp>/home --apply
 <tmp>/home/.claude/CLAUDE.md: restore previous content
 <tmp>/home/.codex/AGENTS.md: restore previous content
 <tmp>/home/.claude/skills/task-handoff/SKILL.md: restore previous content
@@ -159,7 +159,7 @@ $ workflow.py restore 20261221T205848Z-2 --home <tmp>/home --apply
 <tmp>/home/.agents/skills/task-sizing/SKILL.md: restore previous content
 <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json: restore previous content
 
-Restored. The state before this restore is saved as backup 20261221T205848Z-3.
+Restored. The state before this restore is saved as backup 20261221T212606Z-1.
 [exit 0]
 --- CLAUDE.md after restore (first 4 lines) ---
 # My personal preferences
@@ -236,7 +236,7 @@ Dry run: nothing downloaded. --apply runs the command(s) above: npx fetches skil
 $ workflow.py new-task <tmp>/new-repo T-1 --home <tmp>/home --apply
   create docs/agent/tasks/T-1/TASK.md
   create docs/agent/tasks/T-1/HANDOFF.md
-  base 90cd44d, branch feat/T-1
+  base 506aada, branch feat/T-1
 
 Created. Commit these files on the task's branch.
 [exit 0]
@@ -292,6 +292,11 @@ Refused: this repo tracks tasks as GitHub issues (docs/agents/issue-tracker.md);
 [exit 2]
 
 $ workflow.py start 42 codex --dry-run
+profile: eco, mode: normal
+  max_launches: 6 (enforced)
+  retries: 1 (enforced)
+  duration_min: 60 (enforced)
+provider codex: no quota entered
 $ orca worktree create --repo path:<tmp>/gh-repo --name issue-42 --branch issue/42 --agent codex --prompt 'Task: GitHub issue #42. Before anything else, read it with `gh issue view 42 --comments`: the body, its sub-issues and blockers, and the latest `## Handoff` comment.
 Use the task-sizing skill to choose the lane before changing code; the issue is the task record. Without that skill, follow docs/agents/issue-tracker.md.
 Follow AGENTS.md. You are on branch issue/42. Don'"'"'t push or merge, and show me any issue edit or comment before you post it unless I asked for it.'
@@ -311,6 +316,11 @@ overridden: none
 [exit 0]
 
 $ workflow.py start 42 --kind plan --dry-run
+profile: eco, mode: normal
+  max_launches: 6 (enforced)
+  retries: 1 (enforced)
+  duration_min: 60 (enforced)
+provider claude: no quota entered
 Route plan: claude, model claude-sonnet-5-5, effort medium (passed); planner; overridden: none
 $ orca worktree create --repo path:<tmp>/gh-repo --name issue-42 --branch issue/42 --agent claude --model claude-sonnet-5-5 --effort medium --prompt 'Task: GitHub issue #42. Before anything else, read it with `gh issue view 42 --comments`: the body, its sub-issues and blockers, and the latest `## Handoff` comment.
 Use the task-sizing skill to choose the lane before changing code; the issue is the task record. Without that skill, follow docs/agents/issue-tracker.md.
@@ -406,6 +416,14 @@ mock run: 1 failed, 3 blocked
 [exit 1]
 
 $ workflow.py workflow plan workflow.json
+profile: eco, mode: normal
+  max_launches: 6 (enforced)
+  concurrency: 1 (enforced)
+  retries: 1 (enforced)
+  duration_min: 60 (enforced)
+provider antigravity: no quota entered
+provider claude: no quota entered
+provider codex: no quota entered
 $ orca agent launch --worktree name:plan --agent claude --model claude-opus-5-5 --effort high --prompt 'Workflow task plan: Plan the change
 Read first: AGENTS.md
 Write: docs/plan.md

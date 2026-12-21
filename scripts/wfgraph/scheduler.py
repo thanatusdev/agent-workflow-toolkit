@@ -52,6 +52,13 @@ class Scheduler:
         self.status[tid] = "running"
         self.attempts[tid] += 1
 
+    def defer(self, tid: str) -> None:
+        """Take back a start that never launched (the cap dropped meanwhile): pending again."""
+        if self.status[tid] != "running":
+            raise ValueError(f"task {tid} is not running")
+        self.status[tid] = "pending"
+        self.attempts[tid] -= 1
+
     def finish(self, tid: str, ok: bool, retry: bool = True) -> str:
         """Record an outcome; a failed task with attempts left goes back to pending (retry),
         unless `retry` is False (a launch whose result is unknown must not start a second agent)."""
