@@ -162,7 +162,11 @@ def record(ledger: dict, profile: str, role: str, agent: str, now: float, task: 
         out["mode"] = mode  # what `limits` was derived under, for `usage`
     out["started"] = ledger.get("started") if ledger.get("launches") else now
     out["launches"] = list(ledger.get("launches", [])) + [
-        {"role": role, "agent": agent, "task": task, "at": now, **({"retry": True} if retry else {})}]
+        {"role": role, "agent": agent, "task": task, "at": now,
+         **({"retry": True} if retry else {}),
+         # the budget this launch ran under, so a refund of a later one can put it back
+         "profile": profile, **({"limits": dict(limits)} if limits is not None else {}),
+         **({"mode": mode} if mode else {})}]
     return out
 
 

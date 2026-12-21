@@ -37,6 +37,11 @@ def snapshot(root: Path) -> dict:
     return out
 
 
+# a fake orca's answer to `worktree show`: the worktree is the current directory
+SHOW_OK = ('[ "$2" = show ] && { printf \'{"result": {"worktree": {"path": "%s"}}}\' "$PWD"; '
+           'exit 0; }')
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="aw-test-")).resolve()
@@ -1083,7 +1088,7 @@ class OrcaShortcutTests(Base):
         super().setUp()
         self.log = self.tmp / "orca.log"
         orca = self.bin / "orca"
-        orca.write_text('#!/bin/sh\n[ "$2" = show ] && exit 1\nfor a in "$@"; do printf \'%s\\n--\\n\' "$a"; done '
+        orca.write_text('#!/bin/sh\n' + SHOW_OK + '\nfor a in "$@"; do printf \'%s\\n--\\n\' "$a"; done '
                         '> "$ORCA_LOG"\nexit "${ORCA_EXIT:-0}"\n')
         orca.chmod(0o755)
         self.env["ORCA_LOG"] = str(self.log)
@@ -2655,7 +2660,7 @@ class ProviderAdapterTests(Base):
         self.installed.write_text('{"ok": true, "result": {"agents": [{"id": "claude"}, '
                                   '{"id": "codex"}, {"id": "antigravity"}]}}')
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
-                          f'[ "$2" = show ] && exit 1\n'
+                          f'{SHOW_OK}\n'
                           f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
                           f'if [ -n "$FAIL_TASK" ]; then echo "boom" >&2; exit 3; fi\n'
                           f'/bin/cat "{self.reply}"')
@@ -2833,7 +2838,7 @@ class ProviderAdapterTests(Base):
 
     def test_undecodable_and_nul_output_are_failed_launches_not_crashes(self):
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
-                          f'[ "$2" = show ] && exit 1\n'
+                          f'{SHOW_OK}\n'
                           f'printf "LAUNCH\\n" >> "{self.log}"; printf "\\377\\376"')
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
         code, out = self.run_apply(path, "failed\n")
@@ -2881,7 +2886,7 @@ class ProviderAdapterTests(Base):
 
     def test_invalid_utf8_in_a_reply_is_a_failed_launch(self):
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
-                          f'[ "$2" = show ] && exit 1\n'
+                          f'{SHOW_OK}\n'
                           'printf \'{"ok": true, "result": {"outcome": {"sessionId": "a\\377b"}}}\'')
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
         code, out = self.run_apply(path, "failed\n")
@@ -2997,8 +3002,7 @@ class ProviderAdapterTests(Base):
         for body in ('printf \'{"ok": tr\'; exit 1', "printf '{\"result\": {}}'"):
             self.log.unlink(missing_ok=True)
             self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
-                          f'[ "$2" = show ] && exit 1\n'
-                              f'[ "$2" = show ] && exit 1\n'
+                          f'{SHOW_OK}\n'
                               f'printf "LAUNCH x\\n" >> "{self.log}"\n{body}')
             out = self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:shared")[1]
             self.assertEqual(len(self.launches()), 1, out)
@@ -3023,8 +3027,7 @@ class ProviderAdapterTests(Base):
     def _slot_kept(self, body):
         self.log.unlink(missing_ok=True)
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
-                          f'[ "$2" = show ] && exit 1\n'
-                          f'[ "$2" = show ] && exit 1\n'
+                          f'{SHOW_OK}\n'
                               f'printf "LAUNCH x\\n" >> "{self.log}"\n{body}')
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
         out = self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:shared")[1]
@@ -3147,7 +3150,7 @@ class ProviderAdapterTests(Base):
 
     def test_stderr_control_characters_are_not_printed(self):
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
-                          f'[ "$2" = show ] && exit 1\n'
+                          f'{SHOW_OK}\n'
                           "printf '\\033[2J' >&2; exit 2")
         out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "failed\n")[1]
         self.assertNotIn("\x1b", out)
@@ -3291,7 +3294,7 @@ class BudgetCommandTests(Base):
         super().setUp()
         self.log = self.tmp / "orca.log"
         exe = self.bin / "orca"  # one log line per launch; a valid launch reply for workflows
-        exe.write_text(f'#!/bin/sh\n[ "$2" = installed ] && exit 1\n[ "$2" = show ] && exit 1\necho LAUNCH >> "{self.log}"\n'
+        exe.write_text(f'#!/bin/sh\n[ "$2" = installed ] && exit 1\n{SHOW_OK}\necho LAUNCH >> "{self.log}"\n'
                        'case "$*" in *--json*) echo \'{"ok": true, "result": {"outcome": '
                        '{"kind": "structured", "sessionId": "s-1"}}}\';; esac\n')
         exe.chmod(0o755)
@@ -3617,7 +3620,7 @@ class BudgetCommandTests(Base):
         other = self.repo_with_cap("other3", 1)
         orca = (self.bin / "orca").read_text()
         (self.bin / "orca").write_text(orca.replace(
-            '[ "$2" = show ] && exit 1', '[ "$2" = show ] && { echo \'{"result": {"worktree": '
+            SHOW_OK, '[ "$2" = show ] && { echo \'{"result": {"worktree": '
             '{"path": "%s"}}}\'; exit 0; }' % other))
         self.assertEqual(self.cli("review", "22", "codex", "--worktree", "name:x")[0], 0)
         code, out = self.cli("review", "22", "codex", "--worktree", "name:x")
@@ -3716,8 +3719,7 @@ class BudgetCommandTests(Base):
         reply = ('echo x >> "%s"; ' % count) + (
             '[ "$(wc -l < "%s")" -le 1 ] && exit 1; ' % count if first_fails else "") + (
             'echo \'{"result": {"worktree": {"path": "%s"}}}\'; exit 0' % path)
-        (self.bin / "orca").write_text(orca.replace(
-            '[ "$2" = show ] && exit 1', '[ "$2" = show ] && { %s; }' % reply))
+        (self.bin / "orca").write_text(orca.replace(SHOW_OK, '[ "$2" = show ] && { %s; }' % reply))
         return count
 
     def test_one_review_looks_up_its_worktree_once(self):

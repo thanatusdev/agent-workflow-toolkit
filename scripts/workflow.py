@@ -1876,7 +1876,7 @@ def _budget_ctx(args, env: dict, home: Path, repo: Path | None = None) -> dict:
     except wfbudget.BudgetError as exc:
         raise Refused(str(exc))
     return {"profile": profile, "mode": mode, "eff": eff, "usage": usage, "limits": limits,
-            "repo": str(root) if root else None,
+            "repo": str(root) if root else None, "target": str(repo) if repo else None,
             "approve": bool(getattr(args, "approve_escalation", False)), "home": home, "env": env}
 
 
@@ -1906,8 +1906,7 @@ def _budget_header(ctx: dict, agents: list[str], concurrency: bool = False) -> N
 
 
 def _budget_check(ctx: dict, scope: str, role: str, agent: str, task: str,
-                  record: bool, ledger: dict | None = None, retry: bool = False,
-                  undo: dict | None = None) -> dict:
+                  record: bool, ledger: dict | None = None, retry: bool = False) -> dict:
     """Check one launch against the scope's ledger; return the ledger with it counted. With
     `record` the ledger is re-read and written under a lock (the check and the count are one
     step); without it the given ledger is used and nothing is written. Raises BudgetError."""
@@ -1916,8 +1915,6 @@ def _budget_check(ctx: dict, scope: str, role: str, agent: str, task: str,
     def step(cur: dict) -> dict:
         now = time.time()
         wfbudget.check_ledger(cur)  # before anything reads its fields
-        if undo is not None:  # what a refund must put back besides the launch entry
-            undo.update({k: cur.get(k) for k in ("profile", "limits", "repo")})
         wfbudget.check_escalation(cur.get("profile"), ctx["profile"], ctx["approve"])
         wfbudget.check_launch(ctx["eff"], ctx["mode"], cur, role, now, retry)
         return wfbudget.record(cur, ctx["profile"], role, agent, now, task, retry,
@@ -1931,22 +1928,20 @@ def _budget_check(ctx: dict, scope: str, role: str, agent: str, task: str,
     return new
 
 
-def _budget_release(ctx: dict, scope: str, entry: dict, undo: dict | None = None) -> None:
+def _budget_release(ctx: dict, scope: str, entry: dict) -> None:
     """Give back a slot taken by _budget_check when the launch never started."""
     path = _scope_file(ctx["home"], ctx["env"], scope)
     with _locked(path):
         led = _read_budget_json(path, "budget ledger")
         launches = list(led.get("launches", []))
         if entry in launches:
-            was_last = launches[-1] == entry  # a later launch's profile and limits are not undone
             launches.remove(entry)
             if launches:
                 led["launches"] = launches
-                for k, v in ((undo or {}).items() if was_last else ()):  # as before this launch
-                    if v is None:
-                        led.pop(k, None)
-                    else:
-                        led[k] = v
+                last = launches[-1]  # the ledger's profile, limits and mode are the last launch's
+                for k in ("profile", "limits", "mode"):
+                    if k in last:
+                        led[k] = last[k]
                 _write_budget_json(path, led)
             else:  # nothing launched: no profile or start time is left behind either
                 path.unlink()
@@ -1966,13 +1961,12 @@ def _budget_gate(args, env: dict, home: Path, scope: str, role: str, agent: str,
         raise Refused(f"budget: {exc}")
 
     def reserve():
-        undo: dict = {}
         try:
-            new = _budget_check(ctx, scope, role, agent, task, record=True, undo=undo)
+            new = _budget_check(ctx, scope, role, agent, task, record=True)
         except wfbudget.BudgetError as exc:
             raise Refused(f"budget: {exc}")
         entry = new["launches"][-1]
-        return lambda: _budget_release(ctx, scope, entry, undo)
+        return lambda: _budget_release(ctx, scope, entry)
     return reserve
 
 
@@ -2082,8 +2076,10 @@ def cmd_usage(args, env: dict, home: Path) -> int:
         for e in led.get("launches", []):
             roles[e.get("role")] = roles.get(e.get("role"), 0) + 1
         print(f"{name[:-5].rsplit('@', 1)[0]}: {len(led.get('launches', []))}/{cap} launches "
-              + (f"(cap recorded at the last launch; {now_cap} under the current mode and "
-                 f"profile), " if (cap != now_cap and not other) or moved else "(enforced), ")
+              + (f"(cap recorded at the last launch, under mode {led.get('mode', '?')}; the "
+                 "mode is now " + ctx["mode"] + "), " if moved else
+                 f"(cap recorded at the last launch; {now_cap} under the current "
+                 "configuration), " if (cap != now_cap and not other) or moved else "(enforced), ")
               + f"profile {led.get('profile', '?')}; "
               + (", ".join(f"{k} {v}" for k, v in sorted(roles.items(), key=str)) or "none")
               + (f" (repo {_visible(str(other))})" if other else ""))
@@ -2190,10 +2186,12 @@ def _note_missing_grilling(agent: str, home: Path, env: dict) -> None:
             "interview you without it. To add it: aw install-extras --apply")
 
 
-def _selector_repo(selector: str | None, env: dict | None = None) -> Path | None:
+def _selector_repo(selector: str | None, env: dict | None = None,
+                   strict: bool = False) -> Path | None:
     """The repository a worktree selector points into: the directory of `path:<dir>`, or the
     path `orca worktree show` gives for a name:/id: selector. None (the current directory's
-    repository) when there is no selector or Orca cannot resolve it."""
+    repository) when there is no selector or Orca cannot resolve it. A launch (`strict`) refuses
+    a name:/id: selector Orca cannot resolve, rather than charge the wrong repository."""
     if not selector:
         return None
     if selector.startswith("path:"):
@@ -2208,6 +2206,9 @@ def _selector_repo(selector: str | None, env: dict | None = None) -> Path | None
             doc = json.loads(done.stdout.decode("utf-8")) if done.returncode == 0 else None
             target = Path(doc["result"]["worktree"]["path"])
         except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+            if strict:
+                raise Refused(f"orca cannot find the worktree {selector}, so its repository's "
+                              "budget is unknown; check the selector or use path:<dir>")
             return None
     if target.is_dir() and _repo_root(target):
         return target
@@ -2219,8 +2220,10 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
     # the budget and ledger are the target repo's; with a context already printed, that context's
     # repo is the target, so one launch never mixes two lookups
-    target = (Path(ctx["repo"]) if ctx["repo"] else None) if ctx else _selector_repo(selector, env)
-    root = Path(git_toplevel(target or Path.cwd()) or ".")
+    target = (Path(ctx["repo"]) if ctx["repo"] else None) if ctx else _selector_repo(
+        selector, env, strict=not args.dry_run)
+    shown = Path(ctx["target"]) if ctx and ctx.get("target") else target  # the prompt's checkout
+    root = Path(git_toplevel(shown or Path.cwd()) or ".")
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
     cmd = _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
     reserve = _budget_gate(args, env, home, _task_scope(args.task_id, target),
@@ -2574,7 +2577,7 @@ def cmd_review(args, env: dict, home: Path) -> int:
     gate_note, gate_head = "", None
     gated = bool(_task_has_review_state(args, home, env) or args.base or args.check)
     ctx = _budget_ctx(args, env, home, None if gated else _selector_repo(
-        args.worktree or f"name:{worktree_name(args.task_id)}", env))
+        args.worktree or f"name:{worktree_name(args.task_id)}", env, strict=not args.dry_run))
     _budget_header(ctx, [args.agent])  # before any gate, CI or launch output
     args.budget_ctx = ctx
     # A task with review state, or one asked to start under the gate (--base or --check), is
@@ -2596,7 +2599,8 @@ def cmd_review(args, env: dict, home: Path) -> int:
 def _fresh_ctx(args, env: dict, home: Path, old: dict) -> dict:
     """The budget context again (mode, limits, quotas), for a launch that follows a wait. The
     profile and repo are those already chosen and printed."""
-    ctx = _budget_ctx(args, env, home, Path(old["repo"]) if old.get("repo") else None)
+    again = old.get("target") or old.get("repo")
+    ctx = _budget_ctx(args, env, home, Path(again) if again else None)
     if (ctx["profile"], ctx["mode"], ctx["eff"]) != (old["profile"], old["mode"], old["eff"]):
         print("budget limits changed while waiting:")
         _budget_header(ctx, [args.agent])  # the cap the launch is checked against
@@ -3266,15 +3270,16 @@ def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
             return line.strip().lower() == "done"
 
 
-def _release_slot(ctx: dict, scope: str, ledger: dict, undo: dict | None = None) -> dict:
+def _release_slot(ctx: dict, scope: str, ledger: dict) -> dict:
     """Drop the last launch from the ledger (written, and the in-memory copy) after a start that
     never reached orca."""
     launches = list(ledger.get("launches", []))
     if launches:
-        _budget_release(ctx, scope, launches[-1], undo)
+        _budget_release(ctx, scope, launches[-1])
         ledger = dict(ledger, launches=launches[:-1]) if launches[:-1] else {}
-        for k, v in (undo or {}).items() if ledger else ():
-            ledger.pop(k, None) if v is None else ledger.__setitem__(k, v)
+        for k in ("profile", "limits", "mode") if ledger else ():
+            if k in ledger["launches"][-1]:
+                ledger[k] = ledger["launches"][-1][k]
     return ledger
 
 
@@ -3298,13 +3303,13 @@ def _workflow_target(data: dict, args, env: dict) -> Path | None:
     """The repository whose budget a workflow uses: the one --worktree points into, else the one
     its tasks' own worktrees (name:<task>) resolve to. Tasks in two repositories are refused."""
     if args.worktree:
-        return _selector_repo(args.worktree, env)
+        return _selector_repo(args.worktree, env, strict=args.apply)
     probe = wfgraph.Scheduler(data, 1)
     probe.propagate_blocked()
     roots = {}
     for t in data["tasks"]:
         if probe.status[t["id"]] == "pending":
-            found = _selector_repo(f"name:{worktree_name(t['id'])}", env)
+            found = _selector_repo(f"name:{worktree_name(t['id'])}", env, strict=args.apply)
             if found:
                 roots[str(_repo_root(found))] = found
     if len(roots) > 1:
@@ -3373,6 +3378,7 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
         if missing:
             raise Refused("orca does not list these agents as installed: "
                           + ", ".join(sorted(missing)) + "; nothing was launched")
+    shown = (ctx["profile"], ctx["mode"], ctx["eff"])  # what the header printed last
     planned = 0
     unsure: set = set()
     held: dict = {}  # worktree selector -> task whose launch result is unknown
@@ -3394,6 +3400,11 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
             ln = launches[tid]
             if args.apply:  # mode, limits and quotas may have changed since the preflight
                 ctx = _budget_ctx(args, env, home, target)
+                if (ctx["profile"], ctx["mode"], ctx["eff"]) != shown:
+                    print("budget limits changed during the run:")
+                    _budget_header(ctx, sorted({l["agent"] for l in launches.values()}),
+                                   concurrency=True)
+                    shown = (ctx["profile"], ctx["mode"], ctx["eff"])
                 busy = len(sched.running()) + len(sched.held - set(sched.running()))
                 if busy > ctx["eff"]["concurrency"]:  # the limit dropped while this batch started
                     sched.defer(tid)
@@ -3409,11 +3420,10 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
                         print(f"note: {tid} now goes to {fresh['agent']} (advisory quota "
                               f"changed since {ln['agent']} was chosen)")
                         ln = launches[tid] = fresh
-            undo: dict = {}
             try:  # a retry (second attempt on) counts against the retry limit, keeps its role
                 ledger = _budget_check(ctx, scope, ln["role"], ln["agent"], tid,
                                        record=args.apply, ledger=ledger,
-                                       retry=sched.attempts[tid] > 1, undo=undo)
+                                       retry=sched.attempts[tid] > 1)
             except wfbudget.BudgetError as exc:
                 print(f"{tid}: budget refused the launch: {exc}")
                 print(f"{tid}: {sched.finish(tid, False, retry=False)}")
@@ -3444,7 +3454,7 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
                 else:
                     print(f"{tid}: launch failed: {exc}")
                     if getattr(exc, "not_started", False):  # orca never ran: give the slot back
-                        ledger = _release_slot(ctx, scope, ledger, undo)
+                        ledger = _release_slot(ctx, scope, ledger)
                     print(f"{tid}: {sched.finish(tid, False, retry=False)}")
         for tid in dry:
             sched.finish(tid, True)
