@@ -47,17 +47,21 @@ def make_policy(complexity: str, overrides: dict | None = None,
 
 
 def _norm(text: str) -> str:
-    """Lowercase words and numbers; line references are dropped so a shifted line does not make
-    a new finding, but other numbers (HTTP 401 vs 403) stay."""
-    t = re.sub(r"\blines?\s*\d+(?:\s*-\s*\d+)?|:\d+(?:\s*-\s*\d+)?\b", " ", str(text).lower())
+    """Lowercase words and numbers. `line N` references are dropped so a shifted line does not
+    make a new finding; every other number (HTTP 401 vs 403, timeout:10-20) stays."""
+    t = re.sub(r"\blines?\s*\d+(?:\s*-\s*\d+)?", " ", str(text).lower())
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", t)).strip()
 
 
 def fingerprint(file: str, category: str, description: str) -> str:
-    """Stable id of a problem across rounds: path, category and the description's words
-    (digits and punctuation dropped, so a shifted line number does not make a new finding)."""
+    """Stable id of a problem across rounds: path, category and the description's words.
+    Only a location reference to the finding's own file (`a.py:42-44`) is dropped, so a moved
+    range keeps its id. Merging two different defects would hide a blocker, so anything else
+    stays: a missed duplicate costs one extra blocker, never a false approval."""
     path = re.sub(r"^(?:\./)+", "", str(file).replace("\\", "/"))
-    raw = "\x00".join((path, _norm(category), _norm(description)))
+    own = "|".join(re.escape(x) for x in {path, path.rsplit("/", 1)[-1]})
+    desc = re.sub(rf"(?:{own}):\d+(?:\s*-\s*\d+)?\b", " ", str(description), flags=re.I)
+    raw = "\x00".join((path, _norm(category), _norm(desc)))
     return hashlib.sha256(raw.encode()).hexdigest()[:12]
 
 

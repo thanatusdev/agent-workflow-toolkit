@@ -216,6 +216,20 @@ class ReviewRoundTwoTests(unittest.TestCase):
         out = r.report([finding(desc="leak at a.py:52-54")])
         self.assertEqual((out["new"], out["duplicates"]), ([], ["F-001"]))
 
+    def test_unrelated_colon_ranges_stay_distinct(self):
+        r = rv.Review("complex")
+        out = r.report([finding(desc="Rejects valid timeout:10-20", evidence="fixture low fails"),
+                        finding(desc="Rejects valid timeout:30-40", evidence="fixture high fails")])
+        self.assertEqual(out["new"], ["F-001", "F-002"])
+        r.resolve("F-001", "c1")
+        r.report([], verdicts=[{"id": "F-001", "ok": True, "result": "low fixture passes"}])
+        self.assertEqual(r.decide().action, "fix")  # the high band is still a valid blocker
+
+    def test_own_file_reference_with_basename_or_path_is_dropped(self):
+        a = rv.fingerprint("src/a.py", "", "leak at src/a.py:42-44")
+        self.assertEqual(a, rv.fingerprint("src/a.py", "", "leak at a.py:52"))
+        self.assertNotEqual(a, rv.fingerprint("src/a.py", "", "leak at other.py:42-44"))
+
     def test_reopened_finding_drops_stale_line_and_verification(self):
         r = rv.Review("critical")
         r.report([finding(line=10)])
