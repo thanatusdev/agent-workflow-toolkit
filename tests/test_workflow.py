@@ -2352,6 +2352,29 @@ class WorkflowValidateTests(Base):
         self.assertEqual(len(v(two("dst/link", "sub"))), 1)  # a directory owns the files in it
         self.assertEqual(len(self.errors(two("caf\u00e9.py", "cafe\u0301.py"))), 1)
 
+    def test_ownership_scan_cap_symlink_entries_and_outside_paths(self):
+        repo = self.tmp / "repo"
+        (repo / "src").mkdir(parents=True)
+        for i in range(6):
+            (repo / "src" / f"f{i}").write_text(str(i))
+        (repo / "other").mkdir()
+        os.link(repo / "src" / "f5", repo / "other" / "link")
+        two = lambda a, b: wf_data(wf_task("a", files=[a]), wf_task("b", files=[b]))
+        v = lambda d: wf.wfgraph.validate(d, root=str(repo))
+        self.assertEqual(len(v(two("src", "other/link"))), 1)
+        with mock.patch.object(wf.wfgraph.graph, "MAX_WALK", 3):  # scan stops early: refuse
+            errs = v(two("src", "other/link"))
+        self.assertTrue(any("holds more than 3 entries" in e for e in errs), errs)
+        (repo / "target").write_text("t")
+        (repo / "src" / "link").symlink_to("../target")
+        errs = v(two("src", "src/link"))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("both own", errs[0])
+        (self.tmp / "outside").mkdir()
+        (repo / "esc").symlink_to(self.tmp / "outside")
+        with mock.patch("os.walk", side_effect=AssertionError("walked an outside path")):
+            self.assertTrue(v(wf_data(wf_task("a", files=["esc"]))))
+
     def test_backslash_in_a_path_is_refused_not_rewritten(self):
         errs = self.errors(wf_data(wf_task("a", files=["src\\x.py"])))
         self.assertEqual(len(errs), 1)

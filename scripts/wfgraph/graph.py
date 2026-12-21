@@ -115,29 +115,39 @@ def _norm(p: str, root: str | None = None) -> str:
 MAX_WALK = 20000
 
 
-def _file_ids(p: str, root: str | None) -> frozenset:
-    """(device, inode) of every regular file at or under an owned path that exists, so a hard
-    link reached through another directory still counts as the same owner. Needs `root`."""
+def _file_ids(p: str, root: str | None) -> tuple[frozenset, bool]:
+    """Identities (device, inode) of the entries an owned path claims, and whether the scan hit
+    MAX_WALK (the caller must refuse then: an unfinished scan could miss a shared file).
+    The entry itself counts, even a symlink (by its own inode), plus its target file, plus
+    every file and symlink under it when it is a directory. A path outside `root` scans nothing.
+    Needs `root`; without it the result is empty."""
     if root is None:
-        return frozenset()
-    top = os.path.realpath(os.path.join(os.path.realpath(root), p.lstrip("/")))
+        return frozenset(), False
+    real_root = os.path.realpath(root)
+    parent = os.path.realpath(os.path.join(real_root, os.path.dirname(p).lstrip("/")))
+    top = os.path.realpath(os.path.join(real_root, p.lstrip("/")))
+    if not (top == real_root or top.startswith(real_root + os.sep)):
+        return frozenset(), False
     ids: set = set()
+
+    def add(path: str, follow: bool) -> None:
+        st = os.stat(path) if follow else os.lstat(path)
+        if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            ids.add((st.st_dev, st.st_ino))
+
     try:
+        add(os.path.join(parent, os.path.basename(p)), follow=False)  # the entry, as named
         if os.path.isdir(top):
-            for dirpath, _dirs, names in os.walk(top):  # symlinks are not followed
-                for name in names:
-                    st = os.lstat(os.path.join(dirpath, name))
-                    if stat.S_ISREG(st.st_mode):
-                        ids.add((st.st_dev, st.st_ino))
-                    if len(ids) >= MAX_WALK:
-                        return frozenset(ids)
+            for dirpath, dirs, names in os.walk(top):  # symlinks are listed, not followed
+                for name in names + [d for d in dirs if os.path.islink(os.path.join(dirpath, d))]:
+                    add(os.path.join(dirpath, name), follow=False)
+                if len(ids) >= MAX_WALK:
+                    return frozenset(ids), True
         else:
-            st = os.stat(top)
-            if stat.S_ISREG(st.st_mode):
-                ids.add((st.st_dev, st.st_ino))
+            add(top, follow=True)
     except (OSError, ValueError):
         pass
-    return frozenset(ids)
+    return frozenset(ids), False
 
 
 def _overlaps(a: str, b: str) -> bool:
@@ -308,8 +318,13 @@ def validate(data, max_launches: int | None = None, root: str | None = None) -> 
     owners: list[tuple[str, str, str, frozenset]] = []  # (path, task id, as written, file ids)
     for t in tasks:
         if isinstance(t, dict) and isinstance(t.get("id"), str) and _strs(t.get("files", [])):
-            owners += [(_norm(p, root), t["id"], p, _file_ids(p, root)) for p in t.get("files", [])
-                       if _clean(p) and "\\" not in p]
+            for p in t.get("files", []):
+                if _clean(p) and "\\" not in p:
+                    ids, partial = _file_ids(p, root)
+                    if partial:
+                        errors.append(f"task {t['id']}: files path {p!r} holds more than "
+                                      f"{MAX_WALK} entries; own a narrower path")
+                    owners.append((_norm(p, root), t["id"], p, ids))
     reported: set[tuple[str, str]] = set()
     for i, (pa, ta, wa, ia) in enumerate(owners):
         for pb, tb, wb, ib in owners[i + 1:]:
