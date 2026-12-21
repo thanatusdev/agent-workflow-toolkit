@@ -65,6 +65,8 @@ echo; echo "--- Workflow and Agent skills sections of the new AGENTS.md ---"
 sed -n '/^## Workflow/,$p' "$T/gh-repo/AGENTS.md"
 run new-task "$T/gh-repo" T-2 --home "$H"   # refused: this repo uses issues
 (cd "$T/gh-repo" && run start 42 codex --dry-run)
+run route fix
+(cd "$T/gh-repo" && run start 42 --kind plan --dry-run)
 (cd "$T/gh-repo" && run prompt takeover 42)
 
 echo; echo "### Established repository (CLAUDE.md only, existing architecture doc, Makefile, CI)"
