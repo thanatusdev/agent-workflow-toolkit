@@ -50,13 +50,14 @@ class Scheduler:
         self.status[tid] = "running"
         self.attempts[tid] += 1
 
-    def finish(self, tid: str, ok: bool) -> str:
-        """Record an outcome; a failed task with attempts left goes back to pending (retry)."""
+    def finish(self, tid: str, ok: bool, retry: bool = True) -> str:
+        """Record an outcome; a failed task with attempts left goes back to pending (retry),
+        unless `retry` is False (a launch whose result is unknown must not start a second agent)."""
         if self.status[tid] != "running":
             raise ValueError(f"task {tid} is not running")
         if ok:
             self.status[tid] = "done"
-        elif self.attempts[tid] < task_attempts(self.tasks[tid]):
+        elif retry and self.attempts[tid] < task_attempts(self.tasks[tid]):
             self.status[tid] = "pending"
         else:
             self.status[tid] = "failed"

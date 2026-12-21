@@ -2636,8 +2636,13 @@ class ProviderAdapterTests(Base):
         self.reply.write_text('{"ok": true, "result": {"orca_session_id": "s-1", '
                               '"outcome": {"kind": "chat"}}}')
         self.fake("agy")
-        self.fake("orca", f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
-                          f'if [ -n "$FAIL_TASK" ]; then exit 3; fi\n/bin/cat "{self.reply}"')
+        self.installed = self.tmp / "installed.json"
+        self.installed.write_text('{"ok": true, "result": {"agents": [{"id": "claude"}, '
+                                  '{"id": "codex"}, {"id": "antigravity"}]}}')
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'if [ -n "$FAIL_TASK" ]; then echo "boom" >&2; exit 3; fi\n'
+                          f'/bin/cat "{self.reply}"')
 
     def fake(self, name, body="exit 0"):
         exe = self.bin / name
@@ -2750,7 +2755,7 @@ class ProviderAdapterTests(Base):
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="gemini")))
         code, out = self.run_apply(path, "done\n")
         self.assertEqual(code, 2)
-        self.assertIn("provider CLI not on PATH: gemini", out)
+        self.assertIn("orca does not list these agents as installed: gemini", out)
         (self.bin / "orca").unlink()
         code, out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "")
         self.assertEqual(code, 2)
@@ -2771,3 +2776,78 @@ class ProviderAdapterTests(Base):
                          ["session_id"], "x")
         with self.assertRaises(ValueError):
             P.capabilities("nope", True, True)
+
+    # --- regression tests for the Codex review of bd8afff
+
+    def test_a_failed_launch_is_never_retried(self):
+        self.reply.write_text("not json")
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 3})))
+        code, out = self.run_apply(path, "")
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.launches()), 1)
+        self.assertIn("a: failed", out)
+
+    def test_orca_error_text_and_operation_id_are_kept(self):
+        self.reply.write_text('{"ok": false, "error": {"message": "no tab"}, "operationId": "op-9"}')
+        out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "")[1]
+        self.assertIn("no tab (operationId op-9; recover with --retry-launch", out)
+        out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "",
+                             dict(self.env, FAIL_TASK="1"))[1]
+        self.assertIn("status 3: boom", out)
+
+    def test_gemini_gets_no_model_flag(self):
+        out = self.cli("workflow", "plan", self.write(wf_data(
+            wf_task("a", provider="gemini", model="gemini-2.5-pro", effort="low"))))[1]
+        self.assertIn("--agent gemini --prompt", out)
+        self.assertIn("model gemini-2.5-pro not passed", out)
+        self.assertEqual(wf.wfgraph.providers.capabilities("gemini", True, True)["model"], "manual")
+
+    def test_session_id_comes_from_outcome_session_id(self):
+        self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "chat", '
+                              '"sessionId": "chat-7"}}}')
+        out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "done\n")[1]
+        self.assertIn("(session chat-7;", out)
+
+    def test_undecodable_and_nul_output_are_failed_launches_not_crashes(self):
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'printf "LAUNCH\\n" >> "{self.log}"; printf "\\377\\376"')
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
+        code, out = self.run_apply(path, "")
+        self.assertEqual(code, 1)
+        self.assertIn("a: launch failed: orca did not print JSON", out)
+        self.assertIn("blocked (a dependency failed, never started): b", out)
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'/bin/cat "{self.reply}"')
+        code, out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"),
+                                                      wf_task("n", objective="x\u0000y", provider="codex"))),
+                                   "done\n")
+        self.assertIn("n: launch failed: could not run orca", out)
+        self.assertIn("a launched", out)  # the other task in the batch still gets its signal
+
+    def test_concurrent_tasks_never_share_a_worktree(self):
+        path = self.write(wf_data(wf_task("21", provider="codex"), wf_task("issue-21", provider="codex")))
+        for argv in (("plan", path), ("run", path, "--apply")):
+            code, out = self.cli("workflow", *argv)
+            self.assertEqual(code, 2)
+            self.assertIn("would share one worktree", out)
+        two = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        self.assertEqual(self.cli("workflow", "plan", two, "--worktree", "path:/x")[0], 2)
+        chain = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
+        self.assertEqual(self.cli("workflow", "plan", chain, "--worktree", "path:/x")[0], 0)
+
+    def test_preflight_uses_orcas_installed_list_and_only_pending_tasks(self):
+        path = self.write(wf_data(wf_task("a", provider="gemini", status="done"),
+                                  wf_task("b", ["a"], provider="codex")))
+        code, out = self.run_apply(path, "done\n")  # gemini is only a finished dependency
+        self.assertEqual(code, 0, out)
+        self.installed.write_text("garbage")  # unreadable list: nothing refused on its account
+        code, out = self.run_apply(self.write(wf_data(wf_task("a", provider="gemini"))), "done\n")
+        self.assertEqual(code, 0, out)
+
+    def test_prompt_keeps_validation_argument_boundaries(self):
+        t = wf_task("a", validation=[["python3", "scripts/check files.py", "a b"]])
+        self.assertIn("python3 'scripts/check files.py' 'a b'", wf._task_prompt(t))
+
+    def test_plan_counts_only_launches_it_prints(self):
+        out = self.cli("workflow", "plan", self.write(wf_data(wf_task("a", status="done"))))[1]
+        self.assertIn("plan: 0 launches", out)

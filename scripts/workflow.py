@@ -2399,7 +2399,8 @@ def _task_prompt(t: dict) -> str:
         if t.get(key):
             lines.append(f"{label}: " + "; ".join(t[key]))
     if t.get("validation"):
-        lines.append("Validation: " + "; ".join(" ".join(a) for a in t["validation"]))
+        lines.append("Validation: " + "; ".join(" ".join(shlex.quote(x) for x in a)
+                                                    for a in t["validation"]))
     lines.append("Follow AGENTS.md. Don't push or merge. Say clearly when you are done.")
     return "\n".join(lines)
 
@@ -2410,6 +2411,9 @@ def _task_launch(t: dict, worktree: str | None) -> dict:
     r = resolve_route(ROLE_KINDS.get(t.get("role"), "feature"), t.get("provider"),
                       t.get("model"), t.get("effort"))
     notes = []
+    if r["agent"] not in wfgraph.providers.MODEL_PROVIDERS and r["model"]:
+        notes.append(f"model {r['model']} not passed: orca cannot select a model for {r['agent']}")
+        r["model"] = None
     effort = r["effort"]
     status = effort_status(r)
     if status != "passed":
@@ -2439,18 +2443,60 @@ def cmd_doctor(args, env: dict, home: Path) -> int:
 
 
 def _launch_task(launch: dict, env: dict) -> dict:
-    """Run one launch and parse it; raise LaunchError on any failure."""
+    """Run one launch and parse it; raise LaunchError on any failure. Orca's own error text
+    and operation id are kept so a lost reply can be recovered with --retry-launch."""
+    P = wfgraph.providers
     exe = shutil.which("orca", path=env.get("PATH", ""))
     if not exe:
-        raise wfgraph.providers.LaunchError("orca is not on PATH")
+        raise P.LaunchError("orca is not on PATH")
     try:
-        done = subprocess.run([exe, *launch["cmd"][1:]], env=env, capture_output=True, text=True,
+        done = subprocess.run([exe, *launch["cmd"][1:]], env=env, capture_output=True,
                               timeout=LAUNCH_TIMEOUT_SECONDS)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise wfgraph.providers.LaunchError(f"could not run orca: {exc}")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:  # ValueError: NUL in an argument
+        raise P.LaunchError(f"could not run orca: {exc}")
+    out = done.stdout.decode("utf-8", errors="replace")
     if done.returncode != 0:
-        raise wfgraph.providers.LaunchError(f"orca exited with status {done.returncode}")
-    return wfgraph.providers.parse_launch(done.stdout)
+        try:
+            detail = P.error_detail(json.loads(out))
+        except ValueError:
+            detail = ""
+        if not detail:
+            tail = " ".join(done.stderr.decode("utf-8", errors="replace").split())[:200]
+            detail = f": {tail}" if tail else ""
+        raise P.LaunchError(f"orca exited with status {done.returncode}{detail}")
+    return P.parse_launch(out)
+
+
+def _orca_installed(env: dict) -> set | None:
+    """Agent ids `orca agent installed --json` lists (it knows custom commands and SSH hosts),
+    or None when that cannot be read, in which case nothing is refused on its account."""
+    exe = shutil.which("orca", path=env.get("PATH", ""))
+    if not exe:
+        return None
+    try:
+        done = subprocess.run([exe, "agent", "installed", "--json"], env=env,
+                              capture_output=True, timeout=LAUNCH_TIMEOUT_SECONDS)
+        agents = json.loads(done.stdout.decode("utf-8", errors="replace"))["result"]["agents"]
+        return {a["id"] for a in agents}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
+        return None
+
+
+def _concurrent_pairs(data: dict) -> list[tuple[str, str]]:
+    """Task pairs where neither depends (transitively) on the other: they may run together."""
+    deps = {t["id"]: set(t.get("depends_on", [])) for t in data["tasks"]}
+    up: dict[str, set] = {}
+
+    def anc(i):
+        if i not in up:
+            up[i] = set()
+            for d in deps[i]:
+                up[i] |= {d} | anc(d)
+        return up[i]
+
+    ids = sorted(deps)
+    return [(a, b) for n, a in enumerate(ids) for b in ids[n + 1:]
+            if a not in anc(b) and b not in anc(a)]
 
 
 def _ask_completion(tid: str, session: str | None) -> bool | None:
@@ -2466,15 +2512,25 @@ def _ask_completion(tid: str, session: str | None) -> bool | None:
 
 
 def _run_real(data: dict, args, env: dict) -> int:
-    host = _host_state(env)
     launches = {t["id"]: _task_launch(t, args.worktree) for t in data["tasks"]}
-    need = sorted({launches[i]["agent"] for i in launches})
+    selector = {i: launches[i]["cmd"][launches[i]["cmd"].index("--worktree") + 1] for i in launches}
+    shared = [f"{a} and {b} ({selector[a]})" for a, b in _concurrent_pairs(data)
+              if selector[a] == selector[b]]
+    if shared:
+        raise Refused("tasks that can run at the same time would share one worktree: "
+                      + "; ".join(shared) + ". Give each its own worktree: use distinct task "
+                      "IDs (21 and issue-21 both map to name:issue-21), or drop --worktree.")
     if args.apply:
-        missing = [p for p in need if p in host["cli"] and not host["cli"][p]]
-        if not host["orca"]:
+        if not shutil.which("orca", path=env.get("PATH", "")):
             raise Refused("'orca' is not on PATH; nothing was launched")
+        installed = _orca_installed(env)
+        pending = {launches[t["id"]]["agent"] for t in data["tasks"]
+                   if t.get("status", "pending") == "pending"}
+        missing = sorted(pending - installed) if installed is not None else []
         if missing:
-            raise Refused("provider CLI not on PATH: " + ", ".join(missing) + "; nothing was launched")
+            raise Refused("orca does not list these agents as installed: " + ", ".join(missing)
+                          + "; nothing was launched")
+    planned = 0
     sched = wfgraph.Scheduler(data, args.concurrency)
     stopped = False
     while not stopped:
@@ -2488,6 +2544,7 @@ def _run_real(data: dict, args, env: dict) -> int:
             print("$ " + " ".join(shlex.quote(c) for c in ln["cmd"]))
             for note in ln["notes"]:
                 print(f"  note: {note}")
+            planned += 1
             if not args.apply:
                 sched.finish(tid, True)  # a dry run assumes success to show the whole order
                 continue
@@ -2495,7 +2552,8 @@ def _run_real(data: dict, args, env: dict) -> int:
                 sessions[tid] = _launch_task(ln, env)["session_id"]
             except wfgraph.providers.LaunchError as exc:
                 print(f"{tid}: launch failed: {exc}")
-                print(f"{tid}: {sched.finish(tid, False)}")
+                # no retry: the first request may have opened an agent already
+                print(f"{tid}: {sched.finish(tid, False, retry=False)}")
         for tid in sorted(sessions):
             ok = _ask_completion(tid, sessions[tid])
             if ok is None:
@@ -2512,8 +2570,7 @@ def _run_real(data: dict, args, env: dict) -> int:
         print("blocked (a dependency failed, never started): " + ", ".join(blocked))
     counts = {k: sum(1 for v in status.values() if v == k) for k in wfgraph.STATUSES}
     if not args.apply:
-        print(f"plan: {sum(1 for v in status.values() if v == 'done')} launches in "
-              f"dependency order, {len(blocked)} blocked")
+        print(f"plan: {planned} launches in dependency order, {len(blocked)} blocked")
         return OK
     print("run: " + ", ".join(f"{n} {k}" for k, n in counts.items() if n))
     return OK if all(v == "done" for v in status.values()) else CHANGES
