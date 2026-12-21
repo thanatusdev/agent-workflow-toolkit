@@ -1631,9 +1631,12 @@ def _run_orca(cmd: list[str], env: dict, dry_run: bool) -> int:
     if dry_run:
         print("Dry run: nothing launched.")
         return OK
-    exe = shutil.which("orca", path=env.get("PATH", ""))
+    # Orca exports ORCA_CLI_COMMAND in sessions it starts; its guides say to use that executable
+    # and never fall back to another one.
+    name = env.get("ORCA_CLI_COMMAND") or "orca"
+    exe = shutil.which(name, path=env.get("PATH", ""))
     if not exe:
-        raise Refused("'orca' is not on PATH; run the command above from a shell where it is, "
+        raise Refused(f"'{name}' is not on PATH; run the command above from a shell where it is, "
                       "or use --dry-run")
     rc = subprocess.run([exe, *cmd[1:]], env=env).returncode
     if rc != 0:

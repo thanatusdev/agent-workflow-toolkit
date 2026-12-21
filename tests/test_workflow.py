@@ -1197,6 +1197,15 @@ class OrcaShortcutTests(Base):
         self.assertEqual(code, wf.REFUSED, out)
         self.assertFalse(self.log.exists())
 
+    def test_review_uses_orca_cli_command_when_orca_is_not_on_path(self):
+        alt = self.tmp / "alt-orca"
+        (self.bin / "orca").rename(alt)
+        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1", "ORCA_CLI_COMMAND": str(alt)}
+        self.assertEqual(self.cli("review", "t3", "codex", env=env)[0], wf.OK)
+        self.assertEqual(self.orca_args()[:2], ["orchestration", "worker-start"])
+        missing = {**env, "ORCA_CLI_COMMAND": str(self.tmp / "nope")}  # never falls back to orca
+        self.assertEqual(self.cli("review", "t3", "codex", env=missing)[0], wf.REFUSED)
+
     def test_review_outside_an_orca_session_and_other_roles_are_unchanged(self):
         env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1"}
         self.assertEqual(self.cli("review", "t3", "codex")[0], wf.OK)
