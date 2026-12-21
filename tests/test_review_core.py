@@ -225,10 +225,32 @@ class ReviewRoundTwoTests(unittest.TestCase):
         r.report([], verdicts=[{"id": "F-001", "ok": True, "result": "low fixture passes"}])
         self.assertEqual(r.decide().action, "fix")  # the high band is still a valid blocker
 
-    def test_own_file_reference_with_basename_or_path_is_dropped(self):
-        a = rv.fingerprint("src/a.py", "", "leak at src/a.py:42-44")
-        self.assertEqual(a, rv.fingerprint("src/a.py", "", "leak at a.py:52"))
-        self.assertNotEqual(a, rv.fingerprint("src/a.py", "", "leak at other.py:42-44"))
+    def test_only_the_exact_own_path_reference_is_dropped(self):
+        fp = rv.fingerprint
+        self.assertEqual(fp("src/a.py", "", "leak at src/a.py:42-44"),
+                         fp("src/a.py", "", "leak at src/a.py:52"))
+        # a bare basename is no longer enough: a missed duplicate is the safe direction
+        self.assertNotEqual(fp("src/a.py", "", "leak at a.py:42"), fp("src/a.py", "", "leak at a.py:52"))
+
+    def test_other_paths_never_collapse(self):
+        """Every collision the independent review reproduced must stay distinct."""
+        fp = rv.fingerprint
+        pairs = [("src/a.py", "Rejects valid source=vendor", "Rejects valid source=vendor/a.py:42-44"),
+                 ("a.py", "bad vendor/ba.py:1-2", "bad vendor/ba.py:3-4"),
+                 ("src/a.py", "bad vendor/a.py:1-2", "bad vendor/a.py:3-4"),
+                 ("src/a.py", "bad src/A.py:1-2", "bad src/A.py:3-4"),
+                 ("a.py", "bad lib/a.py:1-2", "bad lib/a.py:3-4")]
+        for file, d1, d2 in pairs:
+            self.assertNotEqual(fp(file, "", d1), fp(file, "", d2), (file, d1, d2))
+
+    def test_unverified_second_blocker_still_blocks_approval(self):
+        r = rv.Review("complex")
+        r.report([finding(file="src/a.py", desc="Rejects valid source=vendor", evidence="dir fixture"),
+                  finding(file="src/a.py", desc="Rejects valid source=vendor/a.py:42-44", evidence="line fixture")])
+        self.assertEqual(len(r.findings), 2)
+        r.resolve("F-001", "c1")
+        r.report([], verdicts=[{"id": "F-001", "ok": True, "result": "dir fixture passes"}])
+        self.assertEqual(r.decide().action, "fix")
 
     def test_reopened_finding_drops_stale_line_and_verification(self):
         r = rv.Review("critical")

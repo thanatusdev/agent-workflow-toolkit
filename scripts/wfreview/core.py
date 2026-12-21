@@ -55,12 +55,12 @@ def _norm(text: str) -> str:
 
 def fingerprint(file: str, category: str, description: str) -> str:
     """Stable id of a problem across rounds: path, category and the description's words.
-    Only a location reference to the finding's own file (`a.py:42-44`) is dropped, so a moved
-    range keeps its id. Merging two different defects would hide a blocker, so anything else
-    stays: a missed duplicate costs one extra blocker, never a false approval."""
+    Only a location reference that starts with the finding's exact full path (`src/a.py:42-44`,
+    case-sensitive, not part of a longer path) is dropped, so a moved range keeps its id.
+    Merging two different defects would hide a blocker, so anything else stays: a missed
+    duplicate costs one extra blocker, never a false approval."""
     path = re.sub(r"^(?:\./)+", "", str(file).replace("\\", "/"))
-    own = "|".join(re.escape(x) for x in {path, path.rsplit("/", 1)[-1]})
-    desc = re.sub(rf"(?:{own}):\d+(?:\s*-\s*\d+)?\b", " ", str(description), flags=re.I)
+    desc = re.sub(rf"(?<![\w./-]){re.escape(path)}:\d+(?:\s*-\s*\d+)?\b", " ", str(description))
     raw = "\x00".join((path, _norm(category), _norm(desc)))
     return hashlib.sha256(raw.encode()).hexdigest()[:12]
 
