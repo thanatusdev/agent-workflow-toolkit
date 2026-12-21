@@ -146,7 +146,8 @@ class Review:
                              and f["severity"] in SEVERITIES and type(f["blocking"]) is bool
                              and type(f["disputed"]) is bool and isinstance(f["fingerprint"], str)
                              and type(f["reopened"]) is int and f["reopened"] >= 0
-                             and isinstance(f["evidence"], str))
+                             and isinstance(f["evidence"], str)
+                             and (not f["blocking"] or f["evidence"].strip()))
         except (KeyError, TypeError, AttributeError) as exc:
             raise ReviewError(f"review state is damaged ({type(exc).__name__}: {exc})") from None
         if not ok:

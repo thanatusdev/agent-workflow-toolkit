@@ -24,7 +24,7 @@ def task_key(task_id: str) -> str:
     if re.fullmatch(r"#?[1-9][0-9]{0,8}", tid):
         return f"issue-{tid.lstrip('#')}"
     if (not re.fullmatch(TASK_RE, tid) or ".." in tid or tid.isdigit()
-            or re.fullmatch(r"issue-[0-9]+", tid)):
+            or re.fullmatch(r"(?i)issue-[1-9][0-9]{0,8}", tid)):
         raise ReviewError("task id must be 1-64 characters: letters, digits, '.', '_' or '-', "
                           "starting with a letter or digit (not issue-<n>), or an issue number like 42 or #42")
     return tid
@@ -83,7 +83,8 @@ class ReviewState:
 
 class Store:
     """`<root>/reviews/<task key>.json`. Writes are atomic; symlinks and damaged or
-    newer-version files are refused, never replaced or reset."""
+    newer-version files are refused, never replaced or reset. No lock: two writers at once
+    can race between the check and the replace, and the last one wins."""
 
     def __init__(self, root: Path, task_id: str):
         self.key = task_key(task_id)
@@ -104,18 +105,8 @@ class Store:
             if policy is not None and policy != review.policy:
                 review.policy = dict(policy)
             return ReviewState(self.key, review, base, scope), []
-        data = self._read()
-        try:
-            review = Review.from_dict(data["review"])
-            state = ReviewState(self.key, review, data["base"], data["scope"])
-            cache = data["cache"]
-            if (not isinstance(cache, dict) or not all(isinstance(v, dict) for v in cache.values())
-                    or not isinstance(state.base, str) or not isinstance(state.scope, str)
-                    or not isinstance(data["policy"], str)):
-                raise TypeError("cache, base, scope or policy has the wrong type")
-        except (KeyError, TypeError) as exc:
-            raise ReviewError(f"{self.path} is damaged ({type(exc).__name__}: {exc})") from None
-        state.cache = cache
+        state = self._parse(self._read())
+        review, cache = state.review, state.cache
         notes: list[str] = []
         changed = [n for n, old, cur in (("base", state.base, base), ("scope", state.scope, scope))
                    if old != cur]
@@ -130,6 +121,21 @@ class Store:
             state.cache = {}
             notes.append("policy changed: cached results dropped, new round limits apply")
         return state, notes
+
+    def _parse(self, data: dict) -> ReviewState:
+        """Validate stored data completely; anything malformed is refused, never repaired."""
+        try:
+            review = Review.from_dict(data["review"])
+            state = ReviewState(self.key, review, data["base"], data["scope"])
+            cache = data["cache"]
+            if (not isinstance(cache, dict) or not all(isinstance(v, dict) for v in cache.values())
+                    or not isinstance(state.base, str) or not isinstance(state.scope, str)
+                    or not isinstance(data["policy"], str)):
+                raise TypeError("cache, base, scope or policy has the wrong type")
+        except (KeyError, TypeError) as exc:
+            raise ReviewError(f"{self.path} is damaged ({type(exc).__name__}: {exc})") from None
+        state.cache = cache
+        return state
 
     def _check_paths(self, verb: str) -> None:
         for p in (self.dir, self.path):
@@ -155,7 +161,7 @@ class Store:
             raise ReviewError(f"state is for task {state.task!r}, store is for {self.key!r}")
         self._check_paths("write through")
         if self.path.exists():
-            self._read()  # never overwrite a newer, damaged or foreign file
+            self._parse(self._read())  # never overwrite a newer, damaged or foreign file
         self.dir.mkdir(parents=True, exist_ok=True)
         # Insertion order is kept (no sort_keys): the cache is ordered oldest to newest.
         _atomic_write(self.path, (json.dumps(state.to_dict(), indent=2) + "\n").encode())

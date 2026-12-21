@@ -228,8 +228,6 @@ class CacheLimitTests(unittest.TestCase):
         self.assertIsNone(state.lookup("k1"))
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class ReviewFixTests(StoreBase):
@@ -288,3 +286,24 @@ class ReviewFixTests(StoreBase):
         self.mutated(lambda d: d["review"]["findings"][0].pop("reopened"))
         with self.assertRaises(rv.ReviewError):
             self.fresh()
+
+    def test_save_refuses_damaged_current_version_file(self):
+        state = self.saved_state()
+        self.store.path.write_text(json.dumps({"version": 1, "task": "issue-42"}))
+        with self.assertRaises(rv.ReviewError):
+            self.store.save(state)
+        self.assertEqual(json.loads(self.store.path.read_text()), {"version": 1, "task": "issue-42"})
+
+    def test_reserved_ids_only_collide_with_real_issue_keys(self):
+        self.assertEqual(rv.task_key("issue-00042"), "issue-00042")
+        with self.assertRaises(rv.ReviewError):
+            rv.task_key("ISSUE-42")
+
+    def test_blocking_finding_without_evidence_refused(self):
+        self.mutated(lambda d: d["review"]["findings"][0].update(evidence=" "))
+        with self.assertRaises(rv.ReviewError):
+            self.fresh()
+
+
+if __name__ == "__main__":
+    unittest.main()
