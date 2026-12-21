@@ -2520,30 +2520,33 @@ def _concurrent_pairs(data: dict, launchable: set, selector: dict) -> list[tuple
     if not groups:
         return []
     deps = {t["id"]: list(t.get("depends_on", [])) for t in data["tasks"]}
-    up: dict[str, set] = {}
-    for root in sorted(deps):
-        stack = [root]
-        while stack:
-            node = stack[-1]
-            if node in up:
-                stack.pop()
-                continue
-            todo = [d for d in deps[node] if d not in up]
-            if todo:
-                stack.extend(todo)
-                continue
-            up[node] = set().union(*[{d} | up[d] for d in deps[node]]) if deps[node] else set()
-            stack.pop()
+    up: dict[str, set] = {}  # ancestors, built only for the tasks that share a worktree
+    for ids in groups.values():
+        for root in ids:
+            seen: set = set()
+            stack = list(deps[root])
+            while stack:
+                node = stack.pop()
+                if node not in seen:
+                    seen.add(node)
+                    stack.extend(deps[node])
+            up[root] = seen
     return [(a, b) for ids in groups.values() for n, a in enumerate(ids) for b in ids[n + 1:]
             if a not in up[b] and b not in up[a]]
 
 
-def _ask_completion(tid: str, ref: str | None, unsure: bool = False) -> bool | None:
+def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
+                    session: bool = True) -> bool | None:
     """The manual completion signal: a line 'done' or 'failed' on stdin. None at end of input.
     After an unknown launch only 'failed' is accepted: nothing proves an agent exists, so it
     can never count as success. If it did run and finish, mark the task done in the graph
     file and rerun."""
-    where = f" (reference {ref}; chats: `orca agent show {ref}`)" if ref else ""
+    if not ref:
+        where = ""
+    elif session:
+        where = f" (reference {ref}; chats: `orca agent show {ref}`)"
+    else:  # a terminal handle is not an Orca session id, so `agent show` cannot find it
+        where = f" (terminal handle {ref})"
     what = "may have started" if unsure else "launched"
     words = ("failed",) if unsure else ("done", "failed")
     while True:
@@ -2566,6 +2569,10 @@ def _run_real(data: dict, args, env: dict) -> int:
     launches = {t["id"]: _task_launch(t, args.worktree) for t in data["tasks"]
                 if t["id"] in launchable}
     selector = {i: launches[i]["cmd"][launches[i]["cmd"].index("--worktree") + 1] for i in launches}
+    bad = sorted(i for i, ln in launches.items() if any("\0" in c for c in ln["cmd"]))
+    if bad:
+        raise Refused("a launch argument contains a NUL byte, which no process can receive: "
+                      + ", ".join(bad) + "; nothing was launched")
     shared = [f"{a} and {b} ({selector[a]})"
               for a, b in (_concurrent_pairs(data, launchable, selector)
                            if args.concurrency > 1 else [])]
@@ -2588,13 +2595,15 @@ def _run_real(data: dict, args, env: dict) -> int:
                           + ", ".join(sorted(missing)) + "; nothing was launched")
     planned = 0
     unsure: set = set()
+    held: dict = {}  # worktree selector -> task whose launch result is unknown
     sched = wfgraph.Scheduler(data, args.concurrency)
     stopped = False
     while not stopped:
-        batch = sched.ready()
+        batch = sched.ready({i for i in launches if selector[i] in held})
         if not batch:
             break
         sessions = {}
+        isession = {}
         for tid in batch:
             sched.start(tid)
             ln = launches[tid]
@@ -2608,6 +2617,7 @@ def _run_real(data: dict, args, env: dict) -> int:
             try:
                 got = _launch_task(ln, env)
                 sessions[tid] = got["reference"]
+                isession[tid] = bool(got["session_id"])
                 if got["prompt"] == "unconfirmed":
                     print(f"{tid}: warning: orca could not confirm the prompt was delivered; "
                           "check the agent")
@@ -2618,16 +2628,26 @@ def _run_real(data: dict, args, env: dict) -> int:
                     print(f"{tid}: launch result unknown: {exc}")
                     sessions[tid] = None
                     unsure.add(tid)
+                    held[selector[tid]] = tid  # an agent may still be editing this checkout
+                    sched.held.add(tid)
                 else:
                     print(f"{tid}: launch failed: {exc}")
                     print(f"{tid}: {sched.finish(tid, False, retry=False)}")
         for tid in sorted(sessions):
-            ok = _ask_completion(tid, sessions[tid], tid in unsure)
+            ok = _ask_completion(tid, sessions[tid], tid in unsure, isession.get(tid, True))
             if ok is None:
                 print("end of input: stopping; launched tasks are left running")
                 stopped = True
                 break
             print(f"{tid}: {sched.finish(tid, ok, retry=tid not in unsure)}")
+            # `failed` stops the task blocking others, but an unknown launch may still be
+            # running: its worktree stays locked and its slot counted for the rest of the run
+    sched.propagate_blocked()
+    stuck = sorted(i for i in launches if sched.status[i] == "pending" and selector[i] in held)
+    if stuck:
+        print("not launched (worktree held by an unknown launch: "
+              + ", ".join(sorted({f"{selector[i]} by {held[selector[i]]}" for i in stuck}))
+              + "): " + ", ".join(stuck))
     if not args.apply:
         print("Dry run: nothing launched. Add --apply to launch (worktrees must exist; "
               "see aw start).")

@@ -2634,7 +2634,7 @@ class ProviderAdapterTests(Base):
         self.log = self.tmp / "orca.log"
         self.reply = self.tmp / "reply.json"
         self.reply.write_text('{"ok": true, "result": {"orca_session_id": "s-1", '
-                              '"outcome": {"kind": "chat"}}}')
+                              '"outcome": {"kind": "structured"}}}')
         self.fake("agy")
         self.installed = self.tmp / "installed.json"
         self.installed.write_text('{"ok": true, "result": {"agents": [{"id": "claude"}, '
@@ -2753,7 +2753,7 @@ class ProviderAdapterTests(Base):
         self.assertIn("launch result unknown: orca exited with status 3", out)  # may have dispatched
 
     def test_missing_session_id_still_launches_and_falls_back_to_manual(self):
-        self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "chat"}}}')
+        self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "structured"}}}')
         code, out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "done\n")
         self.assertEqual(code, 0, out)
         self.assertIn("a launched. Type 'done'", out)
@@ -2779,7 +2779,7 @@ class ProviderAdapterTests(Base):
         self.assertEqual(set(P.capabilities("gemini", True, True).values()) - {"unavailable"},
                          {"supported", "manual"})
         self.assertEqual(P.capabilities("gemini", True, True)["effort"], "manual")
-        self.assertEqual(P.parse_launch('{"ok": true, "result": {"outcome": {"kind": "chat"}, "agent": {"orca_session_id": "x"}}}')
+        self.assertEqual(P.parse_launch('{"ok": true, "result": {"outcome": {"kind": "structured"}, "agent": {"orca_session_id": "x"}}}')
                          ["session_id"], "x")
         with self.assertRaises(ValueError):
             P.capabilities("nope", True, True)
@@ -2810,7 +2810,7 @@ class ProviderAdapterTests(Base):
         self.assertEqual(wf.wfgraph.providers.capabilities("gemini", True, True)["model"], "manual")
 
     def test_session_id_comes_from_outcome_session_id(self):
-        self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "chat", '
+        self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "structured", '
                               '"sessionId": "chat-7"}}}')
         out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "done\n")[1]
         self.assertIn("(reference chat-7;", out)
@@ -2823,13 +2823,14 @@ class ProviderAdapterTests(Base):
         self.assertEqual(code, 1)
         self.assertIn("a: launch result unknown: orca output is not valid UTF-8", out)
         self.assertIn("blocked (a dependency failed, never started): b", out)
-        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
-                          f'/bin/cat "{self.reply}"')
-        code, out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"),
-                                                      wf_task("n", objective="x\u0000y", provider="codex"))),
-                                   "done\n")
-        self.assertIn("n: launch failed: could not run orca", out)
-        self.assertIn("a launched", out)  # the other task in the batch still gets its signal
+        self.log.unlink(missing_ok=True)
+        path = self.write(wf_data(wf_task("a", provider="codex"),
+                                  wf_task("n", objective="x\u0000y", provider="codex")))
+        for argv in (("plan", path), ("run", path, "--apply")):
+            code, out = self.cli("workflow", *argv)
+            self.assertEqual(code, 2, out)
+            self.assertIn("NUL byte", out)
+        self.assertEqual(self.launches(), [])  # refused before anything launched
 
     def test_concurrent_tasks_never_share_a_worktree(self):
         path = self.write(wf_data(wf_task("21", provider="codex"), wf_task("issue-21", provider="codex")))
@@ -2916,13 +2917,13 @@ class ProviderAdapterTests(Base):
 
     def test_prompt_not_delivered_is_ambiguous_and_unconfirmed_warns(self):
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
-        self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "chat", "sessionId": "c-1"}, '
+        self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "structured", "sessionId": "c-1"}, '
                               '"prompt": {"outcome": "not-delivered"}}}')
         code, out = self.run_apply(path, "failed\n")
         self.assertEqual(code, 1)
         self.assertIn("prompt was not delivered (reference c-1)", out)
         self.assertEqual(len(self.launches()), 1)
-        self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "chat", "sessionId": "c-1"}, '
+        self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "structured", "sessionId": "c-1"}, '
                               '"prompt": {"outcome": "unconfirmed"}}}')
         out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "done\n")[1]
         self.assertIn("a: warning: orca could not confirm the prompt was delivered", out)
@@ -2931,7 +2932,8 @@ class ProviderAdapterTests(Base):
     def test_terminal_handle_is_shown_as_the_reference(self):
         self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "terminal", "handle": "term-4"}}}')
         out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "done\n")[1]
-        self.assertIn("(reference term-4;", out)
+        self.assertIn("(terminal handle term-4)", out)
+        self.assertNotIn("agent show term-4", out)
 
     def test_doctor_reports_launch_manual_when_orca_cannot_run(self):
         self.fake("orca", "exit 127")
@@ -3035,3 +3037,43 @@ class ProviderAdapterTests(Base):
         self.installed.write_text('{"ok":true,"result":{"agents":[{"id":null}]}}')
         out = self.cli("doctor")[1]
         self.assertIn("`orca agent installed` failed", out)
+
+    # --- regression tests for the seventh Codex review
+
+    def test_ok_false_without_an_error_object_is_unknown(self):
+        self._slot_kept("printf '{\"ok\": false}'")
+
+    def test_failed_answer_keeps_the_worktree_and_slot_of_an_unknown_launch(self):
+        self.reply.write_text("not json")
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        code, out = self.run_apply(path, "failed\n", None, "--concurrency", "1",
+                                   "--worktree", "name:shared")
+        self.assertEqual(len(self.launches()), 1, out)
+        self.assertIn("not launched (worktree held by an unknown launch: name:shared by a): b", out)
+        # distinct worktrees: the held slot still counts against --concurrency 1
+        self.log.unlink(missing_ok=True)
+        code, out = self.run_apply(path, "failed\n", None, "--concurrency", "1")
+        self.assertEqual(len(self.launches()), 1, out)
+
+    def test_other_worktrees_still_launch_after_a_held_one(self):
+        self.reply.write_text("not json")
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        self.run_apply(path, "failed\n", None, "--concurrency", "2")
+        self.assertEqual(len(self.launches()), 2)  # same batch, distinct default worktrees
+
+    def test_invalid_outcome_kind_is_an_unknown_launch(self):
+        self._slot_kept("printf '{\"ok\": true, \"result\": {\"outcome\": {\"kind\": \"bogus\"}}}'")
+
+    def test_summary_counts_dependents_blocked_at_end_of_input(self):
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("c", provider="codex"),
+                                  wf_task("b", ["a"], provider="codex")))
+        out = self.run_apply(path, "failed\n")[1]
+        self.assertIn("blocked (a dependency failed, never started): b", out)
+
+    def test_worktree_check_is_linear_in_completed_history(self):
+        tasks = [wf_task("t0", status="done", provider="codex")]
+        tasks += [wf_task(f"t{i}", [f"t{i-1}"], status="done", provider="codex") for i in range(1, 1500)]
+        tasks += [wf_task("x", provider="codex"), wf_task("y", provider="codex")]
+        path = self.write(dict(wf_data(*tasks), max_launches=1600))
+        code, out = self.cli("workflow", "plan", path, "--worktree", "name:s", "--concurrency", "1")
+        self.assertEqual(code, 0, out[-300:])

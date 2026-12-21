@@ -90,6 +90,9 @@ def load_json(text: str):
         raise ValueError("JSON nested too deeply")
 
 
+LAUNCH_KINDS = ("structured", "terminal")  # outcome.kind values of Orca 1.4.314
+
+
 def parse_launch(stdout: str) -> dict:
     """Parse `orca agent launch --json`: {"ok": true, "result": {...}}. Anything else raises
     LaunchError, whose message carries Orca's error text and operation id when it gave them.
@@ -109,8 +112,8 @@ def parse_launch(stdout: str) -> dict:
     if not isinstance(result, dict):
         raise LaunchError("orca JSON has no result object", ambiguous=True)
     outcome = result.get("outcome")
-    if not (isinstance(outcome, dict) and isinstance(outcome.get("kind"), str)
-            and outcome["kind"]):  # a launch always reports which surface it started
+    if not (isinstance(outcome, dict) and outcome.get("kind") in LAUNCH_KINDS):
+        # a launch always reports which surface it started
         raise LaunchError("orca result has no launch outcome", ambiguous=True)
     session = outcome.get("sessionId") if isinstance(outcome, dict) else None
     if not (isinstance(session, str) and session):
@@ -149,7 +152,7 @@ def clear_refusal(doc) -> bool:
     """True only for a reply that says nothing started: an explicit `ok: false`, with no
     operation id and no `launchOutcome: unknown` (Orca's marker for a launch it cannot vouch
     for). Everything else, including a reply with no `ok`, may hide a running agent."""
-    if not isinstance(doc, dict) or doc.get("ok") is not False:
+    if not isinstance(doc, dict) or doc.get("ok") is not False or not doc.get("error"):
         return False
     if _find(doc, "operationId"):
         return False
