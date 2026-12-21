@@ -1,6 +1,6 @@
 # agent-workflow
 
-A small, provider-neutral workflow toolkit for coding agents (Claude Code, Codex CLI, Antigravity CLI `agy`, and Gemini CLI if you use it), with or without Orca. It is a few Markdown files and one standard-library Python script. There is no daemon, no telemetry and no dependency to install. Nothing touches the network except `install-extras --apply`, which you run yourself to download optional third-party skills, and `review --after-ci`, which asks GitHub through `gh` about one pull request.
+A small, provider-neutral workflow toolkit for coding agents (Claude Code, Codex CLI, Antigravity CLI `agy`, and Gemini CLI if you use it), with or without Orca. It is a few Markdown files and a standard-library Python script with one small package (`scripts/wfgraph`) beside it. There is no daemon, no telemetry and no dependency to install. Nothing touches the network except `install-extras --apply`, which you run yourself to download optional third-party skills, and `review --after-ci`, which asks GitHub through `gh` about one pull request.
 
 It does three things:
 

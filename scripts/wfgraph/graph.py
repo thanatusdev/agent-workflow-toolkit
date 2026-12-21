@@ -15,6 +15,7 @@ parallel tasks must each run in their own worktree and branch, and git reports r
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import posixpath
 import re
@@ -150,7 +151,8 @@ def _check_task(t: dict, where: str, errors: list[str]) -> None:
                 errors.append(f"{where}: {key} path {p!r} must use / as the separator")
                 continue
             n = _norm(p)
-            if p.startswith("/") or ".." in p.split("/") or n in ("", "."):
+            if p.startswith("/") or ".." in p.split("/") or n in ("", ".") \
+                    or ntpath.splitdrive(p)[0]:  # C:/x and D:x are not repo-relative either
                 errors.append(f"{where}: {key} path {p!r} must be relative and inside the repo")
     if "validation" in t:
         cmds = t["validation"]
@@ -255,7 +257,7 @@ def validate(data, max_launches: int | None = None) -> list[str]:
             for d in deps[tid]:
                 if d in status and status[d] != "done":
                     errors.append(f"task {tid}: initial status {st} but dependency {d!r} "
-                                  f"is {status[d]}")
+                                  f"is {status[d] if status[d] in STATUSES else repr(status[d])}")
         elif st == "blocked" and not any(status.get(d) in ("failed", "blocked")
                                          for d in deps[tid]):
             errors.append(f"task {tid}: initial status blocked needs a failed or blocked "
@@ -274,13 +276,27 @@ def validate(data, max_launches: int | None = None) -> list[str]:
         if isinstance(t, dict) and isinstance(t.get("id"), str) and _strs(t.get("files", [])):
             owners += [(_norm(p), t["id"], p) for p in t.get("files", [])
                        if _clean(p) and "\\" not in p]
+    # Linear in paths x depth (not paths squared): remember, per path and per ancestor
+    # directory, which earlier task owns something there.
+    exact: dict[str, dict[str, str]] = {}   # key -> {task: path as written}
+    below: dict[str, dict[str, str]] = {}   # directory key -> {task: a path owned under it}
     reported: set[tuple[str, str]] = set()
-    for i, (pa, ta, wa) in enumerate(owners):
-        for pb, tb, wb in owners[i + 1:]:
-            if ta != tb and _overlaps(pa, pb) and (ta, tb) not in reported:
-                reported.add((ta, tb))
-                errors.append(f"tasks {ta} and {tb} both own {wa!r}"
-                              + ("" if pa == pb else f" / {wb!r}"))
+    for key, task, written in owners:
+        parts = key.split("/")
+        ancestors = ["/".join(parts[:n]) for n in range(1, len(parts))]
+        hits = [(t, w, key) for t, w in exact.get(key, {}).items()]
+        for anc in ancestors:  # an earlier owner of a parent directory
+            hits += [(t, w, anc) for t, w in exact.get(anc, {}).items()]
+        hits += [(t, w, key) for t, w in below.get(key, {}).items()]  # earlier owner below me
+        for other, other_written, _ in hits:
+            if other != task and (other, task) not in reported:
+                reported.add((other, task))
+                same = _norm(other_written) == key
+                errors.append(f"tasks {other} and {task} both own {other_written!r}"
+                              + ("" if same else f" / {written!r}"))
+        exact.setdefault(key, {}).setdefault(task, written)
+        for anc in ancestors:
+            below.setdefault(anc, {}).setdefault(task, written)
 
     if cap is not None:
         planned = planned_launches(data)

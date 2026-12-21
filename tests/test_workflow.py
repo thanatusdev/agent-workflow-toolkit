@@ -2346,6 +2346,28 @@ class WorkflowValidateTests(Base):
         wf.wfgraph.load(f)
         self.assertLess(time.monotonic() - start, 3)
 
+    def test_invalid_dependency_status_does_not_crash_the_message(self):
+        data = wf_data(wf_task("a", status="\ud800"), wf_task("b", ["a"], status="done"))
+        self.assertTrue(any("initial status done but dependency 'a' is" in e
+                            for e in self.errors(data)))
+        f = self.tmp / "s.json"
+        f.write_text(json.dumps(data))  # ensure_ascii keeps the lone surrogate as an escape
+        self.assertEqual(self.cli("workflow", "validate", str(f))[0], 2)
+
+    def test_drive_qualified_paths_are_refused(self):
+        for bad in ("C:/outside/file.py", "D:outside.py", "c:x"):
+            self.assertEqual(len(self.errors(wf_data(wf_task("a", files=[bad])))), 1, bad)
+
+    def test_ownership_check_is_not_quadratic(self):
+        tasks = [wf_task(f"t{i}", files=[f"d{i}/f{n}.py" for n in range(2000)]) for i in range(10)]
+        start = time.monotonic()
+        self.assertEqual(self.errors(wf_data(*tasks, max_launches=10)), [])
+        self.assertLess(time.monotonic() - start, 2)
+        clash = [wf_task("a", files=["src"]), wf_task("b", files=["x/y", "src/deep/f.py"]),
+                 wf_task("c", files=["x"])]
+        errs = self.errors(wf_data(*clash))
+        self.assertEqual(len(errs), 2, errs)
+
     def test_backslash_in_a_path_is_refused_not_rewritten(self):
         errs = self.errors(wf_data(wf_task("a", files=["src\\x.py"])))
         self.assertEqual(len(errs), 1)
