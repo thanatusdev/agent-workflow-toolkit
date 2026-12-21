@@ -3708,6 +3708,95 @@ class BudgetCommandTests(Base):
             os.umask(old)
         self.assertEqual(led.stat().st_mode & 0o777, 0o600)
 
+    # ---- reviewer findings, round 5
+    def show_fake(self, path, first_fails=False):
+        """Replace the fake orca's `worktree show` answer; count the calls in show.count."""
+        count = self.tmp / "show.count"
+        orca = (self.bin / "orca").read_text()
+        reply = ('echo x >> "%s"; ' % count) + (
+            '[ "$(wc -l < "%s")" -le 1 ] && exit 1; ' % count if first_fails else "") + (
+            'echo \'{"result": {"worktree": {"path": "%s"}}}\'; exit 0' % path)
+        (self.bin / "orca").write_text(orca.replace(
+            '[ "$2" = show ] && exit 1', '[ "$2" = show ] && { %s; }' % reply))
+        return count
+
+    def test_one_review_looks_up_its_worktree_once(self):
+        other = self.repo_with_cap("other4", 1)
+        count = self.show_fake(other, first_fails=True)
+        self.cli("review", "22", "codex", "--worktree", "name:x")
+        self.assertEqual(len(count.read_text().splitlines()), 1)
+
+    def test_a_workflow_without_worktree_uses_the_budget_of_its_tasks_repo(self):
+        other = self.repo_with_cap("other5", 1)
+        self.show_fake(other)
+        path = self.wf_file(wf_task("a", provider="codex"), wf_task("b", provider="codex"))
+        code, out = self.cli("workflow", "plan", path)
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("max_launches 1", out)
+
+    def test_a_refund_leaves_a_later_launchs_profile_alone(self):
+        ctx = wf._budget_ctx(types.SimpleNamespace(profile="balanced"), self.env, self.home)
+        scope = "t@x"
+        undo = {}
+        wf._budget_check(ctx, scope, "implementer", "codex", "1", record=True, undo=undo)
+        first = wf._read_budget_json(wf._scope_file(self.home, self.env, scope), "l")["launches"][-1]
+        eco = wf._budget_ctx(types.SimpleNamespace(profile="eco"), self.env, self.home)
+        wf._budget_check(eco, scope, "implementer", "codex", "2", record=True)
+        wf._budget_release(ctx, scope, first, undo)  # the first one is not the last any more
+        led = wf._read_budget_json(wf._scope_file(self.home, self.env, scope), "l")
+        self.assertEqual(led["profile"], "eco")
+        self.assertEqual(len(led["launches"]), 1)
+
+    def test_a_launch_that_lowers_the_concurrency_holds_back_the_next_task(self):
+        self.env["AW_PROFILE"] = "balanced"
+        path = self.wf_file(wf_task("a"), wf_task("b"))
+        cfg = self.tmp / "conc2.json"
+        real, seen = wf._launch_task, []
+
+        def launch(ln, env):
+            got = real(ln, env)
+            if not seen:
+                cfg.write_text('{"profiles": {"balanced": {"concurrency": 1}}}')
+                self.env["AW_BUDGET_CONFIG"] = str(cfg)
+            return got
+
+        def ask(tid, *a, **k):
+            seen.append((tid, self.launches()))
+            return True
+
+        with mock.patch.object(wf, "_launch_task", launch), \
+                mock.patch.object(wf, "_ask_completion", side_effect=ask):
+            self.run_wf(path)
+        self.assertEqual(seen[0], ("a", 1), seen)
+        self.assertEqual(self.launches(), 2)  # b still launched, after a finished
+
+    def test_a_ci_wait_that_changes_the_cap_prints_the_new_one(self):
+        cfg = self.tmp / "cap2.json"
+
+        def wait(*a, **k):
+            cfg.write_text('{"profiles": {"eco": {"max_launches": 2}}}')
+            self.env["AW_BUDGET_CONFIG"] = str(cfg)
+            return "abc123"
+
+        with mock.patch.object(wf, "wait_for_ci", wait):
+            code, out = self.cli("review", "22", "codex", "--after-ci", "--pr", "7")
+        self.assertEqual(code, 0, out)
+        self.assertIn("max_launches: 2 (enforced)", out)
+
+    def test_a_foreign_ledger_recorded_under_another_mode_is_not_called_enforced(self):
+        other = self.repo_with_cap("other6", 6)
+        self.cli("review", "22", "codex", "--worktree", f"path:{other}")
+        self.cli("usage", "--set-mode", "economic", "--apply")
+        out = self.cli("usage")[1]
+        self.assertIn("1/6 launches (cap recorded at the last launch", out)
+
+    def test_an_oversized_started_time_is_a_refusal(self):
+        self.switch()
+        led = next((self.tmp / "state" / "budget" / "ledgers").glob("issue-22@*.json"))
+        led.write_text(led.read_text().replace('"started":', '"started": %s, "x":' % (10 ** 400)))
+        self.assertEqual(self.switch()[0], wf.REFUSED)
+        self.assertEqual(self.cli("usage", "--task", "22")[0], wf.REFUSED)
+
     def test_the_budget_summary_precedes_the_missing_grilling_note(self):
         out = self.cli("start", "22", "codex", "--grill", "--dry-run")[1]
         if "no grilling skill" in out:

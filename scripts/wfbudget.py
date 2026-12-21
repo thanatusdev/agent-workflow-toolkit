@@ -71,12 +71,20 @@ def check_usage(usage: dict) -> None:
         raise BudgetError("usage file: authorized must be a list of names")
 
 
+def _finite(x) -> bool:
+    try:
+        return math.isfinite(x)
+    except OverflowError:  # an integer too large for a float
+        return False
+
+
 def check_ledger(ledger: dict) -> None:
     ls, started = ledger.get("launches", []), ledger.get("started", 0)
     if not isinstance(ls, list) \
             or not all(isinstance(e, dict) and isinstance(e.get("role", ""), str) for e in ls) \
             or isinstance(started, bool) or not isinstance(started, (int, float)) \
-            or not math.isfinite(started) \
+            or not _finite(started) \
+            or not isinstance(ledger.get("mode", ""), str) \
             or not isinstance(ledger.get("profile", ""), str) \
             or not isinstance(ledger.get("limits", {}), dict):
         raise BudgetError("ledger is malformed; fix or remove it")
@@ -140,7 +148,8 @@ def check_escalation(recorded: str | None, wanted: str, approved: bool) -> None:
 
 
 def record(ledger: dict, profile: str, role: str, agent: str, now: float, task: str,
-           retry: bool = False, limits: dict | None = None, repo: str | None = None) -> dict:
+           retry: bool = False, limits: dict | None = None, repo: str | None = None,
+           mode: str | None = None) -> dict:
     """The ledger after one more launch (a new dict)."""
     out = dict(ledger)
     out["version"] = 1
@@ -149,6 +158,8 @@ def record(ledger: dict, profile: str, role: str, agent: str, now: float, task: 
         out["limits"] = dict(limits)  # what the launch was checked against, for `usage`
     if repo:
         out["repo"] = repo
+    if mode:
+        out["mode"] = mode  # what `limits` was derived under, for `usage`
     out["started"] = ledger.get("started") if ledger.get("launches") else now
     out["launches"] = list(ledger.get("launches", [])) + [
         {"role": role, "agent": agent, "task": task, "at": now, **({"retry": True} if retry else {})}]

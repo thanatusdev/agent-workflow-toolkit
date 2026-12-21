@@ -1921,7 +1921,7 @@ def _budget_check(ctx: dict, scope: str, role: str, agent: str, task: str,
         wfbudget.check_escalation(cur.get("profile"), ctx["profile"], ctx["approve"])
         wfbudget.check_launch(ctx["eff"], ctx["mode"], cur, role, now, retry)
         return wfbudget.record(cur, ctx["profile"], role, agent, now, task, retry,
-                               limits=ctx["eff"], repo=ctx.get("repo"))
+                               limits=ctx["eff"], repo=ctx.get("repo"), mode=ctx["mode"])
 
     if not record:
         return step(ledger if ledger is not None else _read_budget_json(path, "budget ledger"))
@@ -1938,10 +1938,11 @@ def _budget_release(ctx: dict, scope: str, entry: dict, undo: dict | None = None
         led = _read_budget_json(path, "budget ledger")
         launches = list(led.get("launches", []))
         if entry in launches:
+            was_last = launches[-1] == entry  # a later launch's profile and limits are not undone
             launches.remove(entry)
             if launches:
                 led["launches"] = launches
-                for k, v in (undo or {}).items():  # the profile and limits before this launch
+                for k, v in ((undo or {}).items() if was_last else ()):  # as before this launch
                     if v is None:
                         led.pop(k, None)
                     else:
@@ -2076,12 +2077,13 @@ def cmd_usage(args, env: dict, home: Path) -> int:
         except wfbudget.BudgetError as exc:
             raise Refused(f"{name}: {exc}")
         other = led.get("repo") if led.get("repo") and led.get("repo") != ctx["repo"] else None
+        moved = led.get("mode") not in (None, ctx["mode"])  # recorded under another mode
         roles = {}
         for e in led.get("launches", []):
             roles[e.get("role")] = roles.get(e.get("role"), 0) + 1
         print(f"{name[:-5].rsplit('@', 1)[0]}: {len(led.get('launches', []))}/{cap} launches "
               + (f"(cap recorded at the last launch; {now_cap} under the current mode and "
-                 f"profile), " if cap != now_cap and not other else "(enforced), ")
+                 f"profile), " if (cap != now_cap and not other) or moved else "(enforced), ")
               + f"profile {led.get('profile', '?')}; "
               + (", ".join(f"{k} {v}" for k, v in sorted(roles.items(), key=str)) or "none")
               + (f" (repo {_visible(str(other))})" if other else ""))
@@ -2215,7 +2217,9 @@ def _selector_repo(selector: str | None, env: dict | None = None) -> Path | None
 def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str = "",
               ctx: dict | None = None) -> int:
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
-    target = _selector_repo(selector, env)  # the budget and ledger are the target repo's
+    # the budget and ledger are the target repo's; with a context already printed, that context's
+    # repo is the target, so one launch never mixes two lookups
+    target = (Path(ctx["repo"]) if ctx["repo"] else None) if ctx else _selector_repo(selector, env)
     root = Path(git_toplevel(target or Path.cwd()) or ".")
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
     cmd = _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
@@ -2593,6 +2597,9 @@ def _fresh_ctx(args, env: dict, home: Path, old: dict) -> dict:
     """The budget context again (mode, limits, quotas), for a launch that follows a wait. The
     profile and repo are those already chosen and printed."""
     ctx = _budget_ctx(args, env, home, Path(old["repo"]) if old.get("repo") else None)
+    if (ctx["profile"], ctx["mode"], ctx["eff"]) != (old["profile"], old["mode"], old["eff"]):
+        print("budget limits changed while waiting:")
+        _budget_header(ctx, [args.agent])  # the cap the launch is checked against
     return ctx
 
 
@@ -3287,8 +3294,28 @@ def _launch_order(data: dict, concurrency: int, launches: dict) -> list[str]:
             sched.finish(tid, True)
 
 
+def _workflow_target(data: dict, args, env: dict) -> Path | None:
+    """The repository whose budget a workflow uses: the one --worktree points into, else the one
+    its tasks' own worktrees (name:<task>) resolve to. Tasks in two repositories are refused."""
+    if args.worktree:
+        return _selector_repo(args.worktree, env)
+    probe = wfgraph.Scheduler(data, 1)
+    probe.propagate_blocked()
+    roots = {}
+    for t in data["tasks"]:
+        if probe.status[t["id"]] == "pending":
+            found = _selector_repo(f"name:{worktree_name(t['id'])}", env)
+            if found:
+                roots[str(_repo_root(found))] = found
+    if len(roots) > 1:
+        raise Refused("the tasks' worktrees are in different repositories ("
+                      + ", ".join(sorted(roots)) + "), so one budget cannot apply; "
+                      "run one workflow per repository")
+    return next(iter(roots.values()), None)
+
+
 def _run_real(data: dict, args, env: dict, home: Path) -> int:
-    target = _selector_repo(args.worktree, env)  # a workflow aimed at another repo uses its budget
+    target = _workflow_target(data, args, env)  # a workflow aimed at another repo uses its budget
     ctx = _budget_ctx(args, env, home, target)
     limit = ctx["eff"]["concurrency"]
     if args.concurrency is None:
@@ -3367,6 +3394,11 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
             ln = launches[tid]
             if args.apply:  # mode, limits and quotas may have changed since the preflight
                 ctx = _budget_ctx(args, env, home, target)
+                busy = len(sched.running()) + len(sched.held - set(sched.running()))
+                if busy > ctx["eff"]["concurrency"]:  # the limit dropped while this batch started
+                    sched.defer(tid)
+                    print(f"note: {tid} waits: concurrency is now {ctx['eff']['concurrency']}")
+                    continue
                 fresh = _task_launch(tasks[tid], args.worktree, ctx, quiet=True)
                 if fresh["agent"] != ln["agent"]:
                     inst = _orca_installed(env, selector[tid])
