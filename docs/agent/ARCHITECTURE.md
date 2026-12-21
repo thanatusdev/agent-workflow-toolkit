@@ -33,3 +33,4 @@ Rules that must hold across changes (API compatibility, data ownership, security
 List durable decisions as one line each, linking to the ADR or PR that holds the detail.
 - One canonical rules file copied as identical managed blocks, not imports or symlinks, so CLIs can't drift. See README.md.
 - 2026-12-20: tasks live in GitHub issues when the repo has a GitHub remote, local files otherwise (commit 394d19d).
+- Review limits can come from `~/.config/agent-workflow/review.json` and `<repo>/.agent-workflow/review.json` (`scripts/wfreview/config.py`, read-only, project over global over defaults). They apply only when a task's review state is created; stored state keeps its own policy.

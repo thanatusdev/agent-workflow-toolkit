@@ -291,5 +291,98 @@ class ReviewFixTests2(ReviewCmdBase):
         self.assertEqual(code, wf.REFUSED, out)
 
 
+
+class ConfigTests(ReviewCmdBase):
+    def write(self, path, data):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data if isinstance(data, str) else json.dumps(data))
+
+    def gc(self):
+        return self.home / ".config" / "agent-workflow" / "review.json"
+
+    def pc(self):
+        return self.root / ".agent-workflow" / "review.json"
+
+    def policy(self):
+        code, out = self.record("--apply", findings=[FINDING])
+        self.assertIn(code, (wf.OK, wf.CHANGES), out)
+        return json.loads(self.state_file().read_text())
+
+    def rounds(self):
+        d = self.policy()
+        rev = d.get("review", d)
+        return rev["policy"], rev["stagnation"]
+
+    def test_no_config_is_unchanged(self):
+        pol, stag = self.rounds()
+        self.assertEqual((pol["initial"], pol["followups"], stag),
+                         (wf.wfreview.DEFAULT_POLICY["complex"]["initial"],
+                          wf.wfreview.DEFAULT_POLICY["complex"]["followups"],
+                          wf.wfreview.DEFAULT_STAGNATION))
+
+    def test_global_then_project_override_per_key(self):
+        self.write(self.gc(), {"rounds": {"complex": {"initial": 1, "followups": 5}},
+                               "stagnation": 4})
+        self.write(self.pc(), {"rounds": {"complex": {"followups": 1}}})
+        pol, stag = self.rounds()
+        self.assertEqual((pol["initial"], pol["followups"], stag), (1, 1, 4))
+
+    def test_xdg_config_home_is_honoured(self):
+        xdg = self.tmp / "xdg"
+        self.write(xdg / "agent-workflow" / "review.json", {"stagnation": 5})
+        self.env["XDG_CONFIG_HOME"] = str(xdg)
+        self.assertEqual(self.rounds()[1], 5)
+
+    def test_invalid_config_is_refused(self):
+        for bad in ("{not json", '{"stagnation": true}', '{"bogus": 1}',
+                    '{"rounds": {"huge": {"initial": 1}}}',
+                    '{"rounds": {"complex": {"initial": -1}}}', "[]",
+                    '{"rounds": {"complex": {"budget": 1}}}'):
+            self.write(self.pc(), bad)
+            code, out = self.record(findings=[])
+            self.assertEqual(code, wf.REFUSED, (bad, out))
+            self.assertFalse(self.state_file().exists())
+
+    def test_deeply_nested_config_is_refused(self):
+        self.write(self.pc(), '{"rounds": ' + "[" * 5000 + "]" * 5000 + "}")
+        self.assertEqual(self.record(findings=[])[0], wf.REFUSED)
+
+    def test_inaccessible_project_config_is_refused_not_skipped(self):
+        self.write(self.gc(), {"rounds": {"complex": {"initial": 0, "followups": 0}}})
+        self.write(self.pc(), {"stagnation": 2})
+        d = self.pc().parent
+        d.chmod(0)
+        self.addCleanup(d.chmod, 0o755)
+        if os.access(self.pc(), os.R_OK):
+            self.skipTest("permissions not enforced (root)")
+        code, out = self.cli("review-gate", "42", "--base", self.base, "--complexity", "complex")
+        self.assertEqual(code, wf.REFUSED, out)
+
+    def test_non_regular_config_is_refused(self):
+        self.pc().parent.mkdir(parents=True)
+        os.mkfifo(self.pc())
+        self.assertEqual(self.record(findings=[])[0], wf.REFUSED)
+
+    def test_simple_followups_alone_need_an_initial_round(self):
+        self.write(self.pc(), {"rounds": {"simple": {"followups": 1}}})
+        code, out = self.cli("review-gate", "42", "--base", self.base, "--complexity", "simple")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("follow-ups need an initial review", out)
+
+    def test_oversized_config_is_refused(self):
+        self.write(self.pc(), '{"version": 1, "pad": "' + "x" * 70000 + '"}')
+        self.assertEqual(self.record(findings=[])[0], wf.REFUSED)
+
+    def test_existing_state_ignores_later_config_edits(self):
+        before = self.rounds()
+        self.write(self.pc(), {"rounds": {"complex": {"initial": 1, "followups": 0}},
+                               "stagnation": 9})
+        code, out = self.cli("review-gate", "42", "--base", self.base, "--complexity", "complex")
+        self.assertNotIn("review limits from", out)
+        d = json.loads(self.state_file().read_text())
+        rev = d.get("review", d)
+        self.assertEqual((rev["policy"], rev["stagnation"]), before)
+
+
 if __name__ == "__main__":
     unittest.main()
