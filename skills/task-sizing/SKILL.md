@@ -17,7 +17,7 @@ Pick the lightest safe lane, tell the user lane and reason in one line, then act
 - **Local**: repo has `docs/agent/templates/TASK.md`; the record is `docs/agent/tasks/<ID>/TASK.md` (Risky: `Risk: high`, plan first).
 - **Neither**: keep a five-line chat plan (objective, scope, acceptance, checks, risks), mention `bootstrap-project`.
 
-Creating, editing or commenting on an issue publishes it: show the draft first unless the user asked for it or the issue is assigned to them or you.
+Creating, editing or commenting on an issue publishes it: show the draft first unless the user asked you to publish or the issue is assigned to them or you.
 
 ## 3. Small
 Do it, run the AGENTS.md checks, no record. Close a named issue from the PR (`Closes #<n>`).
@@ -32,7 +32,7 @@ Do it, run the AGENTS.md checks, no record. Close a named issue from the PR (`Cl
 
 ## 5. Risky
 1. Name the risk in the record (GitHub: the spec or named issue; local: Normal 1-4).
-2. If objective or criteria need guessing, grill the user first (grilling skill, else numbered questions with recommended answers), wait, record decisions.
+2. If objective or criteria need guessing, grill the user first (grilling skill, else rounds of numbered questions with recommended answers), wait, record decisions.
 3. Plan before code (approach, invariants, failure modes, how criteria are checked); ask blocking questions.
    - **GitHub**: a spec issue (to-spec skill if available), split into tickets (to-tickets skill if available): thin vertical slices, each verifiable alone, one session, as sub-issues with blocked-by links. Show the breakdown, wait for a yes to publish, then work the frontier (open, unblocked, unassigned), each as in Normal.
    - **Local**: put the plan in the Notes of `TASK.md`.
