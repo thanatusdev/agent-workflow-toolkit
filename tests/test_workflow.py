@@ -2962,3 +2962,29 @@ class ProviderAdapterTests(Base):
         code, out = self.cli("workflow", "plan", path)
         self.assertEqual(code, 0, out[-300:])
         self.assertLess(time.time() - start, 30)
+
+    # --- regression tests for the fourth Codex review
+
+    def test_exit_nonzero_with_truncated_json_and_missing_ok_keep_the_slot(self):
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        for body in ('printf \'{"ok": tr\'; exit 1', "printf '{\"result\": {}}'"):
+            self.log.unlink(missing_ok=True)
+            self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                              f'printf "LAUNCH\\n" >> "{self.log}"\n{body}')
+            out = self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:shared")[1]
+            self.assertEqual(len(self.launches()), 1, out)
+            self.assertIn("a: launch result unknown", out)
+
+    def test_installed_probe_rejects_failed_commands(self):
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 127; fi\nexit 0')
+        out = self.cli("doctor")[1]
+        self.assertIn("`orca agent installed` failed", out)
+        self.assertNotIn("launch supported", out)
+
+    def test_an_unknown_launch_cannot_be_counted_done(self):
+        self.reply.write_text("not json")
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
+        code, out = self.run_apply(path, "done\ndone\n")  # 'done' is not accepted for a lost launch
+        self.assertEqual(code, 1, out)
+        self.assertEqual(len(self.launches()), 1)
+        self.assertIn("Type 'recovered' or 'failed'", out)

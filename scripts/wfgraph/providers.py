@@ -104,7 +104,9 @@ def parse_launch(stdout: str) -> dict:
         raise LaunchError("orca JSON is not an object", ambiguous=True)
     if doc.get("ok") is not True:
         detail = error_detail(doc)
-        raise LaunchError("orca reported failure" + detail, ambiguous="operationId" in detail)
+        # only an explicit `ok: false` is a clear refusal; a reply without `ok` is unknown
+        raise LaunchError("orca reported failure" + detail,
+                          ambiguous="operationId" in detail or doc.get("ok") is not False)
     result = doc.get("result")
     if not isinstance(result, dict):
         raise LaunchError("orca JSON has no result object", ambiguous=True)
