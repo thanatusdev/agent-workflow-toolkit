@@ -2812,12 +2812,88 @@ class ProviderAdapterTests(Base):
         return str(p)
 
     def run_apply(self, path, answers, env=None, *extra):
+        shutil.rmtree(self.tmp / "state" / "runs", ignore_errors=True)  # each call is a fresh run
         with mock.patch.object(sys, "stdin", io.StringIO(answers)):
             return self.cli("workflow", "run", path, "--apply", *extra, env=env)
 
     def launches(self):
         text = self.log.read_text() if self.log.exists() else ""
         return ["LAUNCH " + x for x in text.split("LAUNCH ")[1:]]
+
+    def state_file(self):
+        files = list((self.tmp / "state" / "runs").glob("*/state.json"))
+        self.assertEqual(len(files), 1)
+        return files[0]
+
+    def test_applied_run_is_stored_and_status_reports_it(self):
+        path = self.write(wf_data(wf_task("a", provider="codex"),
+                                  wf_task("b", ["a"], provider="claude")))
+        self.assertIn("no run state", self.cli("workflow", "status", path)[1])
+        self.assertEqual(self.run_apply(path, "done\ndone\n")[0], 0)
+        doc = json.loads(self.state_file().read_text())
+        self.assertEqual(doc["version"], 1)
+        self.assertEqual({t: v["status"] for t, v in doc["tasks"].items()},
+                         {"a": "completed", "b": "completed"})
+        self.assertEqual(stat.S_IMODE(self.state_file().stat().st_mode), 0o600)
+        code, out = self.cli("workflow", "status", path)
+        self.assertEqual(code, 0, out)
+        self.assertIn("a: completed (attempts 1)", out)
+        self.assertIn("run: 2 completed", out)
+        self.assertEqual(list(self.state_file().parent.glob("*.tmp")), [])
+
+    def test_dry_run_and_mock_write_no_state(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.cli("workflow", "run", path)
+        self.cli("workflow", "run", path, "--mock")
+        self.assertFalse((self.tmp / "state" / "runs").exists())
+
+    def test_second_runner_is_refused_by_the_lock(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        R = wf.wfgraph.runstore
+        store = R.RunStore(self.tmp / "state" / "runs", R.run_id(Path(path)), wf.atomic_write)
+        with store.lock():
+            code, out = self.cli("workflow", "run", path, "--apply")
+            with self.assertRaises(R.RunStoreError):
+                with store.lock():
+                    pass
+        self.assertEqual(code, 2)
+        self.assertIn("locked by another runner", out)
+        self.assertEqual(self.launches(), [])
+        with store.lock():  # released on exit
+            pass
+
+    def test_failed_task_is_stored_and_status_exits_one(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.assertEqual(self.run_apply(path, "failed\n")[0], 1)
+        self.assertEqual(json.loads(self.state_file().read_text())["tasks"]["a"]["status"],
+                         "failed")
+        code, out = self.cli("workflow", "status", path)
+        self.assertEqual(code, 1)
+        self.assertIn("a: failed", out)
+
+    def test_stored_running_task_blocks_a_new_run_instead_of_launching_twice(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "done\n")
+        doc = json.loads(self.state_file().read_text())
+        doc["tasks"]["a"]["status"] = "running"  # as left by a crash mid-run
+        self.state_file().write_text(json.dumps(doc))
+        before = len(self.launches())
+        code, out = self.cli("workflow", "run", path, "--apply")
+        self.assertEqual(code, 2)
+        self.assertIn("still running", out)
+        self.assertEqual(len(self.launches()), before)
+
+    def test_unreadable_or_foreign_state_is_refused(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "done\n")
+        f = self.state_file()
+        for text, word in (("{", "unreadable"), (json.dumps({"version": 9, "tasks": {}}), "version"),
+                           (json.dumps({"version": 1, "tasks": {"a": {"status": "weird"}}}),
+                            "unknown status")):
+            f.write_text(text)
+            code, out = self.cli("workflow", "status", path)
+            self.assertEqual(code, 2, out)
+            self.assertIn(word, out)
 
     def test_doctor_lists_every_provider_and_never_fails_on_a_missing_cli(self):
         code, out = self.cli("doctor")  # gemini is absent

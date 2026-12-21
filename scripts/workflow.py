@@ -3395,7 +3395,7 @@ def _workflow_target(data: dict, args, env: dict) -> Path | None:
     return next(iter(roots.values()), None)
 
 
-def _run_real(data: dict, args, env: dict, home: Path) -> int:
+def _run_real(data: dict, args, env: dict, home: Path, store=None) -> int:
     target = _workflow_target(data, args, env)  # a workflow aimed at another repo uses its budget
     ctx = _budget_ctx(args, env, home, target)
     limit = ctx["eff"]["concurrency"]
@@ -3461,6 +3461,12 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
     sched = wfgraph.Scheduler(data, args.concurrency)
     tasks = {t["id"]: t for t in data["tasks"]}
     stopped = False
+    state = store.new(data) if store else None
+
+    def persist() -> None:  # the run state follows every scheduler change
+        if store:
+            store.record(state, sched.status, sched.attempts)
+    persist()
     while not stopped:
         if args.apply:  # a lowered concurrency limit applies to the next batch, not only the next task
             ctx = _budget_ctx(args, env, home, target)
@@ -3473,6 +3479,7 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
         dry = []
         for tid in batch:
             sched.start(tid)
+            persist()
             ln = launches[tid]
             if args.apply:  # mode, limits and quotas may have changed since the preflight
                 ctx = _budget_ctx(args, env, home, target)
@@ -3484,6 +3491,7 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
                 busy = len(sched.running()) + len(sched.held - set(sched.running()))
                 if busy > ctx["eff"]["concurrency"]:  # the limit dropped while this batch started
                     sched.defer(tid)
+                    persist()
                     print(f"note: {tid} waits: concurrency is now {ctx['eff']['concurrency']}")
                     continue
                 fresh = _task_launch(tasks[tid], args.worktree, ctx, quiet=True)
@@ -3503,6 +3511,7 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
             except wfbudget.BudgetError as exc:
                 print(f"{tid}: budget refused the launch: {exc}")
                 print(f"{tid}: {sched.finish(tid, False, retry=False)}")
+                persist()
                 continue
             print("$ " + _visible(" ".join(shlex.quote(c) for c in ln["cmd"])))
             for note in ln["notes"]:
@@ -3532,6 +3541,7 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
                     if getattr(exc, "not_started", False):  # orca never ran: give the slot back
                         ledger = _release_slot(ctx, scope, ledger)
                     print(f"{tid}: {sched.finish(tid, False, retry=False)}")
+                    persist()
         for tid in dry:
             sched.finish(tid, True)
         for tid in sorted(sessions):
@@ -3541,9 +3551,11 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
                 stopped = True
                 break
             print(f"{tid}: {sched.finish(tid, ok, retry=tid not in unsure)}")
+            persist()
             # `failed` stops the task blocking others, but an unknown launch may still be
             # running: its worktree stays locked and its slot counted for the rest of the run
     sched.propagate_blocked()
+    persist()
     stuck = sorted(i for i in launches if sched.status[i] == "pending" and selector[i] in held)
     if stuck:
         print("not launched (worktree held by an unknown launch: "
@@ -3580,7 +3592,16 @@ def cmd_run(args, env: dict, home: Path) -> int:
     if not args.mock:
         if args.fail:
             raise Refused("--fail only applies to --mock")
-        return _run_real(data, args, env, home)
+        if not args.apply:
+            return _run_real(data, args, env, home)
+        store = wfgraph.runstore.RunStore(state_dir(home, env) / "runs",
+                                          wfgraph.runstore.run_id(Path(args.file)), atomic_write)
+        try:
+            with store.lock():
+                wfgraph.runstore.refuse_unfinished(store.load(), store.path)
+                return _run_real(data, args, env, home, store)
+        except wfgraph.runstore.RunStoreError as exc:
+            raise Refused(str(exc))
     ids = {t["id"] for t in data["tasks"]}
     unknown = sorted(set(args.fail) - ids)
     if unknown:
@@ -3599,12 +3620,31 @@ def cmd_run(args, env: dict, home: Path) -> int:
     return OK if all(v == "done" for v in status.values()) else CHANGES
 
 
+def cmd_status(args, env: dict, home: Path) -> int:
+    """Print the stored state of a workflow's last applied run; writes nothing."""
+    R = wfgraph.runstore
+    store = R.RunStore(state_dir(home, env) / "runs", R.run_id(Path(args.file)), atomic_write)
+    try:
+        doc = store.load()
+    except R.RunStoreError as exc:
+        raise Refused(str(exc))
+    if doc is None:
+        print(f"no run state for {_plain(args.file)}")
+        return OK
+    for tid in sorted(doc["tasks"]):
+        t = doc["tasks"][tid]
+        print(f"{_plain(tid)}: {t['status']} (attempts {t['attempts']})")
+    print("run: " + ", ".join(f"{n} {k}" for k, n in R.summary(doc).items()))
+    return OK if all(t["status"] == "completed" for t in doc["tasks"].values()) else CHANGES
+
+
 def cmd_workflow(args, env: dict, home: Path) -> int:
     if hasattr(sys.stdout, "reconfigure") and getattr(sys.stdout, "errors", "") == "strict":
         # a name the terminal cannot encode must not crash; only this command, and only when
         # the caller set no policy of its own
         sys.stdout.reconfigure(errors="backslashreplace")
-    return {"validate": cmd_validate, "run": cmd_run, "plan": cmd_plan}[args.wf_cmd](args, env, home)
+    return {"validate": cmd_validate, "run": cmd_run, "plan": cmd_plan,
+            "status": cmd_status}[args.wf_cmd](args, env, home)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3815,6 +3855,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-launches", type=int, metavar="N",
                    help=f"cap on planned launches (default: the file's, else "
                         f"{wfgraph.DEFAULT_MAX_LAUNCHES})")
+    p = common(wfsub.add_parser("status", help="show the stored state of a workflow's last "
+                                               "applied run; writes nothing"), targets=False)
+    p.add_argument("file", help="workflow JSON file")
     p = common(wfsub.add_parser("plan", help="show the launches a run would make; launches "
                                              "nothing"), targets=False)
     p.add_argument("file", help="workflow JSON file")
