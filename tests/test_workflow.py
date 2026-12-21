@@ -3402,6 +3402,107 @@ class BudgetCommandTests(Base):
         self.assertIn("a: budget refused the launch: retries 1 reached", out)
         self.assertIn("a: failed", out)
 
+    # ---- reviewer findings, round 2
+    def test_usage_backups_are_unique_and_restorable(self):
+        for used in ("9", "8", "7"):
+            self.cli("usage", "--quota", "codex", "--limit", "10", "--used", used, "--apply")
+        listing = self.cli("backups")[1]
+        self.assertEqual(len([ln for ln in listing.splitlines() if "usage.json" in ln]), 3)  # one backup per write, none overwritten
+        last = [ln.split()[0] for ln in listing.splitlines() if "usage" in ln][-1]
+        self.assertEqual(self.cli("restore", last, "--apply")[0], 0)
+        self.assertIn("8/10", self.cli("usage")[1])
+
+    def test_a_start_that_fails_before_orca_runs_gives_the_slot_back(self):
+        (self.bin / "orca").write_text("not a program\n")  # no shebang: exec fails with ENOEXEC
+        for _ in range(7):
+            code, out = self.switch()
+            self.assertEqual(code, wf.REFUSED, out)
+            self.assertNotIn("reached", out)
+        self.assertIn("issue-22: 0/6 launches", self.cli("usage")[1])
+
+    def test_malformed_state_is_a_refusal_not_a_bypass(self):
+        B = wf.wfbudget
+        for bad in ({"profile": []}, {"started": float("nan"), "launches": [{}]},
+                    {"started": True}):
+            with self.assertRaises(B.BudgetError):
+                B.check_ledger(bad)
+        with self.assertRaises(B.BudgetError):
+            B.check_usage({"providers": {"codex": {"used": 9}}})
+        with self.assertRaises(B.BudgetError):
+            B.check_usage({"providers": {"codex": {"used": 1, "limit": 2, "resets_at": "x"}}})
+
+    def test_relaunch_uses_the_target_repos_budget_and_ledger(self):
+        b = self.tmp / "b"
+        b.mkdir()
+        subprocess.run(["git", "init", "-q", str(b)], check=True)
+        (b / "docs" / "agent").mkdir(parents=True)
+        (b / "docs" / "agent" / "budget.json").write_text(
+            '{"profiles": {"eco": {"max_launches": 1}}}')
+        sel = f"path:{b}"
+        code, out = self.cli("review", "22", "codex", "--worktree", sel)
+        self.assertEqual(code, 0, out)
+        self.assertIn("max_launches: 1 (enforced)", out)
+        code, out = self.cli("review", "22", "codex", "--worktree", sel)
+        self.assertEqual(code, wf.REFUSED, out)  # the target's cap, not the caller's six
+        self.assertEqual(self.switch("--dry-run")[0], 0)  # the caller's own ledger is untouched
+
+    def test_preflight_spends_slots_in_the_order_the_run_will(self):
+        self.cli("usage", "--set-mode", "reserve", "--apply")
+        impl = [wf_task(c, ["r"], provider="codex") for c in "abcde"]
+        path = self.wf_file(wf_task("r", provider="codex", role="reviewer"), *impl)
+        code, out = self.cli("workflow", "plan", path)
+        self.assertEqual(code, wf.REFUSED, out)  # r takes a slot first, so the fifth cannot run
+        self.assertIn("nothing was launched", out)
+
+    def test_quota_fallback_skips_providers_not_installed_on_the_host(self):
+        self.cli("usage", "--quota", "codex", "--limit", "10", "--used", "9", "--apply")
+        self.cli("usage", "--authorize", "claude", "--authorize", "gemini", "--apply")
+        ctx = wf._budget_ctx(types.SimpleNamespace(), self.env, self.home)
+        with mock.patch.object(wf, "_orca_installed", return_value={"codex", "gemini"}):
+            self.assertEqual(wf._prefer_agent(ctx, "codex"), "gemini")
+        with mock.patch.object(wf, "_orca_installed", return_value={"codex"}):
+            self.assertEqual(wf._prefer_agent(ctx, "codex"), "codex")
+
+    def test_a_pending_task_follows_a_quota_update_made_during_the_run(self):
+        path = self.wf_file(wf_task("a"), wf_task("b", ["a"]))
+        real = wf._ask_completion
+
+        def ask(tid, *a, **k):
+            if tid == "a":
+                self.cli("usage", "--quota", "codex", "--limit", "10", "--used", "9", "--apply")
+                self.cli("usage", "--authorize", "claude", "--apply")
+            return True
+
+        with mock.patch.object(wf, "_ask_completion", side_effect=ask):
+            code, out = self.run_wf(path)
+        self.assertEqual(code, 0, out)
+        self.assertIn("note: b now goes to claude", out)
+
+    def test_a_checker_retry_keeps_its_checker_role(self):
+        B = wf.wfbudget
+        eff = B.effective(B.PROFILES["balanced"], "protective")
+        led = {"started": 1000.0, "launches": [{"role": "reviewer", "agent": "codex"}]}
+        B.check_launch(eff, "protective", led, "reviewer", 1000.0, retry=True)
+        with self.assertRaises(B.BudgetError):  # an implementer retry is still refused
+            B.check_launch(eff, "protective", led, "implementer", 1000.0, retry=True)
+        rec = B.record(led, "balanced", "reviewer", "codex", 1000.0, "r", retry=True)
+        self.assertTrue(rec["launches"][-1]["retry"])
+        self.assertEqual(rec["launches"][-1]["role"], "reviewer")
+
+    def test_a_workflow_ledger_can_be_reset_by_the_name_usage_shows(self):
+        path = self.wf_file(wf_task("a", provider="codex"))
+        self.run_wf(path, answers="done\n")
+        name = [ln.split(":")[0] for ln in self.cli("usage")[1].splitlines()
+                if ln.startswith("wf-")][0]
+        self.assertEqual(self.cli("usage", "--reset", name, "--apply")[0], 0)
+        self.assertIn("launches: none recorded", self.cli("usage")[1])
+
+    def test_the_budget_summary_comes_before_the_route_and_the_switch_note(self):
+        out = self.cli("start", "22", "--kind", "fix", "--dry-run")[1]
+        self.assertLess(out.index("profile:"), out.index("Route fix"))
+        out = self.switch("--dry-run")[1]
+        self.assertLess(out.index("profile:"), out.index("Before switching"))
+
     # ---- reviewer findings, round 1
     def test_concurrent_launches_cannot_both_take_the_last_slot(self):
         ctx = wf._budget_ctx(types.SimpleNamespace(), self.env, self.home)
@@ -3445,7 +3546,7 @@ class BudgetCommandTests(Base):
         code, out = self.cli("usage", "--reset", "22", "--apply")
         self.assertEqual(code, 0, out)
         self.assertIn("backup:", out)
-        self.assertTrue(list((self.tmp / "state" / "budget" / "backups").glob("issue-22@*.json")))
+        self.assertIn("usage --reset 22", self.cli("backups")[1])
         self.assertIn("launches: none recorded", self.cli("usage")[1])
 
     def test_a_launch_that_never_reaches_orca_is_not_counted(self):

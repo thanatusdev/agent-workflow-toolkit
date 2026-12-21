@@ -1638,10 +1638,14 @@ def _run_orca(cmd: list[str], env: dict, dry_run: bool, reserve=None) -> int:
     if not exe:
         raise Refused("'orca' is not on PATH; run the command above from a shell where it is, "
                       "or use --dry-run")
-    if reserve:
-        reserve()  # count the launch now: orca is found and about to run
+    release = reserve() if reserve else None  # count the launch now: orca is about to run
     sys.stdout.flush()
-    rc = subprocess.run([exe, *cmd[1:]], env=env).returncode
+    try:
+        rc = subprocess.run([exe, *cmd[1:]], env=env).returncode
+    except (OSError, ValueError) as exc:  # orca never started: the slot is given back
+        if release:
+            release()
+        raise Refused(f"could not run orca: {exc}")
     if rc != 0:
         print(f"orca exited with status {rc}")
         return REFUSED
@@ -1767,14 +1771,17 @@ def _write_budget_json(path: Path, doc: dict) -> None:
     atomic_write(path, (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8"))
 
 
-def _budget_backup(home: Path, env: dict, path: Path) -> None:
-    """Copy a budget state file aside before a usage command changes or deletes it."""
-    if path.is_file():
-        dest = _budget_dir(home, env) / "backups"
-        dest.mkdir(parents=True, exist_ok=True)
-        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        shutil.copy2(path, dest / f"{path.stem}-{stamp}.json")
-        print(f"backup: {dest / f'{path.stem}-{stamp}.json'}")
+def _budget_write(home: Path, env: dict, path: Path, new: dict | None, command: str) -> None:
+    """Write (or, with new=None, delete) a budget state file through the toolkit's backup, so
+    `aw backups` lists it and `restore` can undo it."""
+    old = path.read_bytes() if path.is_file() else None
+    data = None if new is None else (json.dumps(new, indent=2, sort_keys=True) + "\n").encode()
+    if old == data:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    bdir = write_with_backup([{"name": "budget", "path": path, "old": old, "new": data,
+                               "mode": 0o644}], home, env, command)
+    print(f"backup: {bdir.name} (undo with: restore {bdir.name} --apply)")
 
 
 @contextlib.contextmanager
@@ -1873,7 +1880,7 @@ def _budget_header(ctx: dict, agents: list[str], concurrency: bool = False) -> N
 
 
 def _budget_check(ctx: dict, scope: str, role: str, agent: str, task: str,
-                  record: bool, ledger: dict | None = None) -> dict:
+                  record: bool, ledger: dict | None = None, retry: bool = False) -> dict:
     """Check one launch against the scope's ledger; return the ledger with it counted. With
     `record` the ledger is re-read and written under a lock (the check and the count are one
     step); without it the given ledger is used and nothing is written. Raises BudgetError."""
@@ -1882,8 +1889,8 @@ def _budget_check(ctx: dict, scope: str, role: str, agent: str, task: str,
     def step(cur: dict) -> dict:
         now = time.time()
         wfbudget.check_escalation(cur.get("profile"), ctx["profile"], ctx["approve"])
-        wfbudget.check_launch(ctx["eff"], ctx["mode"], cur, role, now)
-        return wfbudget.record(cur, ctx["profile"], role, agent, now, task)
+        wfbudget.check_launch(ctx["eff"], ctx["mode"], cur, role, now, retry)
+        return wfbudget.record(cur, ctx["profile"], role, agent, now, task, retry)
 
     if not record:
         return step(ledger if ledger is not None else _read_budget_json(path, "budget ledger"))
@@ -1891,6 +1898,20 @@ def _budget_check(ctx: dict, scope: str, role: str, agent: str, task: str,
         new = step(_read_budget_json(path, "budget ledger"))
         _write_budget_json(path, new)
     return new
+
+
+def _budget_release(ctx: dict, scope: str, entry: dict) -> None:
+    """Give back a slot taken by _budget_check when the launch never started."""
+    path = _scope_file(ctx["home"], ctx["env"], scope)
+    with _locked(path):
+        led = _read_budget_json(path, "budget ledger")
+        launches = list(led.get("launches", []))
+        if entry in launches:
+            launches.remove(entry)
+            led["launches"] = launches
+            if not launches:
+                led.pop("started", None)
+            _write_budget_json(path, led)
 
 
 def _budget_gate(args, env: dict, home: Path, scope: str, role: str, agent: str, task: str,
@@ -1905,58 +1926,76 @@ def _budget_gate(args, env: dict, home: Path, scope: str, role: str, agent: str,
     except wfbudget.BudgetError as exc:
         raise Refused(f"budget: {exc}")
 
-    def reserve() -> None:
+    def reserve():
         try:
-            _budget_check(ctx, scope, role, agent, task, record=True)
+            new = _budget_check(ctx, scope, role, agent, task, record=True)
         except wfbudget.BudgetError as exc:
             raise Refused(f"budget: {exc}")
+        entry = new["launches"][-1]
+        return lambda: _budget_release(ctx, scope, entry)
     return reserve
 
 
-def _prefer_agent(ctx: dict, agent: str, pinned: bool = False) -> str:
+def _prefer_agent(ctx: dict, agent: str, pinned: bool = False, selector: str | None = None,
+                  quiet: bool = False) -> str:
     """A routed task's agent, or another authorized provider when its advisory quota is near.
     Only for a launch not yet made. A task that pins a model or effort stays where it is: the
     other provider could not take that model, so it is not compatible."""
-    alt = wfbudget.prefer_provider(agent, ctx["usage"], time.time(), wfgraph.providers.PROVIDERS)
+    installed = _orca_installed(ctx["env"], selector)  # None: unreadable, nothing is excluded
+    candidates = [p for p in wfgraph.providers.PROVIDERS if installed is None or p in installed]
+    alt = wfbudget.prefer_provider(agent, ctx["usage"], time.time(), candidates)
     if alt != agent and pinned:
-        print(f"note: advisory quota for {agent} is near, but the task pins a model or effort "
-              "another provider cannot take; it stays")
+        if not quiet:
+            print(f"note: advisory quota for {agent} is near, but the task pins a model or "
+                  "effort another provider cannot take; it stays")
         return agent
-    if alt != agent:
+    if alt != agent and not quiet:
         print(f"note: advisory quota for {agent} is near; this task prefers {alt}")
     return alt
+
+
+def _ledger_file(home: Path, env: dict, name: str, repo: Path | None = None) -> Path:
+    """The ledger file for `name`: a workflow ledger as `usage` lists it (wf-...), else the
+    task's ledger in this repository."""
+    direct = _scope_file(home, env, name)
+    return direct if name.startswith("wf-") and direct.exists() else \
+        _scope_file(home, env, _task_scope(name, repo))
 
 
 def cmd_usage(args, env: dict, home: Path) -> int:
     ctx = _budget_ctx(args, env, home)
     path = _budget_dir(home, env) / "usage.json"
-    doc = copy.deepcopy(ctx["usage"])
-    changes = []
-    if args.set_mode:
-        doc["mode"] = args.set_mode
-        changes.append(f"mode -> {args.set_mode}")
-    if args.quota:
-        if args.quota not in wfgraph.providers.PROVIDERS:
-            raise Refused(f"unknown provider {args.quota!r}")
-        if args.limit is None or args.used is None or args.limit < 1 or args.used < 0:
-            raise Refused("--quota needs --limit (>= 1) and --used (>= 0)")
-        if args.resets_at and wfbudget._parse_time(args.resets_at) is None:
-            raise Refused("--resets-at must be an ISO 8601 time like 2026-12-22T09:00:00Z")
-        entry = {"limit": args.limit, "used": args.used}
-        if args.resets_at:
-            entry["resets_at"] = args.resets_at
-        doc.setdefault("providers", {})[args.quota] = entry
-        changes.append(f"quota {args.quota} -> {args.used}/{args.limit} (advisory)")
-    if args.clear_quota:
-        doc.setdefault("providers", {}).pop(args.clear_quota, None)
-        changes.append(f"quota {args.clear_quota} cleared")
-    for prov in args.authorize:
-        if prov not in wfgraph.providers.PROVIDERS:
-            raise Refused(f"unknown provider {prov!r}")
-        if prov not in doc.setdefault("authorized", []):
-            doc["authorized"].append(prov)
-            changes.append(f"authorized {prov}")
-    ledger_gone = _scope_file(home, env, _task_scope(args.reset)) if args.reset else None
+
+    def edit(base: dict) -> tuple[dict, list[str]]:
+        doc, changes = copy.deepcopy(base), []
+        if args.set_mode:
+            doc["mode"] = args.set_mode
+            changes.append(f"mode -> {args.set_mode}")
+        if args.quota:
+            if args.quota not in wfgraph.providers.PROVIDERS:
+                raise Refused(f"unknown provider {args.quota!r}")
+            if args.limit is None or args.used is None or args.limit < 1 or args.used < 0:
+                raise Refused("--quota needs --limit (>= 1) and --used (>= 0)")
+            if args.resets_at and wfbudget._parse_time(args.resets_at) is None:
+                raise Refused("--resets-at must be an ISO 8601 time like 2026-12-22T09:00:00Z")
+            entry = {"limit": args.limit, "used": args.used}
+            if args.resets_at:
+                entry["resets_at"] = args.resets_at
+            doc.setdefault("providers", {})[args.quota] = entry
+            changes.append(f"quota {args.quota} -> {args.used}/{args.limit} (advisory)")
+        if args.clear_quota:
+            doc.setdefault("providers", {}).pop(args.clear_quota, None)
+            changes.append(f"quota {args.clear_quota} cleared")
+        for prov in args.authorize:
+            if prov not in wfgraph.providers.PROVIDERS:
+                raise Refused(f"unknown provider {prov!r}")
+            if prov not in doc.setdefault("authorized", []):
+                doc["authorized"].append(prov)
+                changes.append(f"authorized {prov}")
+        return doc, changes
+
+    doc, changes = edit(ctx["usage"])
+    ledger_gone = _ledger_file(home, env, args.reset) if args.reset else None
     if ledger_gone:
         changes.append(f"forget ledger {args.reset}")
     if changes:
@@ -1965,18 +2004,24 @@ def cmd_usage(args, env: dict, home: Path) -> int:
         if not args.apply:
             print("Dry run: nothing written. Add --apply.")
             return CHANGES
-        if doc != ctx["usage"]:
-            _budget_backup(home, env, path)
-            _write_budget_json(path, doc)
+        with _locked(path):  # re-read under the lock so a concurrent edit is not lost
+            fresh = _read_budget_json(path, "usage file")
+            try:
+                wfbudget.check_usage(fresh)
+            except wfbudget.BudgetError as exc:
+                raise Refused(str(exc))
+            new, _ = edit(fresh)
+            _budget_write(home, env, path, new, "usage")
         if ledger_gone and ledger_gone.exists():
-            _budget_backup(home, env, ledger_gone)
-            ledger_gone.unlink()
+            with _locked(ledger_gone):  # not between a launch's check and its write
+                _budget_write(home, env, ledger_gone, None, f"usage --reset {args.reset}")
         return OK
+    doc = ctx["usage"]
     _budget_header(ctx, sorted(doc.get("providers", {})), concurrency=True)
     print("authorized providers: " + (", ".join(doc.get("authorized", [])) or "none")
           + " (a near quota moves only the next routed task to one of these)")
     ledgers = _budget_dir(home, env) / "ledgers"
-    names = [_scope_file(home, env, _task_scope(args.task)).name] if args.task else (
+    names = [_ledger_file(home, env, args.task).name] if args.task else (
         sorted(f.name for f in ledgers.glob("*.json")) if ledgers.is_dir() else [])
     if not names:
         print("launches: none recorded")
@@ -2055,11 +2100,11 @@ def cmd_start(args, env: dict, home: Path) -> int:
         args.agent, args.model = r["agent"], r["model"]
         status = effort_status(r)
         args.effort = r["effort"] if status == "passed" else None
-        print(f"Route {r['kind']}: {r['agent']}, model {r['model'] or 'default'}, "
-              f"effort {r['effort'] or 'default'} "
-              f"({status}); {r['mode']}; "
-              f"overridden: {', '.join(r['overridden']) or 'none'}")
+        route_line = (f"Route {r['kind']}: {r['agent']}, model {r['model'] or 'default'}, "
+                      f"effort {r['effort'] or 'default'} ({status}); {r['mode']}; "
+                      f"overridden: {', '.join(r['overridden']) or 'none'}")
     else:
+        route_line = None
         args.model = args.model or START_MODELS.get(args.agent)
     cmd = ["orca", "worktree", "create", "--repo", f"path:{repo}", "--name", name,
            "--branch", branch]
@@ -2077,6 +2122,8 @@ def cmd_start(args, env: dict, home: Path) -> int:
     reserve = _budget_gate(args, env, home, _task_scope(args.task_id, repo),
                            KIND_ROLES.get(args.kind, "implementer"), args.agent, args.task_id,
                            repo)
+    if route_line:
+        print(route_line)  # after the budget summary, which comes first
     rc = _run_orca(cmd, env, args.dry_run, reserve)
     if rc == OK:
         tid = n or args.task_id
@@ -2094,21 +2141,34 @@ def _note_missing_grilling(agent: str, home: Path, env: dict) -> None:
               "interview you without it. To add it: aw install-extras --apply")
 
 
-def _relaunch(args, env: dict, role: str, note: str, home: Path) -> int:
-    root = Path(git_toplevel(Path.cwd()) or ".")
+def _selector_repo(selector: str | None) -> Path | None:
+    """The repository a `path:<dir>` selector points into; None (the current directory's
+    repository) for name: and id: selectors, which Orca resolves itself."""
+    if selector and selector.startswith("path:"):
+        target = Path(selector[5:]).expanduser()
+        if target.is_dir() and _repo_root(target):
+            return target
+    return None
+
+
+def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str = "") -> int:
+    target = _selector_repo(args.worktree)  # the budget and ledger are the target repo's
+    root = Path(git_toplevel(target or Path.cwd()) or ".")
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
     cmd = _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
-    reserve = _budget_gate(args, env, home, _task_scope(args.task_id),
+    reserve = _budget_gate(args, env, home, _task_scope(args.task_id, target),
                            "reviewer" if role == "reviewer" else "implementer", args.agent,
-                           args.task_id)
+                           args.task_id, target)
+    if preamble:
+        print(preamble)  # after the budget summary, which comes first
     return _run_orca(cmd, env, args.dry_run, reserve)
 
 
 def cmd_switch(args, env: dict, home: Path) -> int:
-    print("Before switching: the current agent has written its handoff (task-handoff skill) "
-          "and has stopped, so two agents never edit the same worktree.")
-    return _relaunch(args, env, "takeover", SWITCH_NOTE, home)
+    return _relaunch(args, env, "takeover", SWITCH_NOTE, home,
+                     "Before switching: the current agent has written its handoff (task-handoff "
+                     "skill) and has stopped, so two agents never edit the same worktree.")
 
 
 CI_POLL_SECONDS = 30
@@ -2925,13 +2985,16 @@ def _task_prompt(t: dict) -> str:
     return "\n".join(lines)
 
 
-def _task_launch(t: dict, worktree: str | None, ctx: dict | None = None) -> dict:
+def _task_launch(t: dict, worktree: str | None, ctx: dict | None = None,
+                 quiet: bool = False) -> dict:
     """What to launch for one task: the route for its role, with the task's own choices over it.
     Effort reaches orca only where the route says it does; otherwise it is dropped and noted."""
     kind = ROLE_KINDS.get(t.get("role"), "feature")
     r = resolve_route(kind, t.get("provider"), t.get("model"), t.get("effort"))
+    selector = worktree or f"name:{worktree_name(t['id'])}"
     if ctx and not t.get("provider"):  # routed, not chosen: a near quota prefers another provider
-        alt = _prefer_agent(ctx, r["agent"], pinned=bool(t.get("model") or t.get("effort")))
+        alt = _prefer_agent(ctx, r["agent"], pinned=bool(t.get("model") or t.get("effort")),
+                            selector=selector, quiet=quiet)  # only one installed on that host
         if alt != r["agent"]:
             r = resolve_route(kind, alt, t.get("model"), t.get("effort"))
     notes = []
@@ -2944,7 +3007,6 @@ def _task_launch(t: dict, worktree: str | None, ctx: dict | None = None) -> dict
         effort = None
         if r["effort"]:
             notes.append("effort " + status.replace("not passed, ", "not passed: "))
-    selector = worktree or f"name:{worktree_name(t['id'])}"
     cmd = _launch_cmd(selector, r["agent"], r["model"], effort, _task_prompt(t), json_out=True)
     return {"id": t["id"], "agent": r["agent"], "cmd": cmd, "notes": notes,
             "role": TASK_BUDGET_ROLES.get(t.get("role"), "implementer")}
@@ -2995,7 +3057,9 @@ def _launch_task(launch: dict, env: dict) -> dict:
     except subprocess.TimeoutExpired:
         raise P.LaunchError(f"orca did not answer within {LAUNCH_TIMEOUT_SECONDS}s", ambiguous=True)
     except (OSError, ValueError) as exc:  # ValueError: NUL in an argument; nothing started
-        raise P.LaunchError(f"could not run orca: {exc}")
+        err = P.LaunchError(f"could not run orca: {exc}")
+        err.not_started = True
+        raise err
     try:
         out = done.stdout.decode("utf-8")
     except UnicodeDecodeError:
@@ -3116,6 +3180,32 @@ def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
             return line.strip().lower() == "done"
 
 
+def _release_slot(ctx: dict, scope: str, ledger: dict) -> dict:
+    """Drop the last launch from the ledger (written, and the in-memory copy) after a start that
+    never reached orca."""
+    launches = list(ledger.get("launches", []))
+    if launches:
+        _budget_release(ctx, scope, launches[-1])
+        ledger = dict(ledger, launches=launches[:-1])
+    return ledger
+
+
+def _launch_order(data: dict, concurrency: int, launches: dict) -> list[str]:
+    """The tasks in the order the scheduler starts them when every launch succeeds (the order a
+    dry run prints), so the budget preflight spends slots exactly as the run will."""
+    sched, order = wfgraph.Scheduler(data, concurrency), []
+    sched.propagate_blocked()
+    while True:
+        batch = sched.ready(set())
+        if not batch:
+            return order
+        for tid in batch:
+            sched.start(tid)
+            order.append(tid)
+        for tid in batch:
+            sched.finish(tid, True)
+
+
 def _run_real(data: dict, args, env: dict, home: Path) -> int:
     ctx = _budget_ctx(args, env, home)
     limit = ctx["eff"]["concurrency"]
@@ -3156,10 +3246,8 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
     _budget_header(ctx, sorted({ln["agent"] for ln in launches.values()}), concurrency=True)
     ledger = _read_budget_json(_scope_file(home, env, scope), "budget ledger")
     sim = ledger
-    try:  # every first launch must fit before any starts
-        # reviewers and reconcilers last: they run after the work they check, and mode reserve
-        # keeps the final slot for them
-        for tid in sorted(launchable, key=lambda i: (launches[i]["role"] in wfbudget.CHECKERS, i)):
+    try:  # every first launch must fit before any starts, in the order they will run
+        for tid in _launch_order(data, args.concurrency, launches):
             sim = _budget_check(ctx, scope, launches[tid]["role"], launches[tid]["agent"], tid,
                                 record=False, ledger=sim)
     except wfbudget.BudgetError as exc:
@@ -3180,6 +3268,7 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
     unsure: set = set()
     held: dict = {}  # worktree selector -> task whose launch result is unknown
     sched = wfgraph.Scheduler(data, args.concurrency)
+    tasks = {t["id"]: t for t in data["tasks"]}
     stopped = False
     while not stopped:
         batch = sched.ready({i for i in launches if selector[i] in held})
@@ -3191,10 +3280,17 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
         for tid in batch:
             sched.start(tid)
             ln = launches[tid]
-            try:  # a retry (second attempt on) counts against the retry limit
-                ledger = _budget_check(ctx, scope, "retry" if sched.attempts[tid] > 1
-                                       else ln["role"], ln["agent"], tid, record=args.apply,
-                                       ledger=ledger)
+            if args.apply:  # quota entries may have changed since the preflight: route afresh
+                fresh = _task_launch(tasks[tid], args.worktree, _budget_ctx(args, env, home),
+                                     quiet=True)
+                if fresh["agent"] != ln["agent"]:
+                    print(f"note: {tid} now goes to {fresh['agent']} (advisory quota changed "
+                          f"since {ln['agent']} was chosen)")
+                    ln = launches[tid] = fresh
+            try:  # a retry (second attempt on) counts against the retry limit, keeps its role
+                ledger = _budget_check(ctx, scope, ln["role"], ln["agent"], tid,
+                                       record=args.apply, ledger=ledger,
+                                       retry=sched.attempts[tid] > 1)
             except wfbudget.BudgetError as exc:
                 print(f"{tid}: budget refused the launch: {exc}")
                 print(f"{tid}: {sched.finish(tid, False, retry=False)}")
@@ -3224,6 +3320,8 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
                     sched.held.add(tid)
                 else:
                     print(f"{tid}: launch failed: {exc}")
+                    if getattr(exc, "not_started", False):  # orca never ran: give the slot back
+                        ledger = _release_slot(ctx, scope, ledger)
                     print(f"{tid}: {sched.finish(tid, False, retry=False)}")
         for tid in dry:
             sched.finish(tid, True)

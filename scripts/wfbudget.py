@@ -8,6 +8,7 @@ provider, so they are `advisory` and only steer which provider the next task pre
 from __future__ import annotations
 
 import datetime
+import math
 
 PROFILES = {  # eco is the default; each step up is an escalation
     "eco": {"max_launches": 6, "concurrency": 1, "retries": 1, "duration_min": 60},
@@ -58,14 +59,24 @@ def check_usage(usage: dict) -> None:
         raise BudgetError(f"usage file: unknown mode {usage.get('mode')!r}")
     if not isinstance(prov, dict) or not all(isinstance(v, dict) for v in prov.values()):
         raise BudgetError("usage file: providers must map names to objects")
+    for name, q in prov.items():
+        limit, used = q.get("limit"), q.get("used")
+        if q and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
+                  or isinstance(used, bool) or not isinstance(used, int) or used < 0):
+            raise BudgetError(f"usage file: quota {name!r} needs a whole-number limit (>= 1) "
+                              "and used (>= 0)")
+        if "resets_at" in q and _parse_time(q["resets_at"]) is None:
+            raise BudgetError(f"usage file: quota {name!r} resets_at is not an ISO 8601 time")
     if not isinstance(auth, list) or not all(isinstance(a, str) for a in auth):
         raise BudgetError("usage file: authorized must be a list of names")
 
 
 def check_ledger(ledger: dict) -> None:
-    ls = ledger.get("launches", [])
-    if not isinstance(ls, list) or not all(isinstance(e, dict) for e in ls) or (
-            "started" in ledger and not isinstance(ledger["started"], (int, float))):
+    ls, started = ledger.get("launches", []), ledger.get("started", 0)
+    if not isinstance(ls, list) or not all(isinstance(e, dict) for e in ls) \
+            or isinstance(started, bool) or not isinstance(started, (int, float)) \
+            or not math.isfinite(started) \
+            or not isinstance(ledger.get("profile", ""), str):
         raise BudgetError("ledger is malformed; fix or remove it")
 
 
@@ -91,8 +102,10 @@ def describe(profile: str, eff: dict, mode: str, concurrency: bool = False) -> l
     return lines
 
 
-def check_launch(eff: dict, mode: str, ledger: dict, role: str, now: float) -> None:
-    """Raise BudgetError, naming the limit, if a launch in `role` is not allowed now."""
+def check_launch(eff: dict, mode: str, ledger: dict, role: str, now: float,
+                 retry: bool = False) -> None:
+    """Raise BudgetError, naming the limit, if a launch in `role` is not allowed now. A retry
+    keeps its role (a reviewer retry is still a checker launch) and also counts as a retry."""
     if role not in ROLES:
         raise BudgetError(f"unknown launch role {role!r}")
     check_ledger(ledger)
@@ -107,8 +120,8 @@ def check_launch(eff: dict, mode: str, ledger: dict, role: str, now: float) -> N
         raise BudgetError(f"max_launches {eff['max_launches']} reached ({len(launches)} "
                           f"launched" + (", last one reserved by mode reserve" if cap != eff["max_launches"] else "")
                           + ")")
-    if role == "retry":
-        used = sum(1 for e in launches if e.get("role") == "retry")
+    if retry or role == "retry":
+        used = sum(1 for e in launches if e.get("retry") or e.get("role") == "retry")
         if used >= eff["retries"]:
             raise BudgetError(f"retries {eff['retries']} reached ({used} used)")
     started = ledger.get("started")
@@ -124,14 +137,15 @@ def check_escalation(recorded: str | None, wanted: str, approved: bool) -> None:
                           f"--profile {wanted} --approve-escalation")
 
 
-def record(ledger: dict, profile: str, role: str, agent: str, now: float, task: str) -> dict:
+def record(ledger: dict, profile: str, role: str, agent: str, now: float, task: str,
+           retry: bool = False) -> dict:
     """The ledger after one more launch (a new dict)."""
     out = dict(ledger)
     out["version"] = 1
     out["profile"] = profile
     out["started"] = ledger.get("started") if ledger.get("launches") else now
     out["launches"] = list(ledger.get("launches", [])) + [
-        {"role": role, "agent": agent, "task": task, "at": now}]
+        {"role": role, "agent": agent, "task": task, "at": now, **({"retry": True} if retry else {})}]
     return out
 
 
