@@ -2349,20 +2349,15 @@ def claude_settings_status(home: Path, env: dict) -> str:
 DEFAULT_CONCURRENCY = 2
 
 
-def _repo_root(start: Path) -> Path:
-    """Nearest parent holding `.git` (so ownership paths mean the same from any subdirectory)."""
-    for d in (start, *start.parents):
-        if (d / ".git").exists():
-            return d
-    return start
-
-
 def _load_workflow(args) -> dict:
     """Read and validate the workflow file; Refused (exit 2) lists every problem."""
-    path = Path(args.file).expanduser()
+    try:
+        path = Path(args.file).expanduser()
+    except RuntimeError as exc:  # unknown ~user
+        raise Refused(f"cannot expand {args.file}: {exc}")
     try:
         data = wfgraph.load(path)
-        errors = wfgraph.validate(data, args.max_launches, root=str(_repo_root(Path.cwd().resolve())))
+        errors = wfgraph.validate(data, args.max_launches)
     except wfgraph.WorkflowError as exc:
         errors = exc.errors
     if errors:

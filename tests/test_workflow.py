@@ -2315,18 +2315,22 @@ class WorkflowValidateTests(Base):
         looped = [wf_task("t0", ["t1099"])] + chain[1:]
         self.assertIn("dependency cycle", self.errors(wf_data(*looped, max_launches=1100))[0])
 
-    def test_ownership_ignores_case_and_follows_symlinks(self):
+    def test_ownership_compares_names_ignoring_case_and_unicode_form(self):
+        two = lambda a, b: wf_data(wf_task("a", files=[a]), wf_task("b", files=[b]))
+        self.assertEqual(len(self.errors(two("src/main.py", "SRC/main.py"))), 1)
+        self.assertEqual(len(self.errors(two("caf\u00e9.py", "cafe\u0301.py"))), 1)
+        self.assertEqual(len(self.errors(two("src/", "src/./main.py"))), 1)
+
+    def test_ownership_is_by_name_only_and_dotdot_is_refused(self):
+        """Documented limit: a symlink or hard link aliasing two names is not seen."""
         (self.tmp / "src").mkdir()
         (self.tmp / "alias").symlink_to(self.tmp / "src")
         two = lambda a, b: wf_data(wf_task("a", files=[a]), wf_task("b", files=[b]))
-        self.assertEqual(len(self.errors(two("src/main.py", "SRC/main.py"))), 1)
-        self.assertEqual(self.errors(two("src/main.py", "alias/main.py")), [])  # no root: static
-        errs = wf.wfgraph.validate(two("src/main.py", "alias/main.py"), root=str(self.tmp))
-        self.assertEqual(len(errs), 1)
-        self.assertIn("both own", errs[0])
-        (self.tmp / "out").symlink_to(self.tmp.parent)
-        self.assertEqual(len(wf.wfgraph.validate(wf_data(wf_task("a", files=["out/x.py"])),
-                                                  root=str(self.tmp))), 1)
+        self.assertEqual(self.errors(two("src/main.py", "alias/main.py")), [])
+        for bad in ("../x.py", "src/../x.py", "/etc/x", "src/.."):
+            errs = self.errors(wf_data(wf_task("a", files=[bad])))
+            self.assertEqual(len(errs), 1, bad)
+            self.assertIn("relative and inside the repo", errs[0])
 
     def test_control_characters_and_odd_ids_and_versions(self):
         self.assertEqual(len(self.errors(wf_data(wf_task("a", files=["src/a\x00.py"])))), 1)
@@ -2334,78 +2338,6 @@ class WorkflowValidateTests(Base):
         self.assertEqual(len(self.errors(wf_data(wf_task("a\n")))), 1)
         for bad in (True, 1.0, "1"):
             self.assertEqual(len(self.errors(wf_data(wf_task("a"), version=bad))), 1, bad)
-
-    def test_ownership_resolves_dotdot_after_symlink_and_hard_links_and_unicode(self):
-        repo = self.tmp / "repo"
-        (repo / "sub" / "inner").mkdir(parents=True)
-        (repo / "alias").symlink_to(repo / "sub" / "inner")
-        (repo / "sub" / "file").write_text("x")
-        two = lambda a, b: wf_data(wf_task("a", files=[a]), wf_task("b", files=[b]))
-        v = lambda d: wf.wfgraph.validate(d, root=str(repo))
-        self.assertEqual(len(v(two("alias/../file", "sub/file"))), 1)
-        (self.tmp / "outside").mkdir()
-        (repo / "esc").symlink_to(self.tmp / "outside")
-        self.assertTrue(v(wf_data(wf_task("a", files=["esc/../file"]))))
-        (repo / "dst").mkdir()
-        os.link(repo / "sub" / "file", repo / "dst" / "link")
-        self.assertEqual(len(v(two("dst/link", "sub/file"))), 1)
-        self.assertEqual(len(v(two("dst/link", "sub"))), 1)  # a directory owns the files in it
-        self.assertEqual(len(self.errors(two("caf\u00e9.py", "cafe\u0301.py"))), 1)
-
-    def test_ownership_scan_cap_symlink_entries_and_outside_paths(self):
-        repo = self.tmp / "repo"
-        (repo / "src").mkdir(parents=True)
-        for i in range(6):
-            (repo / "src" / f"f{i}").write_text(str(i))
-        (repo / "other").mkdir()
-        os.link(repo / "src" / "f5", repo / "other" / "link")
-        two = lambda a, b: wf_data(wf_task("a", files=[a]), wf_task("b", files=[b]))
-        v = lambda d: wf.wfgraph.validate(d, root=str(repo))
-        self.assertEqual(len(v(two("src", "other/link"))), 1)
-        with mock.patch.object(wf.wfgraph.graph, "MAX_WALK", 3):  # scan stops early: refuse
-            errs = v(two("src", "other/link"))
-        self.assertTrue(any("cannot be scanned in full" in e for e in errs), errs)
-        (repo / "target").write_text("t")
-        (repo / "src" / "link").symlink_to("../target")
-        errs = v(two("src", "src/link"))
-        self.assertEqual(len(errs), 1)
-        self.assertIn("both own", errs[0])
-        (self.tmp / "outside").mkdir()
-        (repo / "esc").symlink_to(self.tmp / "outside")
-        with mock.patch("os.walk", side_effect=AssertionError("walked an outside path")):
-            self.assertTrue(v(wf_data(wf_task("a", files=["esc"]))))
-
-    def test_ownership_scan_unreadable_dirs_spellings_loops_and_name_cap(self):
-        repo = self.tmp / "repo"
-        (repo / "src" / "closed").mkdir(parents=True)
-        (repo / "src" / "closed" / "file").write_text("x")
-        (repo / "dst").mkdir()
-        os.link(repo / "src" / "closed" / "file", repo / "dst" / "hard")
-        two = lambda a, b: wf_data(wf_task("a", files=[a]), wf_task("b", files=[b]))
-        v = lambda d: wf.wfgraph.validate(d, root=str(repo))
-        os.chmod(repo / "src" / "closed", 0o111)  # searchable, not readable
-        try:
-            if os.access(repo / "src" / "closed", os.R_OK):
-                self.skipTest("running as a user that ignores permissions")
-            errs = v(two("src", "dst/hard"))
-            self.assertTrue(any("cannot be scanned in full" in e for e in errs), errs)
-        finally:
-            os.chmod(repo / "src" / "closed", 0o755)
-        (repo / "target").mkdir()
-        (repo / "src" / "link").symlink_to("../target")
-        for spelling in ("src/link/", "src/link/.", "src/./link"):
-            self.assertEqual(len(v(two("src", spelling))), 1, spelling)
-        (self.tmp / "outside").mkdir()
-        (repo / "exit").symlink_to(self.tmp / "outside")
-        (repo / "target" / "t").write_text("t")
-        (self.tmp / "outside" / "back").symlink_to(repo / "target" / "t")
-        self.assertEqual(wf.wfgraph.graph._file_ids("exit/back", str(repo)), (frozenset(), False))
-        (repo / "many").mkdir()
-        (repo / "many" / "one").write_text("1")
-        for i in range(5):
-            os.link(repo / "many" / "one", repo / "many" / f"n{i}")
-        with mock.patch.object(wf.wfgraph.graph, "MAX_WALK", 3):
-            self.assertTrue(wf.wfgraph.graph._file_ids("many", str(repo))[1])
 
     def test_many_unique_keys_do_not_take_quadratic_time(self):
         f = self.tmp / "keys.json"
@@ -2418,12 +2350,6 @@ class WorkflowValidateTests(Base):
         errs = self.errors(wf_data(wf_task("a", files=["src\\x.py"])))
         self.assertEqual(len(errs), 1)
         self.assertIn("must use / as the separator", errs[0])
-
-    def test_repo_root_is_found_from_a_subdirectory(self):
-        (self.tmp / ".git").mkdir()
-        (self.tmp / "a" / "b").mkdir(parents=True)
-        self.assertEqual(wf._repo_root((self.tmp / "a" / "b").resolve()), self.tmp.resolve())
-        self.assertEqual(wf._repo_root(Path("/")), Path("/"))
 
     def test_initial_terminal_states_must_fit_their_dependencies(self):
         both_failed = wf_data(wf_task("a", status="failed"), wf_task("b", ["a"], status="failed"))
@@ -2442,10 +2368,15 @@ class WorkflowValidateTests(Base):
                                    wf_task("b", ["a"], status="done"), wf_task("c", ["b"])))
         self.assertEqual(errs, ["task b: initial status done but dependency 'a' is failed"])
 
-    def test_bad_characters_refused_with_root_set(self):
+    def test_bad_characters_refused_through_the_cli(self):
         for bad in ("src/a\x00.py", "src/\ud800.py"):
-            errs = wf.wfgraph.validate(wf_data(wf_task("a", files=[bad])), root=str(self.tmp))
-            self.assertEqual(len(errs), 1, bad)
+            f = self.tmp / "bad.json"
+            f.write_text(json.dumps(wf_data(wf_task("a", files=[bad]))))
+            self.assertEqual(self.cli("workflow", "validate", str(f))[0], 2, bad)
+
+    def test_unknown_home_user_in_the_path_is_refused(self):
+        code, out = self.cli("workflow", "validate", "~no-such-user-aw20/x.json")
+        self.assertEqual(code, 2, out)
 
     def test_non_regular_file_and_deep_nesting_refused(self):
         fifo = self.tmp / "pipe.json"

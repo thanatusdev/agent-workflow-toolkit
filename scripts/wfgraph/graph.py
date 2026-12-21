@@ -7,8 +7,10 @@ Task fields (unknown keys are errors, so later versions can add fields safely):
   outputs [path], acceptance [str], validation [[argv, ...]] (allowlisted, no shell),
   budget {max_minutes, max_tokens}, retry {max_attempts}, status.
 Initial status can be pending, done, failed or blocked: `running` is runtime state only.
-Validation collects every problem; it never executes anything. Owned paths are compared
-case-insensitively, and with `root` also after resolving symlinks.
+Validation collects every problem; it never executes anything. Owned paths are compared by
+name only (normalized, Unicode NFC, case-insensitive; `..` and absolute paths refused). It does
+not touch the filesystem, so a symlink or hard link that makes two names one file is not seen:
+parallel tasks must each run in their own worktree and branch, and git reports real conflicts.
 """
 from __future__ import annotations
 
@@ -97,74 +99,10 @@ def _clean(s: str) -> bool:
     return all(c.isprintable() for c in s)
 
 
-def _norm(p: str, root: str | None = None) -> str:
-    """Case-folded repo-relative path; with `root`, symlinks are resolved first."""
-    raw = p
-    n = posixpath.normpath(raw).strip("/")
-    if root is not None:
-        # Resolve the raw path: `..` after a symlink means the link target's parent, so it
-        # must not be collapsed textually first.
-        real_root = os.path.realpath(root)
-        real = os.path.realpath(os.path.join(real_root, raw.lstrip("/")))
-        if real == real_root or real.startswith(real_root + os.sep):
-            n = os.path.relpath(real, real_root).replace(os.sep, "/")
-        else:
-            n = "../" + n  # resolves outside the repo: _check_task refuses it
-    return unicodedata.normalize("NFC", n).casefold()
-
-
-MAX_WALK = 20000
-
-
-def _file_ids(p: str, root: str | None) -> tuple[frozenset, bool]:
-    """Identities (device, inode) of the entries an owned path claims, and whether the scan was
-    incomplete (cap reached or an unreadable directory): the caller must refuse then, because
-    an unfinished scan could miss a shared file.
-    The entry itself counts, even a symlink (by its own inode), plus its target file, plus
-    every file and symlink under it when it is a directory. A path whose entry or target is
-    outside `root` scans nothing. Needs `root`; without it the result is empty."""
-    if root is None:
-        return frozenset(), False
-    real_root = os.path.realpath(root)
-    inside = lambda q: q == real_root or q.startswith(real_root + os.sep)
-    # `a/b/`, `a/./b` and `a/b/.` all name the entry `b`; `..` stays (it follows symlinks)
-    parts = [c for c in p.split("/") if c not in ("", ".")]
-    rel = "/".join(parts)
-    parent = os.path.realpath(os.path.join(real_root, "/".join(parts[:-1])))
-    top = os.path.realpath(os.path.join(real_root, rel))
-    if not parts or not inside(top) or not inside(parent):
-        return frozenset(), False
-    ids: set = set()
-    partial = False
-
-    def add(path: str, follow: bool) -> None:
-        st = os.stat(path) if follow else os.lstat(path)
-        if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
-            ids.add((st.st_dev, st.st_ino))
-
-    def unreadable(_exc) -> None:
-        nonlocal partial
-        partial = True
-
-    try:
-        if parts[-1] != "..":
-            add(os.path.join(parent, parts[-1]), follow=False)  # the entry, as named
-        if os.path.isdir(top):
-            visited = 0
-            for dirpath, dirs, names in os.walk(top, onerror=unreadable):  # symlinks are listed
-                for name in names + [d for d in dirs if os.path.islink(os.path.join(dirpath, d))]:
-                    try:
-                        add(os.path.join(dirpath, name), follow=False)
-                    except OSError:
-                        partial = True
-                visited += len(names) + len(dirs)
-                if visited > MAX_WALK:  # bounds the work, not just the distinct inodes
-                    return frozenset(ids), True
-        else:
-            add(top, follow=True)
-    except (OSError, ValueError):
-        pass
-    return frozenset(ids), partial
+def _norm(p: str) -> str:
+    """Comparison key for an owned path: normalized, NFC, case-folded. Names only: symlinks and
+    hard links are not resolved (see the module docstring)."""
+    return unicodedata.normalize("NFC", posixpath.normpath(p).strip("/")).casefold()
 
 
 def _overlaps(a: str, b: str) -> bool:
@@ -185,7 +123,7 @@ def planned_launches(data: dict) -> int:
     return sum(task_attempts(t) for t in tasks if isinstance(t, dict))
 
 
-def _check_task(t: dict, where: str, errors: list[str], root: str | None = None) -> None:
+def _check_task(t: dict, where: str, errors: list[str]) -> None:
     for key in sorted(set(t) - TASK_KEYS):
         errors.append(f"{where}: unknown field {key!r}")
     if not isinstance(t.get("objective"), str) or not t["objective"].strip():
@@ -211,8 +149,8 @@ def _check_task(t: dict, where: str, errors: list[str], root: str | None = None)
             if "\\" in p:
                 errors.append(f"{where}: {key} path {p!r} must use / as the separator")
                 continue
-            n = _norm(p, root)
-            if p.startswith("/") or n == ".." or n.startswith("../") or n in ("", "."):
+            n = _norm(p)
+            if p.startswith("/") or ".." in p.split("/") or n in ("", "."):
                 errors.append(f"{where}: {key} path {p!r} must be relative and inside the repo")
     if "validation" in t:
         cmds = t["validation"]
@@ -264,9 +202,8 @@ def _find_cycle(deps: dict[str, list[str]]) -> list[str] | None:
     return None
 
 
-def validate(data, max_launches: int | None = None, root: str | None = None) -> list[str]:
-    """Return every problem found (empty list = valid). `max_launches` overrides the file's;
-    `root` (the repo directory) makes the file-ownership check follow symlinks."""
+def validate(data, max_launches: int | None = None) -> list[str]:
+    """Return every problem found (empty list = valid). `max_launches` overrides the file's."""
     errors: list[str] = []
     if not isinstance(data, dict):
         return ["workflow must be a JSON object"]
@@ -308,7 +245,7 @@ def validate(data, max_launches: int | None = None, root: str | None = None) -> 
             seen.add(tid)
             if _strs(t.get("depends_on", [])):
                 deps.setdefault(tid, list(t.get("depends_on", [])))
-        _check_task(t, where, errors, root)
+        _check_task(t, where, errors)
 
     status = {t["id"]: t.get("status", "pending") for t in tasks
               if isinstance(t, dict) and isinstance(t.get("id"), str)}
@@ -332,21 +269,15 @@ def validate(data, max_launches: int | None = None, root: str | None = None) -> 
     if cycle:
         errors.append("dependency cycle: " + " -> ".join(cycle))
 
-    owners: list[tuple[str, str, str, frozenset]] = []  # (path, task id, as written, file ids)
+    owners: list[tuple[str, str, str]] = []  # (comparison key, task id, as written)
     for t in tasks:
         if isinstance(t, dict) and isinstance(t.get("id"), str) and _strs(t.get("files", [])):
-            for p in t.get("files", []):
-                if _clean(p) and "\\" not in p:
-                    ids, partial = _file_ids(p, root)
-                    if partial:
-                        errors.append(f"task {t['id']}: files path {p!r} cannot be scanned in full "
-                                      f"(over {MAX_WALK} entries or unreadable); own a narrower path")
-                    owners.append((_norm(p, root), t["id"], p, ids))
+            owners += [(_norm(p), t["id"], p) for p in t.get("files", [])
+                       if _clean(p) and "\\" not in p]
     reported: set[tuple[str, str]] = set()
-    for i, (pa, ta, wa, ia) in enumerate(owners):
-        for pb, tb, wb, ib in owners[i + 1:]:
-            same = bool(ia & ib)  # hard links to one file
-            if ta != tb and (same or _overlaps(pa, pb)) and (ta, tb) not in reported:
+    for i, (pa, ta, wa) in enumerate(owners):
+        for pb, tb, wb in owners[i + 1:]:
+            if ta != tb and _overlaps(pa, pb) and (ta, tb) not in reported:
                 reported.add((ta, tb))
                 errors.append(f"tasks {ta} and {tb} both own {wa!r}"
                               + ("" if pa == pb else f" / {wb!r}"))
