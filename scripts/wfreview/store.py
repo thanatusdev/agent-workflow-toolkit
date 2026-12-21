@@ -122,6 +122,11 @@ class Store:
             notes.append("policy changed: cached results dropped, new round limits apply")
         return state, notes
 
+    def peek(self) -> ReviewState | None:
+        """The stored state exactly as saved (no invalidation), or None if there is none."""
+        self._check_paths("use")
+        return self._parse(self._read()) if self.path.exists() else None
+
     def _parse(self, data: dict) -> ReviewState:
         """Validate stored data completely; anything malformed is refused, never repaired."""
         try:
