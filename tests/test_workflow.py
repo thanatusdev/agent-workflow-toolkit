@@ -2368,6 +2368,26 @@ class WorkflowValidateTests(Base):
         errs = self.errors(wf_data(*clash))
         self.assertEqual(len(errs), 2, errs)
 
+    def test_ownership_message_survives_an_invalid_id_and_repeats_are_cheap(self):
+        data = wf_data(wf_task("\ud800", files=["src/f.py"]), wf_task("b", files=["src/f.py"]))
+        f = self.tmp / "o.json"
+        f.write_text(json.dumps(data))
+        self.assertEqual(self.cli("workflow", "validate", str(f))[0], 2)
+        n = 3000
+        tasks = [wf_task(f"t{i}", files=[f"src/f{i}.py"]) for i in range(n)]
+        tasks.append(wf_task("z", files=["src"] * n))
+        start = time.monotonic()
+        errs = self.errors(wf_data(*tasks, max_launches=n + 1))
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual(len(errs), n)
+
+    def test_drive_check_sees_the_normalized_name_and_fold_is_renormalized(self):
+        for bad in ("./C:/outside/file.py", "./D:outside.py"):
+            self.assertEqual(len(self.errors(wf_data(wf_task("a", files=[bad])))), 1, bad)
+        two = wf_data(wf_task("a", files=["src/\ufb03\u0301.py"]),
+                      wf_task("b", files=["src/ff\u00ed.py"]))
+        self.assertEqual(len(self.errors(two)), 1)
+
     def test_backslash_in_a_path_is_refused_not_rewritten(self):
         errs = self.errors(wf_data(wf_task("a", files=["src\\x.py"])))
         self.assertEqual(len(errs), 1)

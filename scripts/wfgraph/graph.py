@@ -103,7 +103,19 @@ def _clean(s: str) -> bool:
 def _norm(p: str) -> str:
     """Comparison key for an owned path: normalized, NFC, case-folded. Names only: symlinks and
     hard links are not resolved (see the module docstring)."""
-    return unicodedata.normalize("NFC", posixpath.normpath(p).strip("/")).casefold()
+    nfc = unicodedata.normalize
+    folded = nfc("NFC", posixpath.normpath(p).strip("/")).casefold()
+    return nfc("NFC", folded)  # folding can leave the text denormalized
+
+
+def _show(s: str) -> str:
+    """An id for a message: as is when it can be printed, else its repr (a lone surrogate would
+    crash the UTF-8 output)."""
+    try:
+        s.encode("utf-8")
+    except UnicodeEncodeError:
+        return repr(s)
+    return s
 
 
 def _overlaps(a: str, b: str) -> bool:
@@ -152,7 +164,8 @@ def _check_task(t: dict, where: str, errors: list[str]) -> None:
                 continue
             n = _norm(p)
             if p.startswith("/") or ".." in p.split("/") or n in ("", ".") \
-                    or ntpath.splitdrive(p)[0]:  # C:/x and D:x are not repo-relative either
+                    or ntpath.splitdrive(p)[0] or ntpath.splitdrive(n)[0]:
+                # C:/x and D:x (also as ./C:/x) are not repo-relative either
                 errors.append(f"{where}: {key} path {p!r} must be relative and inside the repo")
     if "validation" in t:
         cmds = t["validation"]
@@ -282,6 +295,8 @@ def validate(data, max_launches: int | None = None) -> list[str]:
     below: dict[str, dict[str, str]] = {}   # directory key -> {task: a path owned under it}
     reported: set[tuple[str, str]] = set()
     for key, task, written in owners:
+        if task in exact.get(key, {}):
+            continue  # a repeated declaration adds nothing (and must not cost a rescan)
         parts = key.split("/")
         ancestors = ["/".join(parts[:n]) for n in range(1, len(parts))]
         hits = [(t, w, key) for t, w in exact.get(key, {}).items()]
@@ -292,7 +307,7 @@ def validate(data, max_launches: int | None = None) -> list[str]:
             if other != task and (other, task) not in reported:
                 reported.add((other, task))
                 same = _norm(other_written) == key
-                errors.append(f"tasks {other} and {task} both own {other_written!r}"
+                errors.append(f"tasks {_show(other)} and {_show(task)} both own {other_written!r}"
                               + ("" if same else f" / {written!r}"))
         exact.setdefault(key, {}).setdefault(task, written)
         for anc in ancestors:
