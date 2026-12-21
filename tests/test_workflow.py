@@ -3113,6 +3113,32 @@ class ProviderAdapterTests(Base):
         self.assertEqual(self.resume(path, "done\n", "--worktree", "name:w")[0], 0)
         self.assertEqual(len(self.launches()), 2)
 
+    def test_recovered_retry_is_checked_for_a_shared_worktree(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 2}),
+                                  wf_task("b", provider="codex")))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        code, out = self.resume(path, "failed\n", "--concurrency", "2", "--worktree", "name:w")
+        self.assertEqual(code, 2, out)
+        self.assertIn("own worktree", out)
+
+    def test_recovered_task_is_hashed_where_it_was_launched(self):
+        self.in_tmp()
+        a, b = self.tmp / "wa", self.tmp / "wb"
+        for d in (a, b):
+            subprocess.run(["git", "init", "-q", str(d)], check=True)
+        (a / "out.txt").write_text("x")
+        show = ('[ "$2" = show ] && { case "$*" in *name:wa*) d="%s";; *) d="%s";; esac; '
+                'printf \'{"result": {"worktree": {"path": "%%s"}}}\' "$d"; exit 0; }') % (a, b)
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{show}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'/bin/cat "{self.reply}"')
+        path = self.write(wf_data(wf_task("a", provider="codex", outputs=["out.txt"])))
+        self.run_apply(path, "", None, "--worktree", "name:wa")
+        self.assertEqual(self.resume(path, "done\n", "--worktree", "name:wb")[0], 0)
+        doc = json.loads(self.state_file().read_text())
+        self.assertIsNotNone(doc["tasks"]["a"]["outputs"]["out.txt"])  # read in wa, not wb
+
     def test_resume_needs_a_stored_run_and_apply(self):
         path = self.write(wf_data(wf_task("a", provider="codex")))
         self.assertEqual(self.cli("workflow", "run", path, "--resume")[0], 2)

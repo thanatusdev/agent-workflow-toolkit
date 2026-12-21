@@ -3413,12 +3413,16 @@ def _workflow_target(data: dict, args, env: dict) -> Path | None:
     return next(iter(roots.values()), None)
 
 
-def _task_bases(data: dict, args, env: dict) -> dict:
+def _task_bases(data: dict, args, env: dict, stored: dict | None = None) -> dict:
     """tid -> the checkout a task works in (its worktree selector, resolved by Orca), for hashing
-    the files it declares. A selector Orca cannot resolve is left out: the runner's directory."""
+    the files it declares. A task already launched keeps the selector it was launched with, even
+    if --worktree changed since. A selector Orca cannot resolve is left out: the runner's
+    directory."""
     out, seen = {}, {}
     for t in data["tasks"]:
         sel = args.worktree or f"name:{worktree_name(t['id'])}"
+        if stored:
+            sel = ((stored["tasks"].get(t["id"]) or {}).get("launch") or {}).get("selector") or sel
         if sel not in seen:
             seen[sel] = _selector_repo(sel, env)
         if seen[sel]:
@@ -3464,7 +3468,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                       "no process can receive: "
                       + ", ".join(bad) + "; nothing was launched")
     shared = [_visible(f"{a} and {b} ({selector[a]})")
-              for a, b in (_concurrent_pairs(data, launchable, selector)
+              for a, b in (_concurrent_pairs(data, launchable | (set(recover or {}) & set(launches)), selector)
                            if args.concurrency > 1 else [])]
     if shared:
         raise Refused("tasks that can run at the same time would share one worktree: "
@@ -3731,7 +3735,7 @@ def cmd_run(args, env: dict, home: Path) -> int:
                     return _run_real(data, args, env, home, store)
                 if stored is None:
                     raise Refused(f"nothing to resume: no run state for {_plain(args.file)}")
-                bases = _task_bases(data, args, env)
+                bases = _task_bases(data, args, env, stored)
                 status, recover = wfgraph.runstore.reconcile(stored, data, Path.cwd(), bases)
                 seeded = dict(data, tasks=[dict(t, status=status[t["id"]]) for t in data["tasks"]])
                 return _run_real(seeded, args, env, home, store, stored, recover, bases)
