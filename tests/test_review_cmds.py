@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import sys
 import unittest
@@ -253,7 +254,7 @@ class ReviewFixTests(ReviewCmdBase):
 class ReviewFixTests2(ReviewCmdBase):
     def test_a_check_that_moves_head_is_refused(self):
         exe = self.bin / "check-commit"
-        exe.write_text(f"#!/bin/sh\n{shutil.which('git')} -C {self.root} -c user.name=t -c user.email=t@e.invalid "
+        exe.write_text(f"#!/bin/sh\n{shlex.quote(shutil.which('git'))} -C {shlex.quote(str(self.root))} -c user.name=t -c user.email=t@e.invalid "
                        "commit -q --allow-empty -m moved\n")
         exe.chmod(0o755)
         code, out = self.cli("review", "42", "codex", "--base", self.base, "--check",

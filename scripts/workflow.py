@@ -1956,7 +1956,7 @@ def _review_store(args, home: Path, env: dict):
         raise Refused(str(exc))
 
 
-def _run_checks(commands: list[str], top: Path, env: dict) -> list[tuple]:
+def _run_checks(commands: list[str], top: Path, env: dict, head: str) -> list[tuple]:
     """Run each deterministic check (no shell) in the repo; (command, ok, output tail)."""
     out = []
     for cmd in commands:
@@ -1973,6 +1973,7 @@ def _run_checks(commands: list[str], top: Path, env: dict) -> list[tuple]:
         except (OSError, subprocess.TimeoutExpired) as exc:
             ok, tail = False, f"{type(exc).__name__}: {exc}"
         out.append((cmd, ok, tail))
+        _head_unchanged(top, head)  # each check must vouch for the same commit
     return out
 
 
@@ -2027,7 +2028,7 @@ def _gate(args, home: Path, env: dict) -> tuple:
         for c in args.check:
             print(f"dry run: would run check {c}")
     else:
-        results = _run_checks(args.check, top, env)
+        results = _run_checks(args.check, top, env, head)
         for cmd, ok, tail in results:
             print(f"check {'passed' if ok else 'FAILED'}: {cmd}")
             if not ok and tail:
