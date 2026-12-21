@@ -2336,19 +2336,44 @@ class WorkflowValidateTests(Base):
             self.assertEqual(len(self.errors(wf_data(wf_task("a"), version=bad))), 1, bad)
 
     def test_ownership_resolves_dotdot_after_symlink_and_hard_links_and_unicode(self):
-        (self.tmp / "sub" / "inner").mkdir(parents=True)
-        (self.tmp / "alias").symlink_to(self.tmp / "sub" / "inner")
-        (self.tmp / "sub" / "file").write_text("x")
+        repo = self.tmp / "repo"
+        (repo / "sub" / "inner").mkdir(parents=True)
+        (repo / "alias").symlink_to(repo / "sub" / "inner")
+        (repo / "sub" / "file").write_text("x")
         two = lambda a, b: wf_data(wf_task("a", files=[a]), wf_task("b", files=[b]))
-        v = lambda d: wf.wfgraph.validate(d, root=str(self.tmp))
+        v = lambda d: wf.wfgraph.validate(d, root=str(repo))
         self.assertEqual(len(v(two("alias/../file", "sub/file"))), 1)
-        (self.tmp / "outer").mkdir()
-        (self.tmp.parent / "outside-target").mkdir(exist_ok=True)
-        (self.tmp / "esc").symlink_to(self.tmp.parent / "outside-target")
+        (self.tmp / "outside").mkdir()
+        (repo / "esc").symlink_to(self.tmp / "outside")
         self.assertTrue(v(wf_data(wf_task("a", files=["esc/../file"]))))
-        os.link(self.tmp / "sub" / "file", self.tmp / "hard")
-        self.assertEqual(len(v(two("hard", "sub/file"))), 1)
+        (repo / "dst").mkdir()
+        os.link(repo / "sub" / "file", repo / "dst" / "link")
+        self.assertEqual(len(v(two("dst/link", "sub/file"))), 1)
+        self.assertEqual(len(v(two("dst/link", "sub"))), 1)  # a directory owns the files in it
         self.assertEqual(len(self.errors(two("caf\u00e9.py", "cafe\u0301.py"))), 1)
+
+    def test_backslash_in_a_path_is_refused_not_rewritten(self):
+        errs = self.errors(wf_data(wf_task("a", files=["src\\x.py"])))
+        self.assertEqual(len(errs), 1)
+        self.assertIn("must use / as the separator", errs[0])
+
+    def test_repo_root_is_found_from_a_subdirectory(self):
+        (self.tmp / ".git").mkdir()
+        (self.tmp / "a" / "b").mkdir(parents=True)
+        self.assertEqual(wf._repo_root((self.tmp / "a" / "b").resolve()), self.tmp.resolve())
+        self.assertEqual(wf._repo_root(Path("/")), Path("/"))
+
+    def test_initial_terminal_states_must_fit_their_dependencies(self):
+        both_failed = wf_data(wf_task("a", status="failed"), wf_task("b", ["a"], status="failed"))
+        self.assertEqual(self.errors(both_failed),
+                         ["task b: initial status failed but dependency 'a' is failed"])
+        self.assertEqual(self.errors(wf_data(wf_task("a", status="blocked"))),
+                         ["task a: initial status blocked needs a failed or blocked dependency"])
+        lonely = wf_data(wf_task("a"), wf_task("b", ["a"], status="blocked"))
+        self.assertEqual(self.errors(lonely), ["task b: initial status blocked needs a failed "
+                                               "or blocked dependency"])
+        ok = wf_data(wf_task("a", status="failed"), wf_task("b", ["a"], status="blocked"))
+        self.assertEqual(self.errors(ok), [])
 
     def test_done_task_cannot_hide_a_failed_dependency(self):
         errs = self.errors(wf_data(wf_task("a", status="failed"),
@@ -2365,10 +2390,14 @@ class WorkflowValidateTests(Base):
         os.mkfifo(fifo)
         with self.assertRaises(wf.wfgraph.WorkflowError):
             wf.wfgraph.load(fifo)
-        deep = self.tmp / "deep.json"
-        deep.write_text('{"version": 1, "budget": ' + "[" * 100000 + "]" * 100000 + "}")
-        with self.assertRaises(wf.wfgraph.WorkflowError):
-            wf.wfgraph.load(deep)
+        for name, text in (("deep.json", '{"version": 1, "budget": ' + "[" * 100000 + "]" * 100000 + "}"),
+                           ("deep2.json", '{"version": ' + "[" * 200 + "]" * 200 + ', "tasks": []}')):
+            f = self.tmp / name
+            f.write_text(text)
+            with self.assertRaises(wf.wfgraph.WorkflowError, msg=name):
+                wf.wfgraph.load(f)
+        code, out = self.cli("workflow", "validate", str(self.tmp / "deep2.json"))
+        self.assertEqual(code, 2, out)
 
     def test_override_does_not_mask_a_bad_max_launches_field(self):
         data = wf_data(wf_task("a"), max_launches="bogus")

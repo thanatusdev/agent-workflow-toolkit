@@ -27,8 +27,12 @@ from pathlib import Path
 from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # the wfgraph package sits next to this file
+_dwb = sys.dont_write_bytecode
 sys.dont_write_bytecode = True  # importing the package must not write __pycache__ beside it
-import wfgraph  # noqa: E402
+try:
+    import wfgraph  # noqa: E402
+finally:
+    sys.dont_write_bytecode = _dwb
 
 TOOLKIT_VERSION = "1.0.0"
 TOOLKIT_ROOT = Path(__file__).resolve().parent.parent
@@ -2345,12 +2349,20 @@ def claude_settings_status(home: Path, env: dict) -> str:
 DEFAULT_CONCURRENCY = 2
 
 
+def _repo_root(start: Path) -> Path:
+    """Nearest parent holding `.git` (so ownership paths mean the same from any subdirectory)."""
+    for d in (start, *start.parents):
+        if (d / ".git").exists():
+            return d
+    return start
+
+
 def _load_workflow(args) -> dict:
     """Read and validate the workflow file; Refused (exit 2) lists every problem."""
     path = Path(args.file).expanduser()
     try:
         data = wfgraph.load(path)
-        errors = wfgraph.validate(data, args.max_launches, root=str(Path.cwd()))
+        errors = wfgraph.validate(data, args.max_launches, root=str(_repo_root(Path.cwd().resolve())))
     except wfgraph.WorkflowError as exc:
         errors = exc.errors
     if errors:

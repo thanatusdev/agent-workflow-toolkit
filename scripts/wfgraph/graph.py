@@ -29,6 +29,7 @@ EFFORTS = ("low", "medium", "high")
 # Executables a validation command may start. Matched on argv[0] exactly (no path, no shell).
 ALLOWED_COMMANDS = ("python3", "pytest", "make", "npm", "ruff", "mypy", "cargo", "go", "node")
 DEFAULT_MAX_LAUNCHES = 10
+MAX_DEPTH = 32  # the schema nests about 4 levels; deeper input is refused before it is walked
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # used with fullmatch: `$` accepts "a\n"
 TASK_KEYS = {"id", "objective", "role", "provider", "model", "effort", "depends_on", "files",
              "docs", "outputs", "acceptance", "validation", "budget", "retry", "status"}
@@ -63,7 +64,23 @@ def load(path: Path) -> dict:
         data = json.loads(text, object_pairs_hook=_no_duplicates)
     except (ValueError, RecursionError) as exc:  # RecursionError: absurdly nested arrays
         raise WorkflowError([f"{path} is not valid JSON: {exc}"])
+    depth = _depth(data)
+    if depth > MAX_DEPTH:
+        raise WorkflowError([f"{path} is nested deeper than {MAX_DEPTH} levels"])
     return data
+
+
+def _depth(value) -> int:
+    """Nesting depth of parsed JSON, counted without recursion."""
+    deepest, todo = 0, [(value, 1)]
+    while todo:
+        v, d = todo.pop()
+        if isinstance(v, dict):
+            v = list(v.values())
+        if isinstance(v, list):
+            deepest = max(deepest, d)
+            todo.extend((x, d + 1) for x in v)
+    return deepest
 
 
 def _int(v) -> bool:
@@ -81,7 +98,7 @@ def _clean(s: str) -> bool:
 
 def _norm(p: str, root: str | None = None) -> str:
     """Case-folded repo-relative path; with `root`, symlinks are resolved first."""
-    raw = p.replace("\\", "/")
+    raw = p
     n = posixpath.normpath(raw).strip("/")
     if root is not None:
         # Resolve the raw path: `..` after a symlink means the link target's parent, so it
@@ -95,15 +112,32 @@ def _norm(p: str, root: str | None = None) -> str:
     return unicodedata.normalize("NFC", n).casefold()
 
 
-def _identity(p: str, root: str | None):
-    """(device, inode) of an existing owned file, so hard links count as one owner."""
+MAX_WALK = 20000
+
+
+def _file_ids(p: str, root: str | None) -> frozenset:
+    """(device, inode) of every regular file at or under an owned path that exists, so a hard
+    link reached through another directory still counts as the same owner. Needs `root`."""
     if root is None:
-        return None
+        return frozenset()
+    top = os.path.realpath(os.path.join(os.path.realpath(root), p.lstrip("/")))
+    ids: set = set()
     try:
-        st = os.stat(os.path.join(os.path.realpath(root), p.replace("\\", "/").lstrip("/")))
+        if os.path.isdir(top):
+            for dirpath, _dirs, names in os.walk(top):  # symlinks are not followed
+                for name in names:
+                    st = os.lstat(os.path.join(dirpath, name))
+                    if stat.S_ISREG(st.st_mode):
+                        ids.add((st.st_dev, st.st_ino))
+                    if len(ids) >= MAX_WALK:
+                        return frozenset(ids)
+        else:
+            st = os.stat(top)
+            if stat.S_ISREG(st.st_mode):
+                ids.add((st.st_dev, st.st_ino))
     except (OSError, ValueError):
-        return None
-    return (st.st_dev, st.st_ino) if stat.S_ISREG(st.st_mode) else None
+        pass
+    return frozenset(ids)
 
 
 def _overlaps(a: str, b: str) -> bool:
@@ -146,6 +180,9 @@ def _check_task(t: dict, where: str, errors: list[str], root: str | None = None)
         for p in t.get(key, []) if _strs(t.get(key, [])) else []:
             if not _clean(p):
                 errors.append(f"{where}: {key} path {p!r} has control characters")
+                continue
+            if "\\" in p:
+                errors.append(f"{where}: {key} path {p!r} must use / as the separator")
                 continue
             n = _norm(p, root)
             if p.startswith("/") or n == ".." or n.startswith("../") or n in ("", "."):
@@ -249,11 +286,16 @@ def validate(data, max_launches: int | None = None, root: str | None = None) -> 
     status = {t["id"]: t.get("status", "pending") for t in tasks
               if isinstance(t, dict) and isinstance(t.get("id"), str)}
     for tid in sorted(deps):
-        if status.get(tid) == "done":
+        st = status.get(tid)
+        if st in ("done", "failed"):  # it cannot have run while a dependency is not done
             for d in deps[tid]:
                 if d in status and status[d] != "done":
-                    errors.append(f"task {tid}: initial status done but dependency {d!r} "
+                    errors.append(f"task {tid}: initial status {st} but dependency {d!r} "
                                   f"is {status[d]}")
+        elif st == "blocked" and not any(status.get(d) in ("failed", "blocked")
+                                         for d in deps[tid]):
+            errors.append(f"task {tid}: initial status blocked needs a failed or blocked "
+                          f"dependency")
         for d in deps[tid]:
             if d == tid:
                 errors.append(f"task {tid}: depends on itself")
@@ -263,14 +305,15 @@ def validate(data, max_launches: int | None = None, root: str | None = None) -> 
     if cycle:
         errors.append("dependency cycle: " + " -> ".join(cycle))
 
-    owners: list[tuple[str, str, str, object]] = []  # (path, task id, as written, file identity)
+    owners: list[tuple[str, str, str, frozenset]] = []  # (path, task id, as written, file ids)
     for t in tasks:
         if isinstance(t, dict) and isinstance(t.get("id"), str) and _strs(t.get("files", [])):
-            owners += [(_norm(p, root), t["id"], p, _identity(p, root)) for p in t.get("files", []) if _clean(p)]
+            owners += [(_norm(p, root), t["id"], p, _file_ids(p, root)) for p in t.get("files", [])
+                       if _clean(p) and "\\" not in p]
     reported: set[tuple[str, str]] = set()
     for i, (pa, ta, wa, ia) in enumerate(owners):
         for pb, tb, wb, ib in owners[i + 1:]:
-            same = ia is not None and ia == ib  # hard links to one file
+            same = bool(ia & ib)  # hard links to one file
             if ta != tb and (same or _overlaps(pa, pb)) and (ta, tb) not in reported:
                 reported.add((ta, tb))
                 errors.append(f"tasks {ta} and {tb} both own {wa!r}"
