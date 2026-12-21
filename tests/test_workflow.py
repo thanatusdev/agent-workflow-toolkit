@@ -3764,6 +3764,31 @@ class BudgetCommandTests(Base):
         self.assertEqual(self.cli("review", "22", "codex", "--worktree", "name:x", "--dry-run")[0],
                          wf.OK)
 
+    def test_a_refund_on_a_legacy_ledger_keeps_its_profile(self):
+        scope = "t@x"
+        eco = wf._budget_ctx(types.SimpleNamespace(profile="eco"), self.env, self.home)
+        bal = wf._budget_ctx(types.SimpleNamespace(profile="balanced", approve_escalation=True),
+                             self.env, self.home)
+        bal["approve"] = True
+        path = wf._scope_file(self.home, self.env, scope)
+        wf._budget_check(eco, scope, "implementer", "codex", "1", record=True)
+        led = wf._read_budget_json(path, "l")
+        for e in led["launches"]:  # a ledger from before launches carried their own profile
+            for k in ("profile", "limits", "mode"):
+                e.pop(k, None)
+        wf._write_budget_json(path, led)
+        wf._budget_check(bal, scope, "implementer", "codex", "2", record=True)
+        wf._budget_release(bal, scope, wf._read_budget_json(path, "l")["launches"][-1])
+        self.assertEqual(wf._read_budget_json(path, "l")["profile"], "eco")
+
+    def test_a_worktree_orca_finds_but_git_cannot_is_refused_on_a_real_launch(self):
+        notrepo = self.tmp / "notrepo"
+        notrepo.mkdir()
+        self.show_fake(notrepo)
+        code, out = self.cli("review", "22", "codex", "--worktree", "name:x")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("its repository cannot be found", out)
+
     def test_the_last_refund_restores_the_earlier_launchs_profile(self):
         scope = "t@x"
         bal = wf._budget_ctx(types.SimpleNamespace(profile="balanced"), self.env, self.home)

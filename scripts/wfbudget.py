@@ -153,6 +153,10 @@ def record(ledger: dict, profile: str, role: str, agent: str, now: float, task: 
     """The ledger after one more launch (a new dict)."""
     out = dict(ledger)
     out["version"] = 1
+    # launches from before each entry carried its budget take the ledger's, so a refund of this
+    # launch restores them rather than losing the profile
+    old = [dict({k: ledger[k] for k in ("profile", "limits", "mode") if k in ledger}, **e)
+           for e in ledger.get("launches", [])]
     out["profile"] = profile
     if limits is not None:
         out["limits"] = dict(limits)  # what the launch was checked against, for `usage`
@@ -161,7 +165,7 @@ def record(ledger: dict, profile: str, role: str, agent: str, now: float, task: 
     if mode:
         out["mode"] = mode  # what `limits` was derived under, for `usage`
     out["started"] = ledger.get("started") if ledger.get("launches") else now
-    out["launches"] = list(ledger.get("launches", [])) + [
+    out["launches"] = old + [
         {"role": role, "agent": agent, "task": task, "at": now,
          **({"retry": True} if retry else {}),
          # the budget this launch ran under, so a refund of a later one can put it back

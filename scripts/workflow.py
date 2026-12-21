@@ -2214,9 +2214,12 @@ def _selector_repo(selector: str | None, env: dict | None = None,
     if not target.is_dir():
         return None
     if roots is None:
-        return target if _repo_root(target) else None
+        roots = {}
     if target not in roots:
         roots[target] = _repo_root(target)
+    if not roots[target] and strict and not selector.startswith("path:"):
+        raise Refused(f"orca placed {selector} at {target}, but its repository cannot be "
+                      "found, so its budget is unknown")
     return target if roots[target] else None
 
 
@@ -2598,6 +2601,7 @@ def cmd_review(args, env: dict, home: Path) -> int:
             return rc
         gate_note = "\n" + note
         args.worktree = f"path:{git_toplevel(Path.cwd())}"
+        ctx["target"] = git_toplevel(Path.cwd())  # the prompt comes from this checkout
     return _cmd_review(args, env, gate_note, gate_head, home)
 
 

@@ -146,6 +146,22 @@ class GatedReviewTests(ReviewCmdBase):
         code, out = self.cli("review", "42", "codex", "--check", "check-ok")
         self.assertEqual(code, wf.REFUSED)
 
+    def test_a_gated_review_from_a_linked_checkout_uses_its_prompt(self):
+        linked = self.tmp / "linked"
+        tw.git(self.root, "worktree", "add", "-q", "-b", "lk", str(linked))
+        for d, word in ((self.root, "MAINPROMPT"), (linked, "LINKEDPROMPT")):
+            (d / "docs" / "agent").mkdir(parents=True, exist_ok=True)
+            (d / "docs" / "agent" / "MULTI_AGENT.md").write_text(
+                "**Reviewer**\n```\n%s <ID>\n```\n" % word)
+        cwd = os.getcwd()
+        os.chdir(linked)
+        self.addCleanup(os.chdir, cwd)
+        code, out = self.cli("review", "42", "codex", "--base", self.base,
+                             "--check", "check-ok")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("LINKEDPROMPT", self.prompt())
+        self.assertNotIn("MAINPROMPT", self.prompt())
+
     def test_with_state_the_launch_note_is_added(self):
         self.assertEqual(self.record("--scope", "crit", "--apply", findings=[FINDING])[0],
                          wf.CHANGES)
