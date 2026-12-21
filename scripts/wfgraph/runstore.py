@@ -199,8 +199,8 @@ def fingerprints(data: dict, base: Path, bases: dict | None = None) -> dict[str,
             if any(d not in out for d in deps):
                 later.append(tid)
                 continue
-            outputs = {p: _hash_file(root / p) for p in tasks[tid].get("outputs", [])}
             root = Path((bases or {}).get(tid) or base)
+            outputs = {p: _hash_file(root / p) for p in tasks[tid].get("outputs", [])}
             docs = {p: _hash_file(root / p) for p in tasks[tid].get("docs", [])}
             body = {"task": {k: v for k, v in tasks[tid].items() if k != "status"}, "docs": docs,
                     "deps": {d: [out[d]["inputs"], out[d]["outputs"]] for d in sorted(deps)}}
