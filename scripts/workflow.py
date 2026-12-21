@@ -2308,12 +2308,18 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
     args, extra = ap.parse_known_args(argv)
     if extra:
         # Python before 3.12 fills the optional positionals with nothing before an option, so
-        # words after it are left over; re-read `start` with its own intermixed parser
-        cut = [i for i, w in enumerate(argv or sys.argv[1:]) if w == "start"]
-        if args.cmd != "start" or not cut:
+        # words after it are left over; re-read `start` with its own intermixed parser. Words
+        # after a "--" are literal request words (intermixed parsing would drop that marker).
+        raw = list(sys.argv[1:] if argv is None else argv)
+        if args.cmd != "start" or raw[0] != "start":
             ap.error("unrecognized arguments: " + " ".join(extra))
-        args = args.start_parser.parse_intermixed_args((argv or sys.argv[1:])[cut[0] + 1:],
-                                                       namespace=argparse.Namespace(cmd="start"))
+        rest = raw[1:]
+        head, tail = (rest[:rest.index("--")], rest[rest.index("--") + 1:]) \
+            if "--" in rest else (rest, [])
+        ns = args.start_parser.parse_intermixed_args(head, namespace=argparse.Namespace(cmd="start"))
+        words = ([] if ns.agent is None else [ns.agent]) + ns.request + tail
+        ns.agent, ns.request = (words[0], words[1:]) if ns.kind is None and words else (None, words)
+        args = ns
     env = dict(os.environ) if env is None else env
     home = Path(args.home).expanduser() if args.home else Path(env.get("HOME") or Path.home())
     if args.cmd == "plan-global":

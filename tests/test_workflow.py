@@ -1167,6 +1167,13 @@ class OrcaShortcutTests(Base):
             self.cli("start", "t", "", "--dry-run", "codex", "do it")
         with self.assertRaises(SystemExit):
             self.cli("start", "t", "codex", "--bogus", "x")
+        code, out = self.cli("start", "t", "codex", "--dry-run", "--", "--")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("Task t: --", out)
+        code, out = self.cli("start", "t", "codex", "--dry-run", "--", "--", "x")
+        self.assertIn("Task t: -- x", out)
+        with self.assertRaises(SystemExit):  # an option before the command is never dropped
+            wf.main(["--dry-run", "start", "t", "codex", "do it"])
 
     def test_start_kind_reports_overrides(self):
         code, out = self.cli("start", "t", "--kind", "plan", "--agent", "claude", "--model",
