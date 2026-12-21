@@ -1509,7 +1509,9 @@ class SafetyTests(unittest.TestCase):
         lines = RULES.splitlines()
         self.assertTrue(40 <= len(lines) <= 80, len(lines))
         lowered = RULES.lower()
-        for word in ("orca", "/users/", "/home/", "@", "api_key", "password"):
+        # orca appears deliberately, only in the rule that routes agent launches through it
+        self.assertEqual(lowered.count("orca"), 3)
+        for word in ("/users/", "/home/", "@", "api_key", "password"):
             self.assertNotIn(word, lowered)
 
     def test_templates_have_no_machine_paths(self):
