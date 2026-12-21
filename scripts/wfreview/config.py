@@ -17,7 +17,8 @@ MAX_BYTES = 64 * 1024
 _TOP = {"version", "rounds", "stagnation"}
 
 
-def _read(path: Path) -> dict:
+def _read(path: Path) -> dict | None:
+    """The validated file, or None when it does not exist; any other failure is a refusal."""
     try:
         # O_NONBLOCK so a named pipe cannot hang the open; only a regular file is read, and
         # never more than MAX_BYTES + 1 bytes, whatever the file grows to.
@@ -30,7 +31,7 @@ def _read(path: Path) -> dict:
             raise ReviewError(f"{path}: larger than {MAX_BYTES} bytes")
         data = json.loads(raw.decode("utf-8"))
     except FileNotFoundError:
-        return {}
+        return None
     except (OSError, ValueError, RecursionError) as exc:  # bad UTF-8, bad or too deep JSON
         raise ReviewError(f"{path}: cannot read as JSON: {exc}")
     if not isinstance(data, dict):
@@ -63,9 +64,9 @@ def load(paths: list[Path]) -> dict:
     stagnation = None
     sources: list[str] = []
     for path in paths:
-        if not path.exists():
-            continue
         data = _read(path)
+        if data is None:
+            continue
         sources.append(str(path))
         for level, lim in data.get("rounds", {}).items():
             overrides.setdefault(level, {}).update(lim)

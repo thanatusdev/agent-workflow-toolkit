@@ -347,6 +347,17 @@ class ConfigTests(ReviewCmdBase):
         self.write(self.pc(), '{"rounds": ' + "[" * 5000 + "]" * 5000 + "}")
         self.assertEqual(self.record(findings=[])[0], wf.REFUSED)
 
+    def test_inaccessible_project_config_is_refused_not_skipped(self):
+        self.write(self.gc(), {"rounds": {"complex": {"initial": 0, "followups": 0}}})
+        self.write(self.pc(), {"stagnation": 2})
+        d = self.pc().parent
+        d.chmod(0)
+        self.addCleanup(d.chmod, 0o755)
+        if os.access(self.pc(), os.R_OK):
+            self.skipTest("permissions not enforced (root)")
+        code, out = self.cli("review-gate", "42", "--base", self.base, "--complexity", "complex")
+        self.assertEqual(code, wf.REFUSED, out)
+
     def test_non_regular_config_is_refused(self):
         self.pc().parent.mkdir(parents=True)
         os.mkfifo(self.pc())
