@@ -43,7 +43,7 @@ Do it, run the AGENTS.md checks, no record. Close a named issue from the PR (`Cl
 **Planner**
 ```
 Plan task <ID>. Read AGENTS.md and the task record, <TASK>, then only the code and docs the task needs.
-Make the record complete: scope, acceptance criteria, risk, validation commands; split work too big for one session into tickets. Make no code changes.
+Make the record complete: scope, acceptance criteria (each with a command or observable check), risk, validation commands; split work too big for one session into tickets. Make no code changes.
 Flag open questions instead of guessing. Report with <REPORT>.
 ```
 
@@ -51,7 +51,8 @@ Flag open questions instead of guessing. Report with <REPORT>.
 ```
 Review task <ID>. Read the task record, <TASK>, and its latest handoff, then `git diff <base>...HEAD`.
 Apply docs/agent/REVIEW_CHECKLIST.md. Verify claims by reading code or running checks; make no edits.
-Report findings (file, line, severity, failure scenario) in <REPORT>.
+Classify each finding P0 (data loss, security, broken build), P1 (wrong behavior on a main path), P2 (edge case; blocks only if it violates a requirement or gate) or P3 (nit, never blocks).
+Give file, line, failure scenario and evidence (code read or command output); a P0-P2 without evidence is invalid. Report in <REPORT>.
 ```
 
 ## 6. Re-size

@@ -32,7 +32,7 @@ This is a manual policy. Nothing here is automated or required. One agent finish
 **Planner**
 ```
 Plan task <ID>. Read AGENTS.md and the task record, <TASK>, then only the code and docs the task needs.
-Make the record complete: scope, acceptance criteria, risk, validation commands; split work too big for one session into tickets. Make no code changes.
+Make the record complete: scope, acceptance criteria (each with a command or observable check), risk, validation commands; split work too big for one session into tickets. Make no code changes.
 Flag open questions instead of guessing. Report with <REPORT>.
 ```
 
@@ -41,13 +41,15 @@ Flag open questions instead of guessing. Report with <REPORT>.
 Implement task <ID> on its branch. Read AGENTS.md and the task record, <TASK>; load other context only as needed.
 Make the minimal change that meets the acceptance criteria, with tests. Run the validation commands from AGENTS.md.
 Stop and ask if blocked or if scope must grow. Report with <REPORT>.
+When fixing review findings: fix each valid blocker (P0, P1, or P2 that violates a requirement or gate); you may contest an incorrect finding with evidence; a contested blocker the reviewer maintains goes to the human, not another fix round. Report one line per finding: fixed (commit), contested (evidence) or deferred (reason).
 ```
 
 **Reviewer**
 ```
 Review task <ID>. Read the task record, <TASK>, and its latest handoff, then `git diff <base>...HEAD`.
 Apply docs/agent/REVIEW_CHECKLIST.md. Verify claims by reading code or running checks; make no edits.
-Report findings (file, line, severity, failure scenario) in <REPORT>.
+Classify each finding P0 (data loss, security, broken build), P1 (wrong behavior on a main path), P2 (edge case; blocks only if it violates a requirement or gate) or P3 (nit, never blocks).
+Give file, line, failure scenario and evidence (code read or command output); a P0-P2 without evidence is invalid. Report in <REPORT>.
 ```
 
 **Takeover**
