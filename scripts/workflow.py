@@ -1996,6 +1996,23 @@ def _review_state(args, home: Path, env: dict, top: Path):
     return store, state, notes, head
 
 
+def _decide(rev, head: str, gates_passed: bool = True):
+    """`Review.decide`, except that an approval covers only the commit that was reviewed."""
+    d = rev.decide(gates_passed=gates_passed)
+    if d.action == "approved" and rev.round > 0 and rev.last_sha != head:
+        if rev.round >= rev.policy["max_rounds"]:
+            return wfreview.Decision("blocked", "commits after the last reviewed one and no "
+                                     "review rounds left: human decision")
+        return wfreview.Decision("review", "commits after the last reviewed one: review the "
+                                 "delta")
+    return d
+
+
+def _head_unchanged(top: Path, head: str) -> None:
+    if git(top, "rev-parse", "HEAD") != head:
+        raise Refused("HEAD moved while the review was being gated; nothing launched, rerun")
+
+
 def _gate(args, home: Path, env: dict) -> tuple:
     """Run the checks and ask the state machine, in the current checkout. Returns (decision,
     exit code, note or None, head); the note is set only when a reviewer should be launched."""
@@ -2015,16 +2032,8 @@ def _gate(args, home: Path, env: dict) -> tuple:
             print(f"check {'passed' if ok else 'FAILED'}: {cmd}")
             if not ok and tail:
                 print("  " + tail.replace("\n", "\n  "))
-    rev = state.review
-    d = rev.decide(gates_passed=all(ok for _, ok, _ in results))
-    if d.action == "approved" and rev.round > 0 and rev.last_sha != head:
-        # An approval covers the commit that was reviewed, not what came after it.
-        if rev.round >= rev.policy["max_rounds"]:
-            d = wfreview.Decision("blocked", "commits after the last reviewed one and no review "
-                                  "rounds left: human decision")
-        else:
-            d = wfreview.Decision("review", "commits after the last reviewed one: review the "
-                                  "delta")
+    _head_unchanged(top, head)  # a check must not move the commit it vouches for
+    d = _decide(state.review, head, all(ok for _, ok, _ in results))
     print(f"Review decision: {d.action}: {d.reason}")
     if d.action == "review" and state.lookup(wfreview.request_key(state, head)):
         print(f"A reviewer already ran on this exact request (commit {head[:9]}); "
@@ -2054,7 +2063,8 @@ def _read_findings(path: str) -> dict:
     if isinstance(data, list):
         data = {"findings": data}
     if (not isinstance(data, dict) or not isinstance(data.get("findings"), list)
-            or set(data) - {"findings", "verdicts"}):
+            or set(data) - {"findings", "verdicts"}
+            or not isinstance(data.get("verdicts", []), list)):
         raise Refused(f"{path} must be a JSON list of findings or an object with a findings "
                       "list and optionally verdicts, and no other keys")
     return data
@@ -2109,7 +2119,7 @@ def cmd_review_record(args, env: dict, home: Path) -> int:
             print(f"{fid} dispute settled: {outcome}")
     except wfreview.ReviewError as exc:
         raise Refused(str(exc))
-    d = rev.decide()
+    d = _decide(rev, head)
     print(f"Review decision: {d.action}: {d.reason}")
     if not args.apply:
         print("\nDry run: nothing written. Rerun with --apply to record this.")
@@ -2119,8 +2129,11 @@ def cmd_review_record(args, env: dict, home: Path) -> int:
     except wfreview.ReviewError as exc:
         raise Refused(str(exc))
     old = store.path.read_bytes() if store.path.exists() else None
-    bdir = write_with_backup([{"name": "review", "path": store.path, "old": old, "new": new,
-                               "mode": 0o600}], home, env, "review-record")
+    try:
+        bdir = write_with_backup([{"name": "review", "path": store.path, "old": old, "new": new,
+                                   "mode": 0o600}], home, env, "review-record")
+    except OSError as exc:
+        raise Refused(f"cannot write the review state or its backup: {exc}")
     print(f"Saved {store.path}\nBackup id: {bdir.name}")
     return GATE_EXIT[d.action]
 
@@ -2145,7 +2158,9 @@ def cmd_review(args, env: dict, home: Path) -> int:
             raise Refused("a gated review runs in the current worktree; omit --worktree")
         d, rc, note, gate_head = _gate(args, home, env)
         if note is None:
-            print("No reviewer launched.")
+            print("No reviewer launched." + (f" The decision is for the local commit "
+                  f"{gate_head[:9]}; the pull request was not consulted." if args.after_ci
+                  else ""))
             return rc
         gate_note = "\n" + note
         args.worktree = f"path:{git_toplevel(Path.cwd())}"
@@ -2156,6 +2171,8 @@ def _cmd_review(args, env: dict, gate_note: str, gate_head: str | None) -> int:
     if not args.after_ci:
         if args.pr or args.require:
             raise Refused("--pr and --require only apply with --after-ci")
+        if gate_head:
+            _head_unchanged(Path(git_toplevel(Path.cwd()) or "."), gate_head)
         return _relaunch(args, env, "reviewer", REVIEW_NOTE + gate_note)
     if not args.pr:
         raise Refused("--after-ci needs --pr REF (owner/repo#N, the pull request URL or its number)")
@@ -2170,6 +2187,8 @@ def _cmd_review(args, env: dict, gate_note: str, gate_head: str | None) -> int:
         if gate_head and sha != gate_head:
             raise Refused(f"the pull request head {sha[:9]} is not the commit the review gate "
                           f"checked ({gate_head[:9]}); check out the PR head and rerun")
+    if gate_head:
+        _head_unchanged(Path(git_toplevel(Path.cwd()) or "."), gate_head)
     note = (REVIEW_NOTE + f"\nCI passed on commit {sha}. Review that commit: check it out and "
             "confirm `git rev-parse HEAD` equals it before reading the diff." + gate_note)
     return _relaunch(args, env, "reviewer", note)

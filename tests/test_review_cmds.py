@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import unittest
 from pathlib import Path
@@ -247,6 +248,46 @@ class ReviewFixTests(ReviewCmdBase):
         backups = list((Path(self.env["AGENT_WORKFLOW_STATE_DIR"]) / "backups").iterdir())
         self.assertTrue(backups)
         self.assertEqual(oct(self.state_file().stat().st_mode & 0o777), "0o600")
+
+
+class ReviewFixTests2(ReviewCmdBase):
+    def test_a_check_that_moves_head_is_refused(self):
+        exe = self.bin / "check-commit"
+        exe.write_text(f"#!/bin/sh\n{shutil.which('git')} -C {self.root} -c user.name=t -c user.email=t@e.invalid "
+                       "commit -q --allow-empty -m moved\n")
+        exe.chmod(0o755)
+        code, out = self.cli("review", "42", "codex", "--base", self.base, "--check",
+                             "check-commit")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("HEAD moved", out)
+        self.assertFalse(self.log.exists())
+
+    def test_recording_an_old_commit_is_not_an_approval(self):
+        old = wf.git(self.root, "rev-parse", "HEAD")
+        self.commit("newer")
+        code, out = self.record("--sha", old, findings=[])
+        self.assertIn("Review decision: review", out)
+        self.assertEqual(code, wf.OK)
+
+    def test_approved_with_after_ci_says_the_pr_was_not_consulted(self):
+        self.record("--apply", findings=[])
+        code, out = self.cli("review", "42", "codex", "--after-ci", "--pr", "7")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("pull request was not consulted", out)
+
+    def test_malformed_verdicts_refused(self):
+        for doc in ({"findings": [], "verdicts": 42}, {"findings": [], "verdicts": False}):
+            self.findings.write_text(json.dumps(doc))
+            code, out = self.cli("review-record", "42", "--base", self.base,
+                                 "--findings", str(self.findings))
+            self.assertEqual(code, wf.REFUSED, doc)
+
+    def test_unwritable_backup_dir_is_a_refusal(self):
+        state = Path(self.env["AGENT_WORKFLOW_STATE_DIR"])
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "backups").write_text("a file, not a directory")
+        code, out = self.record("--apply", findings=[FINDING])
+        self.assertEqual(code, wf.REFUSED, out)
 
 
 if __name__ == "__main__":
