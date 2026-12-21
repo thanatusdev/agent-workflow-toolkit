@@ -122,6 +122,11 @@ class Store:
             notes.append("policy changed: cached results dropped, new round limits apply")
         return state, notes
 
+    def peek(self) -> ReviewState | None:
+        """The stored state exactly as saved (no invalidation), or None if there is none."""
+        self._check_paths("use")
+        return self._parse(self._read()) if self.path.exists() else None
+
     def _parse(self, data: dict) -> ReviewState:
         """Validate stored data completely; anything malformed is refused, never repaired."""
         try:
@@ -156,12 +161,18 @@ class Store:
             raise ReviewError(f"{self.path} belongs to task {data.get('task')!r}")
         return data
 
-    def save(self, state: ReviewState) -> None:
+    def prepare(self, state: ReviewState) -> bytes:
+        """Every check `save` makes, returning the bytes to write (for a caller that writes
+        with its own backup)."""
         if state.task != self.key:
             raise ReviewError(f"state is for task {state.task!r}, store is for {self.key!r}")
         self._check_paths("write through")
         if self.path.exists():
             self._parse(self._read())  # never overwrite a newer, damaged or foreign file
-        self.dir.mkdir(parents=True, exist_ok=True)
         # Insertion order is kept (no sort_keys): the cache is ordered oldest to newest.
-        _atomic_write(self.path, (json.dumps(state.to_dict(), indent=2) + "\n").encode())
+        return (json.dumps(state.to_dict(), indent=2) + "\n").encode()
+
+    def save(self, state: ReviewState) -> None:
+        data = self.prepare(state)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        _atomic_write(self.path, data)
