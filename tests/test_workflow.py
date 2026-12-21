@@ -2418,6 +2418,31 @@ class WorkflowValidateTests(Base):
         self.assertEqual(code, 2)
         self.assertEqual(len(out.strip().splitlines()), 1, out)
 
+    def test_overlong_or_deep_owned_paths_are_refused_before_ownership_runs(self):
+        for bad in ("a/" * 4000 + "f.py", "x" * 5000):
+            errs = self.errors(wf_data(wf_task("a", files=[bad]), wf_task("b", files=[bad])))
+            self.assertEqual(len(errs), 2, errs)
+            self.assertTrue(all("path is longer" in e for e in errs), errs)
+
+    def test_filename_with_a_newline_does_not_forge_output_lines(self):
+        f = self.tmp / "w\nforged.json"
+        f.write_text(json.dumps(wf_data(wf_task("a"))))
+        code, out = self.cli("workflow", "validate", str(f))
+        self.assertEqual((code, len(out.strip().splitlines())), (0, 1), out)
+        f.write_text("{")
+        code, out = self.cli("workflow", "validate", str(f))
+        self.assertEqual(code, 2)
+        self.assertFalse(any(l.startswith("forged") for l in out.splitlines()), out)
+
+    def test_callers_stdout_error_policy_is_kept(self):
+        d = self.tmp / "caf\u00e9"
+        d.mkdir()
+        out = subprocess.run([sys.executable, str(WORKFLOW_PATH), "check-project", str(d)],
+                             capture_output=True, text=True,
+                             env={**os.environ, "PYTHONIOENCODING": "ascii:ignore"})
+        self.assertIn("caf", out.stdout)
+        self.assertNotIn("\\xe9", out.stdout)
+
     def test_backslash_in_a_path_is_refused_not_rewritten(self):
         errs = self.errors(wf_data(wf_task("a", files=["src\\x.py"])))
         self.assertEqual(len(errs), 1)

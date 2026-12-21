@@ -2349,6 +2349,12 @@ def claude_settings_status(home: Path, env: dict) -> str:
 DEFAULT_CONCURRENCY = 2
 
 
+def _plain(s) -> str:
+    """A name for a message: as is when printable, else its repr (no forged output lines)."""
+    s = str(s)
+    return s if s.isprintable() else repr(s)
+
+
 def _load_workflow(args) -> dict:
     """Read and validate the workflow file; Refused (exit 2) lists every problem."""
     try:
@@ -2361,13 +2367,13 @@ def _load_workflow(args) -> dict:
     except wfgraph.WorkflowError as exc:
         errors = exc.errors
     if errors:
-        raise Refused(f"{path} is not a valid workflow:\n" + "\n".join(f"  - {e}" for e in errors))
+        raise Refused(f"{_plain(path)} is not a valid workflow:\n" + "\n".join(f"  - {e}" for e in errors))
     return data
 
 
 def cmd_validate(args, env: dict, home: Path) -> int:
     data = _load_workflow(args)
-    print(f"{args.file}: valid ({len(data['tasks'])} tasks, "
+    print(f"{_plain(args.file)}: valid ({len(data['tasks'])} tasks, "
           f"{wfgraph.planned_launches(data)} planned launches)")
     return OK
 
@@ -2562,7 +2568,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None, env: dict | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure"):  # a name the terminal cannot encode must not crash
+    if hasattr(sys.stdout, "reconfigure") and getattr(sys.stdout, "errors", "") == "strict":
+        # a name the terminal cannot encode must not crash (a caller's own policy is kept)
         sys.stdout.reconfigure(errors="backslashreplace")
     ap = build_parser()
     args, extra = ap.parse_known_args(argv)

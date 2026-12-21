@@ -32,6 +32,7 @@ EFFORTS = ("low", "medium", "high")
 # Executables a validation command may start. Matched on argv[0] exactly (no path, no shell).
 ALLOWED_COMMANDS = ("python3", "pytest", "make", "npm", "ruff", "mypy", "cargo", "go", "node")
 DEFAULT_MAX_LAUNCHES = 10
+MAX_PATH_CHARS, MAX_PATH_PARTS = 1024, 64  # bounds the ancestor keys ownership builds
 MAX_DEPTH = 32  # the schema nests about 4 levels; deeper input is refused before it is walked
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # used with fullmatch: `$` accepts "a\n"
 TASK_KEYS = {"id", "objective", "role", "provider", "model", "effort", "depends_on", "files",
@@ -60,17 +61,17 @@ def _no_duplicates(pairs: list) -> dict:
 def load(path: Path) -> dict:
     try:
         if not stat.S_ISREG(os.stat(path).st_mode):  # a named pipe would block forever
-            raise WorkflowError([f"cannot read {path}: not a regular file"])
+            raise WorkflowError([f"cannot read {_show(str(path))}: not a regular file"])
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
-        raise WorkflowError([f"cannot read {path}: {exc}"])
+        raise WorkflowError([f"cannot read {_show(str(path))}: {exc}"])
     try:
         data = json.loads(text, object_pairs_hook=_no_duplicates)
     except (ValueError, RecursionError) as exc:  # RecursionError: absurdly nested arrays
-        raise WorkflowError([f"{path} is not valid JSON: {exc}"])
+        raise WorkflowError([f"{_show(str(path))} is not valid JSON: {exc}"])
     depth = _depth(data)
     if depth > MAX_DEPTH:
-        raise WorkflowError([f"{path} is nested deeper than {MAX_DEPTH} levels"])
+        raise WorkflowError([f"{_show(str(path))} is nested deeper than {MAX_DEPTH} levels"])
     return data
 
 
@@ -157,6 +158,10 @@ def _check_task(t: dict, where: str, errors: list[str]) -> None:
                 continue
             if "\\" in p:
                 errors.append(f"{where}: {key} path {p!r} must use / as the separator")
+                continue
+            if len(p) > MAX_PATH_CHARS or p.count("/") >= MAX_PATH_PARTS:
+                errors.append(f"{where}: {key} path is longer than {MAX_PATH_CHARS} characters "
+                              f"or has {MAX_PATH_PARTS} or more parts")
                 continue
             n = _norm(p)
             if p.startswith("/") or ".." in p.split("/") or n in ("", ".") \
@@ -284,7 +289,8 @@ def validate(data, max_launches: int | None = None) -> list[str]:
     for t in tasks:
         if isinstance(t, dict) and isinstance(t.get("id"), str) and _strs(t.get("files", [])):
             owners += [(_norm(p), t["id"], p) for p in t.get("files", [])
-                       if _clean(p) and "\\" not in p]
+                       if _clean(p) and "\\" not in p and len(p) <= MAX_PATH_CHARS
+                       and p.count("/") < MAX_PATH_PARTS]
     # Linear in paths x depth (not paths squared): remember, per path and per ancestor
     # directory, which earlier task owns something there.
     exact: dict[str, dict[str, str]] = {}   # key -> {task: path as written}
