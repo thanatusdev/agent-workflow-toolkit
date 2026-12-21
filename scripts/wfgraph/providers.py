@@ -104,13 +104,13 @@ def parse_launch(stdout: str) -> dict:
         raise LaunchError("orca JSON is not an object", ambiguous=True)
     if doc.get("ok") is not True:
         detail = error_detail(doc)
-        # only an explicit `ok: false` is a clear refusal; a reply without `ok` is unknown
-        raise LaunchError("orca reported failure" + detail,
-                          ambiguous="operationId" in detail or doc.get("ok") is not False)
+        raise LaunchError("orca reported failure" + detail, ambiguous=not clear_refusal(doc))
     result = doc.get("result")
     if not isinstance(result, dict):
         raise LaunchError("orca JSON has no result object", ambiguous=True)
     outcome = result.get("outcome")
+    if not isinstance(outcome, dict):  # a launch always reports how it started
+        raise LaunchError("orca result has no launch outcome", ambiguous=True)
     session = outcome.get("sessionId") if isinstance(outcome, dict) else None
     if not (isinstance(session, str) and session):
         session = _find(result, "orca_session_id")
@@ -142,6 +142,24 @@ def _kind(result: dict):
     outcome = result.get("outcome")
     k = outcome.get("kind") if isinstance(outcome, dict) else None
     return k if isinstance(k, str) else None
+
+
+def clear_refusal(doc) -> bool:
+    """True only for a reply that says nothing started: an explicit `ok: false`, with no
+    operation id and no `launchOutcome: unknown` (Orca's marker for a launch it cannot vouch
+    for). Everything else, including a reply with no `ok`, may hide a running agent."""
+    if not isinstance(doc, dict) or doc.get("ok") is not False:
+        return False
+    if _find(doc, "operationId"):
+        return False
+    return not _has_value(doc, "launchOutcome", "unknown")
+
+
+def _has_value(node, key: str, value, depth: int = 0) -> bool:
+    if depth > 4 or not isinstance(node, dict):
+        return False
+    return node.get(key) == value or any(_has_value(c, key, value, depth + 1)
+                                         for c in node.values())
 
 
 def error_detail(doc) -> str:

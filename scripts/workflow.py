@@ -2472,7 +2472,9 @@ def _launch_task(launch: dict, env: dict) -> dict:
     if done.returncode != 0:
         unreadable = False
         try:
-            detail = P.error_detail(P.load_json(out))
+            doc = P.load_json(out)
+            detail = P.error_detail(doc)
+            unreadable = not P.clear_refusal(doc)
         except ValueError:
             detail = ""
             unreadable = bool(out.strip())  # a reply was started but cannot be read
@@ -2480,7 +2482,7 @@ def _launch_task(launch: dict, env: dict) -> dict:
             tail = " ".join(done.stderr.decode("utf-8", errors="replace").split())[:200]
             detail = f": {tail}" if tail else ""
         raise P.LaunchError(f"orca exited with status {done.returncode}{detail}",
-                            ambiguous="operationId" in detail or unreadable)
+                            ambiguous=unreadable)
     return P.parse_launch(out)
 
 
@@ -2497,9 +2499,11 @@ def _orca_installed(env: dict, selector: str | None = None) -> set | None:
         if done.returncode != 0:
             return None
         doc = wfgraph.providers.load_json(done.stdout.decode("utf-8"))
-        if doc.get("ok") is not True:
+        if not isinstance(doc, dict) or doc.get("ok") is not True:
             return None
         agents = doc["result"]["agents"]
+        if not isinstance(agents, list) or not all(isinstance(a, dict) for a in agents):
+            return None
         return {a["id"] for a in agents}
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
         return None
@@ -2536,19 +2540,22 @@ def _concurrent_pairs(data: dict, launchable: set, selector: dict) -> list[tuple
 
 def _ask_completion(tid: str, ref: str | None, unsure: bool = False) -> bool | None:
     """The manual completion signal: a line 'done' or 'failed' on stdin. None at end of input.
-    After an unknown launch result the success word is 'recovered': a person must have found
-    the agent and seen it finish, so a stray 'done' cannot count a lost launch as success."""
+    After an unknown launch only 'failed' is accepted: nothing proves an agent exists, so it
+    can never count as success. If it did run and finish, mark the task done in the graph
+    file and rerun."""
     where = f" (reference {ref}; chats: `orca agent show {ref}`)" if ref else ""
     what = "may have started" if unsure else "launched"
-    yes = "recovered" if unsure else "done"
+    words = ("failed",) if unsure else ("done", "failed")
     while True:
-        print(f"{tid} {what}{where}. Type '{yes}' or 'failed' when it finishes"
-              + (" (find it with `orca agent list` first):" if unsure else ":"), flush=True)
+        print(f"{tid} {what}{where}. " + (
+            "Check `orca agent list`, then type 'failed' to stop it blocking others (if the "
+            "agent finished, mark the task done in the graph file and rerun):" if unsure else
+            "Type 'done' or 'failed' when it finishes:"), flush=True)
         line = sys.stdin.readline()
         if not line:
             return None
-        if line.strip().lower() in (yes, "failed"):
-            return line.strip().lower() == yes
+        if line.strip().lower() in words:
+            return line.strip().lower() == "done"
 
 
 def _run_real(data: dict, args, env: dict) -> int:

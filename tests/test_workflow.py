@@ -2753,7 +2753,7 @@ class ProviderAdapterTests(Base):
         self.assertIn("launch failed: orca exited with status 3", out)
 
     def test_missing_session_id_still_launches_and_falls_back_to_manual(self):
-        self.reply.write_text('{"ok": true, "result": {}}')
+        self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "chat"}}}')
         code, out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "done\n")
         self.assertEqual(code, 0, out)
         self.assertIn("a launched. Type 'done'", out)
@@ -2779,7 +2779,7 @@ class ProviderAdapterTests(Base):
         self.assertEqual(set(P.capabilities("gemini", True, True).values()) - {"unavailable"},
                          {"supported", "manual"})
         self.assertEqual(P.capabilities("gemini", True, True)["effort"], "manual")
-        self.assertEqual(P.parse_launch('{"ok": true, "result": {"agent": {"orca_session_id": "x"}}}')
+        self.assertEqual(P.parse_launch('{"ok": true, "result": {"outcome": {}, "agent": {"orca_session_id": "x"}}}')
                          ["session_id"], "x")
         with self.assertRaises(ValueError):
             P.capabilities("nope", True, True)
@@ -2987,4 +2987,38 @@ class ProviderAdapterTests(Base):
         code, out = self.run_apply(path, "done\ndone\n")  # 'done' is not accepted for a lost launch
         self.assertEqual(code, 1, out)
         self.assertEqual(len(self.launches()), 1)
-        self.assertIn("Type 'recovered' or 'failed'", out)
+        self.assertIn("type 'failed'", out)
+
+    # --- regression tests for the fifth Codex review
+
+    def _slot_kept(self, body):
+        self.log.unlink(missing_ok=True)
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'printf "LAUNCH x\\n" >> "{self.log}"\n{body}')
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        out = self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:shared")[1]
+        self.assertEqual(len(self.launches()), 1, out)
+        self.assertIn("a: launch result unknown", out)
+
+    def test_launch_outcome_unknown_and_nonzero_json_without_ok_keep_the_slot(self):
+        self._slot_kept('printf \'{"ok": false, "error": {"code": "agent_session_operation_unknown", '
+                        '"data": {"launchOutcome": "unknown"}}}\'; exit 1')
+        self._slot_kept("printf '{\"result\": {}}'; exit 1")
+
+    def test_empty_success_result_is_an_unknown_launch(self):
+        self._slot_kept("printf '{\"ok\": true, \"result\": {}}'")
+
+    def test_unknown_launch_accepts_only_failed(self):
+        self.reply.write_text("not json")
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
+        code, out = self.run_apply(path, "recovered\ndone\nfailed\n")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(len(self.launches()), 1)
+        self.assertNotIn("run: 2 done", out)
+
+    def test_malformed_installed_replies_are_unreadable_not_crashes(self):
+        for bad in ("[]", '{"ok":true,"result":{"agents":{}}}', '{"ok":true,"result":{"agents":[1]}}'):
+            self.installed.write_text(bad)
+            code, out = self.cli("doctor")
+            self.assertEqual(code, 0, bad)
+            self.assertIn("`orca agent installed` failed", out)
