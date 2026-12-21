@@ -25,7 +25,7 @@ Do it, run the AGENTS.md checks, no record. Close a named issue from the PR (`Cl
 ## 4. Normal
 1. **Record.** GitHub: use the named issue, or draft one (Objective, Scope in/out, `- [ ]` Acceptance criteria ending in the AGENTS.md validation commands, Context to load; behavior and interfaces, not paths) and publish once the user agrees; read it with `gh issue view <n> --comments`. Local: take the ID from the request or branch, else propose a slug and ask (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`).
 2. **Existing work.** If a `## Handoff` comment or `docs/agent/tasks/<ID>/` exists, take over with the task-handoff skill. Else (local) copy the `TASK.md`/`HANDOFF.md` templates into `docs/agent/tasks/<ID>/`, filling `{{...}}` (`{{BASE}}` is the current HEAD, `{{DATE}}` is `YYYY-MM-DD`).
-3. **Branch.** One branch per task (`issue/<n>` on GitHub). On the default branch, ask before creating a branch or worktree.
+3. **Branch.** One task per branch (`issue/<n>` on GitHub). On the default branch, ask before creating a branch or worktree.
 4. **Claim and fill.** GitHub: `gh issue edit <n> --add-assignee @me`. Local: in `TASK.md` set Status `in progress`, Owner (agent and model), Risk, scope, criteria, validation, context; resolve each `TODO(agent-workflow)`, listing leftovers as open questions.
 5. Show the user the objective, scope and criteria; implement, ticking criteria off and updating scope.
 6. Before stopping, write the handoff (task-handoff).
