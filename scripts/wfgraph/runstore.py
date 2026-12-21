@@ -2,7 +2,8 @@
 
 Standard library only. The caller passes the atomic writer (workflow.atomic_write), so this
 module stays free of imports from scripts/workflow.py. Layout: <root>/<run id>/state.json and
-<root>/<run id>/run.lock. The lock is an flock held for the life of the process, so a crash
+<root>/<run id>/run.lock, plus <root>/.identity/<device>-<inode>.lock for the workflow file
+itself. The lock is an flock held for the life of the process, so a crash
 frees it; without fcntl a lock file created exclusively is used (remove it by hand after a
 crash).
 """
@@ -27,29 +28,9 @@ class RunStoreError(Exception):
     """The run state cannot be read, is of another version, or the run is locked."""
 
 
-def _true_case(path: Path) -> Path:
-    """The path with each component spelled as the directory stores it, so `FLOW.JSON` and
-    `flow.json` on a case-insensitive filesystem give one run id. A name with no other match
-    (case-sensitive filesystem, or a missing file) is kept as written."""
-    out = Path(path.anchor)
-    for part in path.parts[1:]:
-        found = part
-        try:
-            if not (out / part).is_symlink():
-                for name in os.listdir(out):
-                    if name != part and name.casefold() == part.casefold() \
-                            and os.path.samefile(out / name, out / part):
-                        found = name
-                        break
-        except OSError:
-            pass
-        out = out / found
-    return out
-
-
 def run_id(workflow_path: Path) -> str:
     """A stable id for a workflow file: its stem plus a hash of its resolved path."""
-    resolved = str(_true_case(Path(workflow_path).expanduser().resolve()))
+    resolved = str(Path(workflow_path).expanduser().resolve())
     stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in Path(resolved).stem)[:30]
     return f"{stem}-{hashlib.sha256(resolved.encode()).hexdigest()[:8]}"
 
@@ -58,8 +39,57 @@ def workflow_digest(data: dict) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
+def file_identity(path: Path) -> str | None:
+    """`<device>-<inode>` of an existing file: the same for every name that reaches it."""
+    try:
+        st = os.stat(Path(path).expanduser())
+    except OSError:
+        return None
+    return f"{st.st_dev}-{st.st_ino}"
+
+
+@contextlib.contextmanager
+def _exclusive(lock_path: Path):
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise RunStoreError(f"cannot create the run state directory {lock_path.parent}: {exc}")
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+    if fcntl:
+        try:
+            fh = open(lock_path, "a")
+        except OSError as exc:
+            raise RunStoreError(f"cannot open the run lock {lock_path}: {exc}")
+        with fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise RunStoreError(f"run is locked by another runner ({lock_path})")
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+        return
+    try:
+        os.close(os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        raise RunStoreError(f"run is locked by another runner ({lock_path}); remove it if no "
+                            "run is active")
+    except OSError as exc:
+        raise RunStoreError(f"cannot create the run lock {lock_path}: {exc}")
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(lock_path)
+
+
 class RunStore:
-    def __init__(self, root: Path, rid: str, write):
+    def __init__(self, root: Path, rid: str, write, identity: str | None = None):
+        self.identity = identity  # see file_identity
         self.dir = Path(root) / rid
         self.path = self.dir / "state.json"
         self.lock_path = self.dir / "run.lock"
@@ -67,42 +97,18 @@ class RunStore:
 
     @contextlib.contextmanager
     def lock(self):
-        """Hold the run lock for the block; a second runner is refused, never queued."""
-        try:
-            self.dir.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise RunStoreError(f"cannot create the run state directory {self.dir}: {exc}")
-        try:
-            import fcntl
-        except ImportError:
-            fcntl = None
-        if fcntl:
-            try:
-                fh = open(self.lock_path, "a")
-            except OSError as exc:
-                raise RunStoreError(f"cannot open the run lock {self.lock_path}: {exc}")
-            with fh:
-                try:
-                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError:
-                    raise RunStoreError(f"run is locked by another runner ({self.lock_path})")
-                try:
-                    yield
-                finally:
-                    fcntl.flock(fh, fcntl.LOCK_UN)
-            return
-        try:
-            os.close(os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-        except FileExistsError:
-            raise RunStoreError(f"run is locked by another runner ({self.lock_path}); remove "
-                                "it if no run is active")
-        except OSError as exc:
-            raise RunStoreError(f"cannot create the run lock {self.lock_path}: {exc}")
-        try:
+        """Hold the run lock for the block; a second runner is refused, never queued. Two locks
+        are taken: one per run id (the resolved path) and one per file identity (device and
+        inode), so a case variant, a Unicode-equivalent name or a hard link of the workflow
+        file, which resolve to other paths, still meet the same lock."""
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(_exclusive(self.lock_path))
+            if self.identity:
+                stack.enter_context(_exclusive(self.identity_lock()))
             yield
-        finally:
-            with contextlib.suppress(OSError):
-                os.unlink(self.lock_path)
+
+    def identity_lock(self) -> Path:
+        return self.dir.parent / ".identity" / f"{self.identity}.lock"
 
     def load(self) -> dict | None:
         """The stored state, or None when the run has none yet."""

@@ -2852,7 +2852,8 @@ class ProviderAdapterTests(Base):
     def test_second_runner_is_refused_by_the_lock(self):
         path = self.write(wf_data(wf_task("a", provider="codex")))
         R = wf.wfgraph.runstore
-        store = R.RunStore(self.tmp / "state" / "runs", R.run_id(Path(path)), wf.atomic_write)
+        store = R.RunStore(self.tmp / "state" / "runs", R.run_id(Path(path)), wf.atomic_write,
+                           R.file_identity(Path(path)))
         with store.lock():
             code, out = self.cli("workflow", "run", path, "--apply")
             with self.assertRaises(R.RunStoreError):
@@ -2885,18 +2886,22 @@ class ProviderAdapterTests(Base):
         self.assertIn("still running", out)
         self.assertEqual(len(self.launches()), before)
 
-    def test_same_file_in_another_case_shares_the_lock_and_run_id(self):
+    def test_other_names_of_the_same_file_meet_the_same_lock(self):
         path = Path(self.write(wf_data(wf_task("a", provider="codex"))))
-        upper = path.with_name(path.name.upper())
-        if not upper.exists():
-            self.skipTest("case-sensitive filesystem")
         R = wf.wfgraph.runstore
-        self.assertEqual(R.run_id(path), R.run_id(upper))
-        store = R.RunStore(self.tmp / "state" / "runs", R.run_id(path), wf.atomic_write)
+        aliases = [self.tmp / "hard.json"]
+        os.link(path, aliases[0])
+        upper = path.with_name(path.name.upper())
+        if upper.exists():  # a case-insensitive filesystem
+            aliases.append(upper)
+        store = R.RunStore(self.tmp / "state" / "runs", R.run_id(path), wf.atomic_write,
+                           R.file_identity(path))
         with store.lock():
-            code, out = self.cli("workflow", "run", str(upper), "--apply")
-        self.assertEqual(code, 2, out)
-        self.assertIn("locked by another runner", out)
+            for alias in aliases:
+                code, out = self.cli("workflow", "run", str(alias), "--apply")
+                self.assertEqual(code, 2, out)
+                self.assertIn("locked by another runner", out)
+        self.assertEqual(self.launches(), [])
 
     def test_malformed_state_and_bad_state_root_are_refused_not_crashes(self):
         path = self.write(wf_data(wf_task("a", provider="codex")))

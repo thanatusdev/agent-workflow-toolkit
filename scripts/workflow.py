@@ -3595,7 +3595,8 @@ def cmd_run(args, env: dict, home: Path) -> int:
         if not args.apply:
             return _run_real(data, args, env, home)
         store = wfgraph.runstore.RunStore(state_dir(home, env) / "runs",
-                                          wfgraph.runstore.run_id(Path(args.file)), atomic_write)
+                                          wfgraph.runstore.run_id(Path(args.file)), atomic_write,
+                                          wfgraph.runstore.file_identity(Path(args.file)))
         try:
             with store.lock():
                 wfgraph.runstore.refuse_unfinished(store.load(), store.path)
