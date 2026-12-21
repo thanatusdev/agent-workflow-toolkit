@@ -210,6 +210,22 @@ class ReviewRoundTwoTests(unittest.TestCase):
         self.assertEqual(rv.fingerprint("a.py", "", "bug at line 4"),
                          rv.fingerprint("a.py", "", "bug at line 90"))
 
+    def test_shifted_source_range_is_the_same_finding(self):
+        r = rv.Review("complex")
+        r.report([finding(desc="leak at a.py:42-44")])
+        out = r.report([finding(desc="leak at a.py:52-54")])
+        self.assertEqual((out["new"], out["duplicates"]), ([], ["F-001"]))
+
+    def test_reopened_finding_drops_stale_line_and_verification(self):
+        r = rv.Review("critical")
+        r.report([finding(line=10)])
+        r.resolve("F-001", "c1")
+        r.report([], verdicts=[{"id": "F-001", "ok": True, "result": "test passed"}])
+        r.report([finding(line=90)])
+        f = r.get("F-001")
+        self.assertEqual((f["status"], f["line"], f["verification"], f["fix_commit"]),
+                         ("open", 90, None, None))
+
     def test_p2_deferred_cannot_absorb_a_distinct_blocker(self):
         r = rv.Review("complex")
         r.report([finding("P3", desc="HTTP 401 accepted", evidence="")])

@@ -49,7 +49,7 @@ def make_policy(complexity: str, overrides: dict | None = None,
 def _norm(text: str) -> str:
     """Lowercase words and numbers; line references are dropped so a shifted line does not make
     a new finding, but other numbers (HTTP 401 vs 403) stay."""
-    t = re.sub(r"\blines?\s*\d+(?:\s*-\s*\d+)?|:\d+\b", " ", str(text).lower())
+    t = re.sub(r"\blines?\s*\d+(?:\s*-\s*\d+)?|:\d+(?:\s*-\s*\d+)?\b", " ", str(text).lower())
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", t)).strip()
 
 
@@ -188,7 +188,8 @@ class Review:
         if c["blocking"] and (old["status"] in ("deferred", "resolved", "verified")
                               or (old["status"] == "rejected" and c["evidence"] != old["evidence"])):
             old.update(severity=c["severity"], confidence=c["confidence"], blocking=True,
-                       evidence=c["evidence"], status="open", disputed=False, fix_commit=None,
+                       evidence=c["evidence"], line=c["line"], status="open", disputed=False,
+                       fix_commit=None, verification=None,
                        reopened=old["reopened"] + 1, regression_of=c["regression_of"])
             out["reopened"].append(old["id"])
         else:
