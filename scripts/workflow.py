@@ -3427,10 +3427,16 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         str(Path(args.file).expanduser().resolve()).encode()).hexdigest()[:8]
     probe = wfgraph.Scheduler(data, args.concurrency)
     probe.propagate_blocked()  # tasks behind an already-failed dependency never launch
-    launchable = {i for i, st in probe.status.items() if st == "pending" or i in (recover or {})}
+    launchable = {i for i, st in probe.status.items() if st == "pending"}
     # only tasks that will launch are routed: a finished task's fields are never used
     launches = {t["id"]: _task_launch(t, args.worktree, ctx) for t in data["tasks"]
                 if t["id"] in launchable}
+    for t in data["tasks"]:  # a recovered task may be retried; if it cannot be routed any more
+        if t["id"] in (recover or {}):  # (its provider was removed) it is still settled, not retried
+            try:
+                launches[t["id"]] = _task_launch(t, args.worktree, ctx, quiet=True)
+            except Refused:
+                pass
     selector = {i: launches[i]["cmd"][launches[i]["cmd"].index("--worktree") + 1] for i in launches}
     def sendable(c: str) -> bool:
         try:
@@ -3491,7 +3497,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     if resumed:  # an unknown launch may still be editing its checkout, however it was settled
         for tid, e in state["tasks"].items():
             lj = e.get("launch") or {}
-            if lj.get("state") in ("launching", "unknown") and lj.get("selector") and e["status"] != "completed":
+            if tid not in (recover or {}) and lj.get("state") in ("launching", "unknown") \
+                    and lj.get("selector") and e["status"] != "completed":
                 held[lj["selector"]] = tid
                 sched.held.add(tid)
 
@@ -3506,7 +3513,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         res = sched.finish(tid, ok, retry)
         if store and res == "done":
             fp = wfgraph.runstore.fingerprints(data, base)[tid]
-            state["tasks"][tid].update(fp, inputs=inputs or fp["inputs"])
+            launched = (state["tasks"][tid].get("launch") or {}).get("inputs")
+            state["tasks"][tid].update(fp, inputs=inputs or launched or fp["inputs"])
         persist()
         return res
 
@@ -3548,7 +3556,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             if ok is None:
                 print("end of input: stopping; launched tasks are left running")
                 return True
-            print(f"{tid}: {finish_task(tid, ok, retry=not unsure_t, inputs=j.get('inputs'))}")
+            print(f"{tid}: {finish_task(tid, ok, retry=not unsure_t and tid in launches, inputs=j.get('inputs'))}")
         return False
 
     persist()

@@ -3068,6 +3068,34 @@ class ProviderAdapterTests(Base):
         self.resume(path, "", *extra)  # a is failed, but may still be editing the checkout
         self.assertEqual(len(self.launches()), 1)
 
+    def test_replayed_launch_frees_its_slot_for_dependents(self):
+        self.in_tmp()
+        lost = '{"ok": false, "error": {"message": "reply lost", "operationId": "op-7"}}'
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\n'
+                          f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          'case "$*" in *--retry-launch*|*"task b"*) ;; *) printf \'%s\' \''
+                          + lost + f"' ; exit 3;; esac\n/bin/cat \"{self.reply}\"")
+        path = self.write(wf_data(wf_task("a", provider="codex"),
+                                  wf_task("b", ["a"], provider="codex")))
+        self.run_apply(path, "", None, "--concurrency", "1")
+        code, out = self.resume(path, "done\ndone\n", "--concurrency", "1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("b: done", out)
+
+    def test_task_completed_live_keeps_its_launch_inputs(self):
+        self.in_tmp()
+        (self.tmp / "spec.md").write_text("one")
+        path = self.write(wf_data(wf_task("a", provider="codex", docs=["spec.md"])))
+
+        def edit_then_done(*a, **k):
+            (self.tmp / "spec.md").write_text("two")  # edited while the agent ran
+            return True
+        with mock.patch.object(wf, "_ask_completion", side_effect=edit_then_done):
+            self.run_apply(path, "")
+        self.assertEqual(self.resume(path, "done\n")[0], 0)
+        self.assertEqual(len(self.launches()), 2)
+
     def test_resume_needs_a_stored_run_and_apply(self):
         path = self.write(wf_data(wf_task("a", provider="codex")))
         self.assertEqual(self.cli("workflow", "run", path, "--resume")[0], 2)
