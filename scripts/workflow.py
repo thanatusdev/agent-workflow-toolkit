@@ -2308,12 +2308,12 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
     args, extra = ap.parse_known_args(argv)
     if extra:
         # Python before 3.12 fills the optional positionals with nothing before an option, so
-        # words after it arrive here; `start` takes them as the rest of agent and request
-        if args.cmd != "start" or any(w.startswith("-") for w in extra):
+        # words after it are left over; re-read `start` with its own intermixed parser
+        cut = [i for i, w in enumerate(argv or sys.argv[1:]) if w == "start"]
+        if args.cmd != "start" or not cut:
             ap.error("unrecognized arguments: " + " ".join(extra))
-        words = ([args.agent] if args.agent else []) + args.request + extra
-        args.agent, args.request = (words[0], words[1:]) if args.kind is None and words \
-            else (None, words)
+        args = args.start_parser.parse_intermixed_args((argv or sys.argv[1:])[cut[0] + 1:],
+                                                       namespace=argparse.Namespace(cmd="start"))
     env = dict(os.environ) if env is None else env
     home = Path(args.home).expanduser() if args.home else Path(env.get("HOME") or Path.home())
     if args.cmd == "plan-global":
