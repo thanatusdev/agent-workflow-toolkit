@@ -1726,15 +1726,26 @@ def cmd_route(args, env: dict, home: Path) -> int:
 START_MODELS = {"claude": "opusplan"}  # start's default when no --model: plan on Opus, build on Sonnet
 
 
-def _launch_opts(args) -> list[str]:
+def _model_opts(model: str | None, effort: str | None) -> list[str]:
     opts = []
-    if args.model:
-        opts += ["--model", args.model]
-    if args.effort:
-        if not args.model:
+    if model:
+        opts += ["--model", model]
+    if effort:
+        if not model:
             raise Refused("--effort needs --model (orca requires both)")
-        opts += ["--effort", args.effort]
+        opts += ["--effort", effort]
     return opts
+
+
+def _launch_opts(args) -> list[str]:
+    return _model_opts(args.model, args.effort)
+
+
+def _launch_cmd(selector: str, agent: str, model: str | None, effort: str | None,
+                prompt: str, json_out: bool = False) -> list[str]:
+    """The one `orca agent launch` builder (switch, review and workflow run share it)."""
+    return ["orca", "agent", "launch", "--worktree", selector, "--agent", agent,
+            *_model_opts(model, effort), "--prompt", prompt] + (["--json"] if json_out else [])
 
 
 def cmd_start(args, env: dict, home: Path) -> int:
@@ -1805,8 +1816,7 @@ def _relaunch(args, env: dict, role: str, note: str) -> int:
     root = Path(git_toplevel(Path.cwd()) or ".")
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
-    cmd = ["orca", "agent", "launch", "--worktree", selector, "--agent", args.agent,
-           *_launch_opts(args), "--prompt", prompt]
+    cmd = _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
     return _run_orca(cmd, env, args.dry_run)
 
 
@@ -2378,16 +2388,156 @@ def cmd_validate(args, env: dict, home: Path) -> int:
     return OK
 
 
+ROLE_KINDS = {"planner": "plan", "implementer": "feature", "reviewer": "review", "docs": "docs"}
+LAUNCH_TIMEOUT_SECONDS = 120
+
+
+def _task_prompt(t: dict) -> str:
+    lines = [f"Workflow task {t['id']}: {t['objective']}"]
+    for label, key in (("Files you own", "files"), ("Read first", "docs"),
+                       ("Write", "outputs"), ("Acceptance", "acceptance")):
+        if t.get(key):
+            lines.append(f"{label}: " + "; ".join(t[key]))
+    if t.get("validation"):
+        lines.append("Validation: " + "; ".join(" ".join(a) for a in t["validation"]))
+    lines.append("Follow AGENTS.md. Don't push or merge. Say clearly when you are done.")
+    return "\n".join(lines)
+
+
+def _task_launch(t: dict, worktree: str | None) -> dict:
+    """What to launch for one task: the route for its role, with the task's own choices over it.
+    Effort reaches orca only where the route says it does; otherwise it is dropped and noted."""
+    r = resolve_route(ROLE_KINDS.get(t.get("role"), "feature"), t.get("provider"),
+                      t.get("model"), t.get("effort"))
+    notes = []
+    effort = r["effort"]
+    status = effort_status(r)
+    if status != "passed":
+        effort = None
+        if r["effort"]:
+            notes.append("effort " + status.replace("not passed, ", "not passed: "))
+    selector = worktree or f"name:{worktree_name(t['id'])}"
+    cmd = _launch_cmd(selector, r["agent"], r["model"], effort, _task_prompt(t), json_out=True)
+    return {"id": t["id"], "agent": r["agent"], "cmd": cmd, "notes": notes}
+
+
+def _host_state(env: dict) -> dict:
+    path = env.get("PATH", "")
+    found = {p: shutil.which(exe, path=path) for p, (exe, _) in wfgraph.providers.PROVIDERS.items()}
+    return {"cli": found, "orca": shutil.which("orca", path=path)}
+
+
+def cmd_doctor(args, env: dict, home: Path) -> int:
+    host = _host_state(env)
+    print(f"orca: {host['orca'] or 'not found on PATH (launches become manual)'}")
+    for prov, (exe, orca_id) in wfgraph.providers.PROVIDERS.items():
+        path = host["cli"][prov]
+        caps = wfgraph.providers.capabilities(prov, bool(path), bool(host["orca"]))
+        print(f"{prov}: {'available (' + path + ')' if path else 'unavailable (' + exe + ' not on PATH)'}")
+        print("  " + ", ".join(f"{c} {caps[c]}" for c in wfgraph.providers.CAPABILITIES))
+    return OK  # a missing CLI is a report, not a failure
+
+
+def _launch_task(launch: dict, env: dict) -> dict:
+    """Run one launch and parse it; raise LaunchError on any failure."""
+    exe = shutil.which("orca", path=env.get("PATH", ""))
+    if not exe:
+        raise wfgraph.providers.LaunchError("orca is not on PATH")
+    try:
+        done = subprocess.run([exe, *launch["cmd"][1:]], env=env, capture_output=True, text=True,
+                              timeout=LAUNCH_TIMEOUT_SECONDS)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise wfgraph.providers.LaunchError(f"could not run orca: {exc}")
+    if done.returncode != 0:
+        raise wfgraph.providers.LaunchError(f"orca exited with status {done.returncode}")
+    return wfgraph.providers.parse_launch(done.stdout)
+
+
+def _ask_completion(tid: str, session: str | None) -> bool | None:
+    """The manual completion signal: a line 'done' or 'failed' on stdin. None at end of input."""
+    where = f" (session {session}; `orca agent show {session}`)" if session else ""
+    while True:
+        print(f"{tid} launched{where}. Type 'done' or 'failed' when it finishes:", flush=True)
+        line = sys.stdin.readline()
+        if not line:
+            return None
+        if line.strip().lower() in ("done", "failed"):
+            return line.strip().lower() == "done"
+
+
+def _run_real(data: dict, args, env: dict) -> int:
+    host = _host_state(env)
+    launches = {t["id"]: _task_launch(t, args.worktree) for t in data["tasks"]}
+    need = sorted({launches[i]["agent"] for i in launches})
+    if args.apply:
+        missing = [p for p in need if p in host["cli"] and not host["cli"][p]]
+        if not host["orca"]:
+            raise Refused("'orca' is not on PATH; nothing was launched")
+        if missing:
+            raise Refused("provider CLI not on PATH: " + ", ".join(missing) + "; nothing was launched")
+    sched = wfgraph.Scheduler(data, args.concurrency)
+    stopped = False
+    while not stopped:
+        batch = sched.ready()
+        if not batch:
+            break
+        sessions = {}
+        for tid in batch:
+            sched.start(tid)
+            ln = launches[tid]
+            print("$ " + " ".join(shlex.quote(c) for c in ln["cmd"]))
+            for note in ln["notes"]:
+                print(f"  note: {note}")
+            if not args.apply:
+                sched.finish(tid, True)  # a dry run assumes success to show the whole order
+                continue
+            try:
+                sessions[tid] = _launch_task(ln, env)["session_id"]
+            except wfgraph.providers.LaunchError as exc:
+                print(f"{tid}: launch failed: {exc}")
+                print(f"{tid}: {sched.finish(tid, False)}")
+        for tid in sorted(sessions):
+            ok = _ask_completion(tid, sessions[tid])
+            if ok is None:
+                print("end of input: stopping; launched tasks are left running")
+                stopped = True
+                break
+            print(f"{tid}: {sched.finish(tid, ok)}")
+    if not args.apply:
+        print("Dry run: nothing launched. Add --apply to launch (worktrees must exist; "
+              "see aw start).")
+    status = dict(sched.status)
+    blocked = sorted(i for i, st in status.items() if st == "blocked")
+    if blocked:
+        print("blocked (a dependency failed, never started): " + ", ".join(blocked))
+    counts = {k: sum(1 for v in status.values() if v == k) for k in wfgraph.STATUSES}
+    if not args.apply:
+        print(f"plan: {sum(1 for v in status.values() if v == 'done')} launches in "
+              f"dependency order, {len(blocked)} blocked")
+        return OK
+    print("run: " + ", ".join(f"{n} {k}" for k, n in counts.items() if n))
+    return OK if all(v == "done" for v in status.values()) else CHANGES
+
+
+def cmd_plan(args, env: dict, home: Path) -> int:
+    args.apply, args.mock = False, False
+    return cmd_run(args, env, home)
+
+
 def cmd_run(args, env: dict, home: Path) -> int:
-    if not args.mock:
-        raise Refused("only --mock is implemented: real launches are not built yet")
+    if args.mock and args.apply:
+        raise Refused("--mock and --apply cannot be combined")
     data = _load_workflow(args)
+    if args.concurrency < 1:
+        raise Refused("--concurrency must be at least 1")
+    if not args.mock:
+        if args.fail:
+            raise Refused("--fail only applies to --mock")
+        return _run_real(data, args, env)
     ids = {t["id"] for t in data["tasks"]}
     unknown = sorted(set(args.fail) - ids)
     if unknown:
         raise Refused("--fail names unknown task(s): " + ", ".join(u if u.isprintable() else repr(u) for u in unknown))
-    if args.concurrency < 1:
-        raise Refused("--concurrency must be at least 1")
     result = wfgraph.run_mock(data, args.concurrency, frozenset(args.fail))
     shown = {"pending": "retry"}  # a failed attempt with attempts left goes back to pending
     for n, rnd in enumerate(result["rounds"], 1):
@@ -2407,7 +2557,7 @@ def cmd_workflow(args, env: dict, home: Path) -> int:
         # a name the terminal cannot encode must not crash; only this command, and only when
         # the caller set no policy of its own
         sys.stdout.reconfigure(errors="backslashreplace")
-    return {"validate": cmd_validate, "run": cmd_run}[args.wf_cmd](args, env, home)
+    return {"validate": cmd_validate, "run": cmd_run, "plan": cmd_plan}[args.wf_cmd](args, env, home)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2550,6 +2700,8 @@ def build_parser() -> argparse.ArgumentParser:
                                 "with --after-ci), so a late-registering job cannot be missed")
             p.add_argument("--wait", type=int, default=120, metavar="MINUTES",
                            help="give up waiting for CI after this long (default: 120)")
+    common(sub.add_parser("doctor", help="report each provider CLI and what the adapter can do "
+                                         "with it"), targets=False)
     wf = sub.add_parser("workflow", help="validate and run workflow task graphs (JSON)")
     wfsub = wf.add_subparsers(dest="wf_cmd", required=True)
     p = common(wfsub.add_parser("validate", help="check a workflow file; never runs anything"),
@@ -2558,11 +2710,23 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-launches", type=int, metavar="N",
                    help=f"cap on planned launches (default: the file's, else "
                         f"{wfgraph.DEFAULT_MAX_LAUNCHES})")
-    p = common(wfsub.add_parser("run", help="execute a workflow in dependency order (only "
-                                            "--mock for now)"), targets=False)
+    p = common(wfsub.add_parser("plan", help="show the launches a run would make; launches "
+                                             "nothing"), targets=False)
+    p.add_argument("file", help="workflow JSON file")
+    p.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, metavar="N")
+    p.add_argument("--max-launches", type=int, metavar="N", help="cap on planned launches")
+    p.add_argument("--worktree", help="orca worktree selector for every task (default: "
+                                      "name:<worktree name of the task ID>)")
+    p.add_argument("--fail", action="append", default=[], help=argparse.SUPPRESS)
+    p = common(wfsub.add_parser("run", help="execute a workflow in dependency order through "
+                                            "orca (dry run without --apply)"), targets=False)
     p.add_argument("file", help="workflow JSON file")
     p.add_argument("--mock", action="store_true",
                    help="use a mock provider: no subprocess, no network, no writes")
+    p.add_argument("--apply", action="store_true",
+                   help="really launch each task with orca (default: dry run)")
+    p.add_argument("--worktree", help="orca worktree selector for every task (default: "
+                                      "name:<worktree name of the task ID>)")
     p.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, metavar="N",
                    help=f"tasks running at once (default: {DEFAULT_CONCURRENCY})")
     p.add_argument("--max-launches", type=int, metavar="N", help="cap on planned launches")
@@ -2604,7 +2768,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         handler = {"check-global": cmd_check_global, "backups": cmd_backups,
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt, "route": cmd_route, "start": cmd_start, "switch": cmd_switch,
+                   "prompt": cmd_prompt, "route": cmd_route, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch,
                    "review": cmd_review, "install-extras": cmd_install_extras,
                    "workflow": cmd_workflow}[args.cmd]
         return handler(args, env, home)

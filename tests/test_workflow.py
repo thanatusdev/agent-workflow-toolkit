@@ -2594,10 +2594,10 @@ class WorkflowCommandTests(Base):
         self.assertEqual(self.cli("workflow", "validate", path, "--max-launches", "1")[0], 2)
         self.assertEqual(self.cli("workflow", "validate", path, "--max-launches", "2")[0], 0)
 
-    def test_run_requires_mock(self):
+    def test_run_without_mock_is_a_dry_run(self):
         code, out = self.cli("workflow", "run", self.write(wf_data(wf_task("a"))))
-        self.assertEqual(code, 2)
-        self.assertIn("only --mock", out)
+        self.assertEqual(code, 0)
+        self.assertIn("Dry run: nothing launched", out)
 
     def test_run_mock_completes_example_without_subprocess_or_writes(self):
         example = str(Path(__file__).resolve().parent.parent / "examples" / "workflow.example.json")
@@ -2624,3 +2624,150 @@ class WorkflowCommandTests(Base):
         self.assertEqual(self.cli("workflow", "run", path, "--mock", "--concurrency", "0")[0], 2)
         invalid = self.write(wf_data(wf_task("a", provider="x")), "inv.json")
         self.assertEqual(self.cli("workflow", "run", invalid, "--mock")[0], 2)
+
+
+class ProviderAdapterTests(Base):
+    """Doctor, plan and run --apply against fake orca, claude, codex and agy on a temp PATH."""
+
+    def setUp(self):
+        super().setUp()
+        self.log = self.tmp / "orca.log"
+        self.reply = self.tmp / "reply.json"
+        self.reply.write_text('{"ok": true, "result": {"orca_session_id": "s-1", '
+                              '"outcome": {"kind": "chat"}}}')
+        self.fake("agy")
+        self.fake("orca", f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'if [ -n "$FAIL_TASK" ]; then exit 3; fi\n/bin/cat "{self.reply}"')
+
+    def fake(self, name, body="exit 0"):
+        exe = self.bin / name
+        exe.write_text(f"#!/bin/sh\n{body}\n")
+        exe.chmod(0o755)
+
+    def write(self, data):
+        p = self.tmp / "wf.json"
+        p.write_text(json.dumps(data), encoding="utf-8")
+        return str(p)
+
+    def run_apply(self, path, answers, env=None, *extra):
+        with mock.patch.object(sys, "stdin", io.StringIO(answers)):
+            return self.cli("workflow", "run", path, "--apply", *extra, env=env)
+
+    def launches(self):
+        text = self.log.read_text() if self.log.exists() else ""
+        return ["LAUNCH " + x for x in text.split("LAUNCH ")[1:]]
+
+    def test_doctor_lists_every_provider_and_never_fails_on_a_missing_cli(self):
+        code, out = self.cli("doctor")  # gemini is absent
+        self.assertEqual(code, 0)
+        self.assertIn("claude: available", out)
+        self.assertIn("antigravity: available", out)
+        self.assertIn("gemini: unavailable (gemini not on PATH)", out)
+        self.assertIn("launch supported", out)
+        self.assertIn("structured_result manual", out)
+        self.assertIn("usage unavailable", out)
+        env = dict(self.env, PATH=str(self.tmp / "empty"))
+        code, out = self.cli("doctor", env=env)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.count("unavailable ("), 4)
+        self.assertIn("launches become manual", out)
+
+    def test_doctor_without_orca_makes_launch_manual(self):
+        (self.bin / "orca").unlink()
+        self.assertIn("launch manual", self.cli("doctor")[1])
+
+    def test_plan_launches_nothing_and_run_defaults_to_a_dry_run(self):
+        path = self.write(wf_data(wf_task("a", provider="codex"),
+                                  wf_task("b", ["a"], provider="claude", model="m", effort="low")))
+        for argv in (("plan", path), ("run", path)):
+            code, out = self.cli("workflow", *argv)
+            self.assertEqual(code, 0, out)
+            self.assertIn("orca agent launch --worktree name:a --agent codex", out)
+            self.assertIn("--agent claude --model m --effort low", out)
+            self.assertIn("Dry run: nothing launched", out)
+        self.assertEqual(self.launches(), [])
+
+    def test_launch_reuses_the_route_table_and_drops_unpassed_effort(self):
+        path = self.write(wf_data(wf_task("a", role="reviewer"),
+                                  wf_task("b", provider="gemini", effort="high")))
+        out = self.cli("workflow", "plan", path)[1]
+        self.assertIn("--agent codex --model gpt-6.2-sol --effort high", out)  # ROUTES["review"]
+        self.assertIn("--agent gemini", out)
+        self.assertNotIn("--agent gemini --model", out)
+        self.assertIn("note: effort not passed: advisory", out)
+
+    def test_apply_launches_in_order_and_asks_for_a_manual_completion_signal(self):
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="claude")))
+        code, out = self.run_apply(path, "done\ndone\n")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.launches()), 2)
+        self.assertIn("--agent codex", self.launches()[0])
+        self.assertIn("--agent claude", self.launches()[1])
+        self.assertTrue(all("--json" in line for line in self.launches()))
+        self.assertIn("a launched (session s-1", out)
+        self.assertIn("run: 2 done", out)
+
+    def test_failed_signal_blocks_dependents(self):
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
+        code, out = self.run_apply(path, "failed\n")
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.launches()), 1)
+        self.assertIn("blocked (a dependency failed, never started): b", out)
+
+    def test_end_of_input_stops_without_launching_more(self):
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
+        code, out = self.run_apply(path, "")
+        self.assertEqual(code, 1)
+        self.assertEqual(len(self.launches()), 1)
+        self.assertIn("end of input", out)
+
+    def test_unparseable_launch_output_is_a_failed_launch(self):
+        for bad in ("not json", "[]", '{"ok": false, "error": {"message": "no worktree"}}',
+                    '{"ok": true}', ""):
+            self.log.unlink(missing_ok=True)
+            self.reply.write_text(bad)
+            path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
+            code, out = self.run_apply(path, "done\ndone\n")
+            self.assertEqual(code, 1, bad)
+            self.assertIn("a: launch failed", out)
+            self.assertIn("a: failed", out)
+            self.assertNotIn("launched (", out)
+            self.assertEqual(len(self.launches()), 1)  # b blocked, never launched
+
+    def test_orca_nonzero_exit_is_a_failed_launch(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        code, out = self.run_apply(path, "", dict(self.env, FAIL_TASK="a"))
+        self.assertEqual(code, 1)
+        self.assertIn("launch failed: orca exited with status 3", out)
+
+    def test_missing_session_id_still_launches_and_falls_back_to_manual(self):
+        self.reply.write_text('{"ok": true, "result": {}}')
+        code, out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "done\n")
+        self.assertEqual(code, 0, out)
+        self.assertIn("a launched. Type 'done'", out)
+
+    def test_apply_refuses_before_launching_when_a_cli_or_orca_is_missing(self):
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="gemini")))
+        code, out = self.run_apply(path, "done\n")
+        self.assertEqual(code, 2)
+        self.assertIn("provider CLI not on PATH: gemini", out)
+        (self.bin / "orca").unlink()
+        code, out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "")
+        self.assertEqual(code, 2)
+        self.assertIn("'orca' is not on PATH", out)
+        self.assertEqual(self.launches(), [])
+
+    def test_option_combinations_are_refused(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.assertEqual(self.cli("workflow", "run", path, "--mock", "--apply")[0], 2)
+        self.assertEqual(self.cli("workflow", "run", path, "--fail", "a")[0], 2)
+
+    def test_capabilities_and_parser_unit(self):
+        P = wf.wfgraph.providers
+        self.assertEqual(set(P.capabilities("gemini", True, True).values()) - {"unavailable"},
+                         {"supported", "manual"})
+        self.assertEqual(P.capabilities("gemini", True, True)["effort"], "manual")
+        self.assertEqual(P.parse_launch('{"ok": true, "result": {"agent": {"orca_session_id": "x"}}}')
+                         ["session_id"], "x")
+        with self.assertRaises(ValueError):
+            P.capabilities("nope", True, True)
