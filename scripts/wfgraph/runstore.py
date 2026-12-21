@@ -183,11 +183,12 @@ def _hash_file(path: Path) -> str | None:
         return None
 
 
-def fingerprints(data: dict, base: Path) -> dict[str, dict]:
+def fingerprints(data: dict, base: Path, bases: dict | None = None) -> dict[str, dict]:
     """tid -> {"inputs": digest, "outputs": {path: sha256 or None}}. A task's inputs digest covers
     its own definition and, for each dependency, that dependency's inputs digest and current
     output hashes, so a change anywhere upstream changes everything below it. Output paths are
-    read relative to `base`; a missing file hashes to None."""
+    read relative to the task's own checkout, `bases[tid]`, else `base`; a missing file hashes to
+    None."""
     tasks = {t["id"]: t for t in data["tasks"]}
     out: dict[str, dict] = {}
     todo = sorted(tasks)
@@ -198,8 +199,9 @@ def fingerprints(data: dict, base: Path) -> dict[str, dict]:
             if any(d not in out for d in deps):
                 later.append(tid)
                 continue
-            outputs = {p: _hash_file(Path(base) / p) for p in tasks[tid].get("outputs", [])}
-            docs = {p: _hash_file(Path(base) / p) for p in tasks[tid].get("docs", [])}
+            outputs = {p: _hash_file(root / p) for p in tasks[tid].get("outputs", [])}
+            root = Path((bases or {}).get(tid) or base)
+            docs = {p: _hash_file(root / p) for p in tasks[tid].get("docs", [])}
             body = {"task": {k: v for k, v in tasks[tid].items() if k != "status"}, "docs": docs,
                     "deps": {d: [out[d]["inputs"], out[d]["outputs"]] for d in sorted(deps)}}
             out[tid] = {"inputs": hashlib.sha256(
@@ -210,13 +212,13 @@ def fingerprints(data: dict, base: Path) -> dict[str, dict]:
     return out
 
 
-def reconcile(doc: dict, data: dict, base: Path) -> tuple[dict, dict]:
+def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None) -> tuple[dict, dict]:
     """Decide what a resumed run does with each task. Returns (status, recover): `status` maps
     each task to the scheduler status to start from (done, failed, running or pending), and
     `recover` maps each task that was running to its stored launch journal. A completed task is
     kept only if its inputs digest and output hashes still equal the recorded ones; anything
     changed goes back to pending. A failed task stays failed. A blocked one starts over."""
-    now = fingerprints(data, base)
+    now = fingerprints(data, base, bases)
     status: dict[str, str] = {}
     recover: dict[str, dict] = {}
     for t in data["tasks"]:

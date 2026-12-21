@@ -3096,6 +3096,23 @@ class ProviderAdapterTests(Base):
         self.assertEqual(self.resume(path, "done\n")[0], 0)
         self.assertEqual(len(self.launches()), 2)
 
+    def test_resume_hashes_declared_files_in_the_tasks_own_checkout(self):
+        self.in_tmp()
+        wt = self.tmp / "wt"
+        subprocess.run(["git", "init", "-q", str(wt)], check=True)
+        (wt / "spec.md").write_text("one")
+        show = f'[ "$2" = show ] && {{ printf \'{{"result": {{"worktree": {{"path": "%s"}}}}}}\' "{wt}"; exit 0; }}'
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{show}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'/bin/cat "{self.reply}"')
+        path = self.write(wf_data(wf_task("a", provider="codex", docs=["spec.md"])))
+        self.run_apply(path, "done\n", None, "--worktree", "name:w")
+        self.assertEqual(self.resume(path, "", "--worktree", "name:w")[0], 0)
+        self.assertEqual(len(self.launches()), 1)
+        (wt / "spec.md").write_text("two")  # changed only in the task's checkout
+        self.assertEqual(self.resume(path, "done\n", "--worktree", "name:w")[0], 0)
+        self.assertEqual(len(self.launches()), 2)
+
     def test_resume_needs_a_stored_run_and_apply(self):
         path = self.write(wf_data(wf_task("a", provider="codex")))
         self.assertEqual(self.cli("workflow", "run", path, "--resume")[0], 2)

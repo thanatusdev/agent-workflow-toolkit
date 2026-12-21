@@ -3413,8 +3413,21 @@ def _workflow_target(data: dict, args, env: dict) -> Path | None:
     return next(iter(roots.values()), None)
 
 
+def _task_bases(data: dict, args, env: dict) -> dict:
+    """tid -> the checkout a task works in (its worktree selector, resolved by Orca), for hashing
+    the files it declares. A selector Orca cannot resolve is left out: the runner's directory."""
+    out, seen = {}, {}
+    for t in data["tasks"]:
+        sel = args.worktree or f"name:{worktree_name(t['id'])}"
+        if sel not in seen:
+            seen[sel] = _selector_repo(sel, env)
+        if seen[sel]:
+            out[t["id"]] = seen[sel]
+    return out
+
+
 def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict | None = None,
-              recover: dict | None = None) -> int:
+              recover: dict | None = None, bases: dict | None = None) -> int:
     target = _workflow_target(data, args, env)  # a workflow aimed at another repo uses its budget
     ctx = _budget_ctx(args, env, home, target)
     limit = ctx["eff"]["concurrency"]
@@ -3494,6 +3507,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             if tid in sched.attempts:
                 sched.attempts[tid] = e["attempts"] if sched.status[tid] != "pending" else 0
     base = Path.cwd()
+    if bases is None:
+        bases = _task_bases(data, args, env) if store else {}
     if resumed:  # an unknown launch may still be editing its checkout, however it was settled
         for tid, e in state["tasks"].items():
             lj = e.get("launch") or {}
@@ -3512,7 +3527,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         may have been edited since, and the agent never saw those edits."""
         res = sched.finish(tid, ok, retry)
         if store and res == "done":
-            fp = wfgraph.runstore.fingerprints(data, base)[tid]
+            fp = wfgraph.runstore.fingerprints(data, base, bases)[tid]
             launched = (state["tasks"][tid].get("launch") or {}).get("inputs")
             state["tasks"][tid].update(fp, inputs=inputs or launched or fp["inputs"])
         persist()
@@ -3619,7 +3634,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 continue
             journal(tid, state="launching", cmd=ln["cmd"], selector=selector[tid], cwd=str(base),
                     host=_host_key(env), attempt=sched.attempts[tid], operation_id=None,
-                    reference=None, inputs=(wfgraph.runstore.fingerprints(data, base)[tid]["inputs"]
+                    reference=None, inputs=(wfgraph.runstore.fingerprints(data, base, bases)[tid]["inputs"]
                                             if store else None))
             try:
                 got = _launch_task(ln, env)
@@ -3716,9 +3731,10 @@ def cmd_run(args, env: dict, home: Path) -> int:
                     return _run_real(data, args, env, home, store)
                 if stored is None:
                     raise Refused(f"nothing to resume: no run state for {_plain(args.file)}")
-                status, recover = wfgraph.runstore.reconcile(stored, data, Path.cwd())
+                bases = _task_bases(data, args, env)
+                status, recover = wfgraph.runstore.reconcile(stored, data, Path.cwd(), bases)
                 seeded = dict(data, tasks=[dict(t, status=status[t["id"]]) for t in data["tasks"]])
-                return _run_real(seeded, args, env, home, store, stored, recover)
+                return _run_real(seeded, args, env, home, store, stored, recover, bases)
         except wfgraph.runstore.RunStoreError as exc:
             raise Refused(str(exc))
     ids = {t["id"] for t in data["tasks"]}
