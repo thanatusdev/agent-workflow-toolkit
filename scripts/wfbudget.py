@@ -36,6 +36,8 @@ def merge_limits(overrides: dict | None) -> dict:
     on an unknown profile or limit or a value that is not a whole number (>= 0 for retries,
     else >= 1)."""
     out = {k: dict(v) for k, v in PROFILES.items()}
+    if overrides is not None and not isinstance(overrides, dict):
+        raise BudgetError("budget config: profiles must be an object")
     for name, vals in (overrides or {}).items():
         if name not in out or not isinstance(vals, dict):
             raise BudgetError(f"budget config: unknown profile {name!r}")
@@ -47,6 +49,24 @@ def merge_limits(overrides: dict | None) -> dict:
                                   f">= {floor} naming a known limit")
             out[name][key] = val
     return out
+
+
+def check_usage(usage: dict) -> None:
+    """Shape of the user-entered usage file; raises BudgetError so a bad file is a refusal."""
+    prov, auth = usage.get("providers", {}), usage.get("authorized", [])
+    if usage.get("mode", "normal") not in MODES:
+        raise BudgetError(f"usage file: unknown mode {usage.get('mode')!r}")
+    if not isinstance(prov, dict) or not all(isinstance(v, dict) for v in prov.values()):
+        raise BudgetError("usage file: providers must map names to objects")
+    if not isinstance(auth, list) or not all(isinstance(a, str) for a in auth):
+        raise BudgetError("usage file: authorized must be a list of names")
+
+
+def check_ledger(ledger: dict) -> None:
+    ls = ledger.get("launches", [])
+    if not isinstance(ls, list) or not all(isinstance(e, dict) for e in ls) or (
+            "started" in ledger and not isinstance(ledger["started"], (int, float))):
+        raise BudgetError("ledger is malformed; fix or remove it")
 
 
 def effective(limits: dict, mode: str) -> dict:
@@ -75,6 +95,7 @@ def check_launch(eff: dict, mode: str, ledger: dict, role: str, now: float) -> N
     """Raise BudgetError, naming the limit, if a launch in `role` is not allowed now."""
     if role not in ROLES:
         raise BudgetError(f"unknown launch role {role!r}")
+    check_ledger(ledger)
     launches = ledger.get("launches", [])
     if mode == "protective" and role not in CHECKERS:
         raise BudgetError(f"mode protective: only {'/'.join(CHECKERS)} launches are allowed, "

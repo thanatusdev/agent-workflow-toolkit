@@ -10,6 +10,8 @@ Exit codes: 0 = clean / done, 1 = findings or pending changes, 2 = refused / uns
 from __future__ import annotations
 
 import argparse
+import contextlib
+import copy
 import datetime as dt
 import difflib
 import hashlib
@@ -1627,7 +1629,7 @@ REVIEW_NOTE = ("\n<base> is the Base recorded in TASK.md or the latest handoff; 
                "`git merge-base HEAD <the branch it started from>`.")
 
 
-def _run_orca(cmd: list[str], env: dict, dry_run: bool) -> int:
+def _run_orca(cmd: list[str], env: dict, dry_run: bool, reserve=None) -> int:
     print("$ " + " ".join(shlex.quote(c) for c in cmd))
     if dry_run:
         print("Dry run: nothing launched.")
@@ -1636,6 +1638,9 @@ def _run_orca(cmd: list[str], env: dict, dry_run: bool) -> int:
     if not exe:
         raise Refused("'orca' is not on PATH; run the command above from a shell where it is, "
                       "or use --dry-run")
+    if reserve:
+        reserve()  # count the launch now: orca is found and about to run
+    sys.stdout.flush()
     rc = subprocess.run([exe, *cmd[1:]], env=env).returncode
     if rc != 0:
         print(f"orca exited with status {rc}")
@@ -1737,6 +1742,8 @@ def cmd_route(args, env: dict, home: Path) -> int:
 # and the user-entered provider quotas are JSON files under <state dir>/budget/.
 BUDGET_CONFIG = Path("docs") / "agent" / "budget.json"  # optional repo overrides of the limits
 KIND_ROLES = {"plan": "planner", "plan-complex": "planner", "review": "reviewer"}
+TASK_BUDGET_ROLES = {"planner": "planner", "implementer": "implementer", "docs": "implementer",
+                     "reviewer": "reviewer", "reconciler": "reconciler"}
 
 
 def _budget_dir(home: Path, env: dict) -> Path:
@@ -1760,14 +1767,72 @@ def _write_budget_json(path: Path, doc: dict) -> None:
     atomic_write(path, (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8"))
 
 
+def _budget_backup(home: Path, env: dict, path: Path) -> None:
+    """Copy a budget state file aside before a usage command changes or deletes it."""
+    if path.is_file():
+        dest = _budget_dir(home, env) / "backups"
+        dest.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        shutil.copy2(path, dest / f"{path.stem}-{stamp}.json")
+        print(f"backup: {dest / f'{path.stem}-{stamp}.json'}")
+
+
+@contextlib.contextmanager
+def _locked(path: Path):
+    """An exclusive lock around a ledger's read-check-write, so two launches cannot both take
+    the last slot. flock where there is one, else a lock file created exclusively."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = path.with_name(path.name + ".lock")
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+    if fcntl:
+        with open(lock, "a") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+        return
+    deadline = time.time() + 30
+    while True:
+        try:
+            os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            break
+        except FileExistsError:
+            if time.time() > deadline:
+                raise Refused(f"budget ledger is locked ({lock}); remove it if no launch is running")
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        os.unlink(lock)
+
+
+def _repo_root(repo: Path | None = None) -> Path | None:
+    """The main checkout of the repository (the same for every worktree of it)."""
+    here = (repo or Path.cwd()).resolve()
+    common = git(here, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    return Path(common).parent if common else None
+
+
+def _task_scope(task_id: str, repo: Path | None = None) -> str:
+    """Ledger key: the task in this repository, so another repo's task 22 is a separate budget."""
+    root = _repo_root(repo)
+    tag = hashlib.sha256(str(root).encode("utf-8", "surrogateescape")).hexdigest()[:8] if root else "norepo"
+    return f"{worktree_name(task_id)}@{tag}"
+
+
 def _scope_file(home: Path, env: dict, scope: str) -> Path:
-    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", scope).lstrip(".") or "task"
+    safe = re.sub(r"[^A-Za-z0-9_.@-]", "_", scope).lstrip(".") or "task"
     return _budget_dir(home, env) / "ledgers" / f"{safe}.json"
 
 
-def _budget_ctx(args, env: dict, home: Path) -> dict:
-    """Profile, effective limits, mode and quotas for this command (nothing is written)."""
-    top = git_toplevel(Path.cwd())
+def _budget_ctx(args, env: dict, home: Path, repo: Path | None = None) -> dict:
+    """Profile, effective limits, mode and quotas for this command (nothing is written). The
+    repo's budget config is the one of `repo` (default: the current directory's)."""
+    top = git_toplevel(repo or Path.cwd())
     cfg_path = Path(env["AW_BUDGET_CONFIG"]) if env.get("AW_BUDGET_CONFIG") else (
         Path(top) / BUDGET_CONFIG if top else None)
     cfg = _read_budget_json(cfg_path, "budget config") if cfg_path else {}
@@ -1778,11 +1843,12 @@ def _budget_ctx(args, env: dict, home: Path) -> dict:
             raise wfbudget.BudgetError(f"unknown profile {profile!r}; one of: "
                                        f"{', '.join(limits)}")
         usage = _read_budget_json(_budget_dir(home, env) / "usage.json", "usage file")
+        wfbudget.check_usage(usage)
         mode = usage.get("mode", "normal")
         eff = wfbudget.effective(limits[profile], mode)
     except wfbudget.BudgetError as exc:
         raise Refused(str(exc))
-    return {"profile": profile, "mode": mode, "eff": eff, "usage": usage,
+    return {"profile": profile, "mode": mode, "eff": eff, "usage": usage, "limits": limits,
             "approve": bool(getattr(args, "approve_escalation", False)), "home": home, "env": env}
 
 
@@ -1803,39 +1869,59 @@ def _budget_header(ctx: dict, agents: list[str], concurrency: bool = False) -> N
         print(line)
     for a in agents:
         print(_visible(_quota_line(ctx, a)))
+    sys.stdout.flush()  # before any launch output, also when stdout is a pipe
 
 
 def _budget_check(ctx: dict, scope: str, role: str, agent: str, task: str,
                   record: bool, ledger: dict | None = None) -> dict:
-    """Check one launch against the scope's ledger; return the ledger with it counted (saved
-    only when `record`). Raises wfbudget.BudgetError."""
+    """Check one launch against the scope's ledger; return the ledger with it counted. With
+    `record` the ledger is re-read and written under a lock (the check and the count are one
+    step); without it the given ledger is used and nothing is written. Raises BudgetError."""
     path = _scope_file(ctx["home"], ctx["env"], scope)
-    ledger = ledger if ledger is not None else _read_budget_json(path, "budget ledger")
-    now = time.time()
-    wfbudget.check_escalation(ledger.get("profile"), ctx["profile"], ctx["approve"])
-    wfbudget.check_launch(ctx["eff"], ctx["mode"], ledger, role, now)
-    new = wfbudget.record(ledger, ctx["profile"], role, agent, now, task)
-    if record:
+
+    def step(cur: dict) -> dict:
+        now = time.time()
+        wfbudget.check_escalation(cur.get("profile"), ctx["profile"], ctx["approve"])
+        wfbudget.check_launch(ctx["eff"], ctx["mode"], cur, role, now)
+        return wfbudget.record(cur, ctx["profile"], role, agent, now, task)
+
+    if not record:
+        return step(ledger if ledger is not None else _read_budget_json(path, "budget ledger"))
+    with _locked(path):
+        new = step(_read_budget_json(path, "budget ledger"))
         _write_budget_json(path, new)
     return new
 
 
 def _budget_gate(args, env: dict, home: Path, scope: str, role: str, agent: str, task: str,
-                 dry_run: bool) -> None:
-    """The gate of a single-launch command: print profile, provider and limits, then refuse
-    past any enforced limit. Counts the launch unless it is a dry run."""
-    ctx = _budget_ctx(args, env, home)
+                 repo: Path | None = None):
+    """The gate of a single-launch command: print profile, provider and limits and refuse past
+    any enforced limit. Returns `reserve`, which _run_orca calls just before it starts orca:
+    the launch is counted then, never for a launch that fails before orca runs."""
+    ctx = _budget_ctx(args, env, home, repo)
     _budget_header(ctx, [agent])
     try:
-        _budget_check(ctx, scope, role, agent, task, record=not dry_run)
+        _budget_check(ctx, scope, role, agent, task, record=False)
     except wfbudget.BudgetError as exc:
         raise Refused(f"budget: {exc}")
 
+    def reserve() -> None:
+        try:
+            _budget_check(ctx, scope, role, agent, task, record=True)
+        except wfbudget.BudgetError as exc:
+            raise Refused(f"budget: {exc}")
+    return reserve
 
-def _prefer_agent(ctx: dict, agent: str) -> str:
+
+def _prefer_agent(ctx: dict, agent: str, pinned: bool = False) -> str:
     """A routed task's agent, or another authorized provider when its advisory quota is near.
-    Only for a launch not yet made."""
+    Only for a launch not yet made. A task that pins a model or effort stays where it is: the
+    other provider could not take that model, so it is not compatible."""
     alt = wfbudget.prefer_provider(agent, ctx["usage"], time.time(), wfgraph.providers.PROVIDERS)
+    if alt != agent and pinned:
+        print(f"note: advisory quota for {agent} is near, but the task pins a model or effort "
+              "another provider cannot take; it stays")
+        return agent
     if alt != agent:
         print(f"note: advisory quota for {agent} is near; this task prefers {alt}")
     return alt
@@ -1844,7 +1930,7 @@ def _prefer_agent(ctx: dict, agent: str) -> str:
 def cmd_usage(args, env: dict, home: Path) -> int:
     ctx = _budget_ctx(args, env, home)
     path = _budget_dir(home, env) / "usage.json"
-    doc = dict(ctx["usage"])
+    doc = copy.deepcopy(ctx["usage"])
     changes = []
     if args.set_mode:
         doc["mode"] = args.set_mode
@@ -1870,7 +1956,7 @@ def cmd_usage(args, env: dict, home: Path) -> int:
         if prov not in doc.setdefault("authorized", []):
             doc["authorized"].append(prov)
             changes.append(f"authorized {prov}")
-    ledger_gone = _scope_file(home, env, worktree_name(args.reset)) if args.reset else None
+    ledger_gone = _scope_file(home, env, _task_scope(args.reset)) if args.reset else None
     if ledger_gone:
         changes.append(f"forget ledger {args.reset}")
     if changes:
@@ -1880,26 +1966,34 @@ def cmd_usage(args, env: dict, home: Path) -> int:
             print("Dry run: nothing written. Add --apply.")
             return CHANGES
         if doc != ctx["usage"]:
+            _budget_backup(home, env, path)
             _write_budget_json(path, doc)
         if ledger_gone and ledger_gone.exists():
+            _budget_backup(home, env, ledger_gone)
             ledger_gone.unlink()
         return OK
     _budget_header(ctx, sorted(doc.get("providers", {})), concurrency=True)
     print("authorized providers: " + (", ".join(doc.get("authorized", [])) or "none")
           + " (a near quota moves only the next routed task to one of these)")
     ledgers = _budget_dir(home, env) / "ledgers"
-    names = [_scope_file(home, env, worktree_name(args.task)).name] if args.task else (
+    names = [_scope_file(home, env, _task_scope(args.task)).name] if args.task else (
         sorted(f.name for f in ledgers.glob("*.json")) if ledgers.is_dir() else [])
     if not names:
         print("launches: none recorded")
     for name in names:
         led = _read_budget_json(ledgers / name, "budget ledger")
-        n = len(led.get("launches", []))
+        try:
+            wfbudget.check_ledger(led)
+            prof = led.get("profile") if led.get("profile") in ctx["limits"] else ctx["profile"]
+            cap = wfbudget.effective(ctx["limits"][prof], ctx["mode"])["max_launches"]
+        except wfbudget.BudgetError as exc:
+            raise Refused(f"{name}: {exc}")
         roles = {}
         for e in led.get("launches", []):
             roles[e.get("role")] = roles.get(e.get("role"), 0) + 1
-        print(f"{name[:-5]}: {n}/{ctx['eff']['max_launches']} launches (enforced), profile "
-              f"{led.get('profile', '?')}; " + (", ".join(f"{k} {v}" for k, v in sorted(roles.items())) or "none"))
+        print(f"{name[:-5].rsplit('@', 1)[0]}: {len(led.get('launches', []))}/{cap} launches "
+              f"(enforced), profile {led.get('profile', '?')}; "
+              + (", ".join(f"{k} {v}" for k, v in sorted(roles.items(), key=str)) or "none"))
     return OK
 
 
@@ -1954,7 +2048,8 @@ def cmd_start(args, env: dict, home: Path) -> int:
     if args.kind is not None:
         r = resolve_route(args.kind, args.agent, args.model, args.effort)
         if args.agent is None:  # routed, not chosen: a near advisory quota prefers another provider
-            alt = _prefer_agent(_budget_ctx(args, env, home), r["agent"])
+            alt = _prefer_agent(_budget_ctx(args, env, home, repo), r["agent"],
+                                pinned=bool(args.model or args.effort))
             if alt != r["agent"]:
                 r = resolve_route(args.kind, alt, args.model, args.effort)
         args.agent, args.model = r["agent"], r["model"]
@@ -1979,9 +2074,10 @@ def cmd_start(args, env: dict, home: Path) -> int:
         prompt += GRILL_NOTE
         _note_missing_grilling(args.agent, home, env)
     cmd += ["--agent", args.agent, *_launch_opts(args), "--prompt", prompt]
-    _budget_gate(args, env, home, worktree_name(args.task_id),
-                 KIND_ROLES.get(args.kind, "implementer"), args.agent, args.task_id, args.dry_run)
-    rc = _run_orca(cmd, env, args.dry_run)
+    reserve = _budget_gate(args, env, home, _task_scope(args.task_id, repo),
+                           KIND_ROLES.get(args.kind, "implementer"), args.agent, args.task_id,
+                           repo)
+    rc = _run_orca(cmd, env, args.dry_run, reserve)
     if rc == OK:
         tid = n or args.task_id
         print(f"Next: aw switch {tid} <agent> to hand it over, "
@@ -2003,10 +2099,10 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path) -> int:
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
     cmd = _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
-    _budget_gate(args, env, home, worktree_name(args.task_id),
-                 "reviewer" if role == "reviewer" else "implementer", args.agent, args.task_id,
-                 args.dry_run)
-    return _run_orca(cmd, env, args.dry_run)
+    reserve = _budget_gate(args, env, home, _task_scope(args.task_id),
+                           "reviewer" if role == "reviewer" else "implementer", args.agent,
+                           args.task_id)
+    return _run_orca(cmd, env, args.dry_run, reserve)
 
 
 def cmd_switch(args, env: dict, home: Path) -> int:
@@ -2811,7 +2907,8 @@ def cmd_validate(args, env: dict, home: Path) -> int:
     return OK
 
 
-ROLE_KINDS = {"planner": "plan", "implementer": "feature", "reviewer": "review", "docs": "docs"}
+ROLE_KINDS = {"planner": "plan", "implementer": "feature", "reviewer": "review", "docs": "docs",
+              "reconciler": "feature"}
 LAUNCH_TIMEOUT_SECONDS = 120
 
 
@@ -2834,7 +2931,7 @@ def _task_launch(t: dict, worktree: str | None, ctx: dict | None = None) -> dict
     kind = ROLE_KINDS.get(t.get("role"), "feature")
     r = resolve_route(kind, t.get("provider"), t.get("model"), t.get("effort"))
     if ctx and not t.get("provider"):  # routed, not chosen: a near quota prefers another provider
-        alt = _prefer_agent(ctx, r["agent"])
+        alt = _prefer_agent(ctx, r["agent"], pinned=bool(t.get("model") or t.get("effort")))
         if alt != r["agent"]:
             r = resolve_route(kind, alt, t.get("model"), t.get("effort"))
     notes = []
@@ -2850,7 +2947,7 @@ def _task_launch(t: dict, worktree: str | None, ctx: dict | None = None) -> dict
     selector = worktree or f"name:{worktree_name(t['id'])}"
     cmd = _launch_cmd(selector, r["agent"], r["model"], effort, _task_prompt(t), json_out=True)
     return {"id": t["id"], "agent": r["agent"], "cmd": cmd, "notes": notes,
-            "role": KIND_ROLES.get(kind, "implementer")}
+            "role": TASK_BUDGET_ROLES.get(t.get("role"), "implementer")}
 
 
 def _host_state(env: dict) -> dict:
@@ -3060,7 +3157,9 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
     ledger = _read_budget_json(_scope_file(home, env, scope), "budget ledger")
     sim = ledger
     try:  # every first launch must fit before any starts
-        for tid in sorted(launchable):
+        # reviewers and reconcilers last: they run after the work they check, and mode reserve
+        # keeps the final slot for them
+        for tid in sorted(launchable, key=lambda i: (launches[i]["role"] in wfbudget.CHECKERS, i)):
             sim = _budget_check(ctx, scope, launches[tid]["role"], launches[tid]["agent"], tid,
                                 record=False, ledger=sim)
     except wfbudget.BudgetError as exc:

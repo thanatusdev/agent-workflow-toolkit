@@ -3401,3 +3401,96 @@ class BudgetCommandTests(Base):
         self.assertEqual(self.launches(), 2)  # the first launch and one retry (eco retries: 1)
         self.assertIn("a: budget refused the launch: retries 1 reached", out)
         self.assertIn("a: failed", out)
+
+    # ---- reviewer findings, round 1
+    def test_concurrent_launches_cannot_both_take_the_last_slot(self):
+        ctx = wf._budget_ctx(types.SimpleNamespace(), self.env, self.home)
+        scope = "race@x"
+        results = []
+
+        def go(i):
+            try:
+                wf._budget_check(ctx, scope, "implementer", "codex", f"t{i}", record=True)
+                results.append(True)
+            except wf.wfbudget.BudgetError:
+                results.append(False)
+        threads = [threading.Thread(target=go, args=(i,)) for i in range(12)]
+        [t.start() for t in threads]
+        [t.join() for t in threads]
+        self.assertEqual(results.count(True), 6)  # eco cap, never more
+
+    def test_usage_changes_replace_existing_entries(self):
+        for used in ("9", "1"):
+            self.cli("usage", "--quota", "codex", "--limit", "10", "--used", used, "--apply")
+        self.assertIn("advisory quota 1/10", self.cli("usage")[1])
+        self.cli("usage", "--authorize", "claude", "--apply")
+        self.cli("usage", "--authorize", "gemini", "--apply")
+        self.assertIn("authorized providers: claude, gemini", self.cli("usage")[1])
+        self.cli("usage", "--clear-quota", "codex", "--apply")
+        self.assertNotIn("advisory quota", self.cli("usage")[1])
+
+    def test_ledgers_are_per_repository_and_start_reads_the_target_repos_config(self):
+        a, b = self.tmp / "a", self.tmp / "b"
+        for d in (a, b):
+            d.mkdir()
+            subprocess.run(["git", "init", "-q", str(d)], check=True)
+        self.assertNotEqual(wf._task_scope("22", a), wf._task_scope("22", b))
+        (b / "docs" / "agent").mkdir(parents=True)
+        (b / "docs" / "agent" / "budget.json").write_text('{"profiles": {"eco": {"max_launches": 1}}}')
+        code, out = self.cli("start", "22", "codex", "--repo", str(b), "--dry-run")
+        self.assertIn("max_launches: 1 (enforced)", out)
+
+    def test_reset_makes_a_backup(self):
+        self.switch()
+        code, out = self.cli("usage", "--reset", "22", "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertIn("backup:", out)
+        self.assertTrue(list((self.tmp / "state" / "budget" / "backups").glob("issue-22@*.json")))
+        self.assertIn("launches: none recorded", self.cli("usage")[1])
+
+    def test_a_launch_that_never_reaches_orca_is_not_counted(self):
+        bare = dict(self.env, PATH=str(self.tmp / "empty"))
+        for _ in range(8):
+            code, out = self.cli("switch", "22", "codex", env=bare)
+            self.assertEqual(code, wf.REFUSED)
+            self.assertNotIn("budget:", out)
+        self.assertEqual(self.switch()[0], 0)
+
+    def test_malformed_budget_files_are_refusals(self):
+        cfg = self.tmp / "b.json"
+        cfg.write_text('{"profiles": [1]}')
+        self.assertEqual(self.cli("usage", env=dict(self.env, AW_BUDGET_CONFIG=str(cfg)))[0], wf.REFUSED)
+        usage = self.tmp / "state" / "budget" / "usage.json"
+        usage.parent.mkdir(parents=True)
+        for bad in ('{"providers": []}', '{"providers": {"codex": 1}}', '{"authorized": [1]}',
+                    '{"mode": "x"}'):
+            usage.write_text(bad)
+            self.assertEqual(self.cli("usage")[0], wf.REFUSED, bad)
+
+    def test_reserve_preflight_runs_checkers_last(self):
+        self.cli("usage", "--set-mode", "reserve", "--apply")
+        tasks = [wf_task(f"w{i}", provider="codex") for i in range(5)]
+        tasks.append(wf_task("a-review", [t["id"] for t in tasks], role="reviewer", provider="codex"))
+        code, out = self.cli("workflow", "plan", self.wf_file(*tasks))
+        self.assertEqual(code, 0, out)
+
+    def test_pinned_model_keeps_its_provider(self):
+        self.cli("usage", "--quota", "codex", "--limit", "10", "--used", "9", "--authorize",
+                 "claude", "--apply")
+        code, out = self.cli("start", "fix-1", "--kind", "fix", "x", "--model", "gpt-6.2-sol",
+                             "--dry-run")
+        self.assertIn("--agent codex", out)
+        self.assertIn("pins a model", out)
+        code, out = self.cli("workflow", "plan", self.wf_file(wf_task("a", model="gpt-6.2-sol")),
+                             "--profile", "eco")
+        self.assertIn("--agent codex", out)
+
+    def test_reconciler_role_is_a_valid_workflow_task(self):
+        self.cli("usage", "--set-mode", "protective", "--apply")
+        code, out = self.cli("workflow", "plan", self.wf_file(wf_task("r", role="reconciler",
+                                                                      provider="codex")))
+        self.assertEqual(code, 0, out)
+
+    def test_usage_shows_each_ledgers_own_cap(self):
+        self.switch("--profile", "deep")
+        self.assertIn("issue-22: 1/24 launches (enforced), profile deep", self.cli("usage", "--task", "22")[1])
