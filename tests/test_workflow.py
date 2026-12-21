@@ -848,7 +848,7 @@ class SkillContentTests(unittest.TestCase):
     def test_full_context_hands_off_to_a_fresh_session(self):
         hygiene = RULES.split("## Session hygiene")[1].split("##")[0]
         self.assertIn("smart zone", hygiene)
-        self.assertIn("write the handoff so a fresh session continues", hygiene)
+        self.assertIn("write the handoff and launch a fresh session to continue it", hygiene)
         self.assertNotIn("When context grows, compact it", hygiene)
         handoff = (wf.SKILLS_DIR / "task-handoff" / "SKILL.md").read_text(encoding="utf-8")
         self.assertIn("Promote the task to Normal", handoff)
