@@ -2709,7 +2709,7 @@ class ProviderAdapterTests(Base):
         self.assertIn("--agent codex", self.launches()[0])
         self.assertIn("--agent claude", self.launches()[1])
         self.assertTrue(all("--json" in line for line in self.launches()))
-        self.assertIn("a launched (session s-1", out)
+        self.assertIn("a launched (reference s-1", out)
         self.assertIn("run: 2 done", out)
 
     def test_failed_signal_blocks_dependents(self):
@@ -2727,16 +2727,23 @@ class ProviderAdapterTests(Base):
         self.assertIn("end of input", out)
 
     def test_unparseable_launch_output_is_a_failed_launch(self):
-        for bad in ("not json", "[]", '{"ok": false, "error": {"message": "no worktree"}}',
-                    '{"ok": true}', ""):
+        # a clear refusal fails the task at once and blocks its dependent
+        self.reply.write_text('{"ok": false, "error": {"message": "no worktree"}}')
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
+        code, out = self.run_apply(path, "")
+        self.assertEqual(code, 1)
+        self.assertIn("a: launch failed", out)
+        self.assertEqual(len(self.launches()), 1)
+        # an unreadable exit-0 reply may hide a running agent: ask, do not release the task
+        for bad in ("not json", "[]", '{"ok": true}', "", '{"ok": true, "result": NaN}',
+                    '{"ok": true, "ok": true, "result": {}}', "[" * 3000):
             self.log.unlink(missing_ok=True)
             self.reply.write_text(bad)
-            path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
-            code, out = self.run_apply(path, "done\ndone\n")
+            code, out = self.run_apply(path, "failed\n")
             self.assertEqual(code, 1, bad)
-            self.assertIn("a: launch failed", out)
+            self.assertIn("a: launch result unknown", out)
+            self.assertIn("a may have started", out)
             self.assertIn("a: failed", out)
-            self.assertNotIn("launched (", out)
             self.assertEqual(len(self.launches()), 1)  # b blocked, never launched
 
     def test_orca_nonzero_exit_is_a_failed_launch(self):
@@ -2782,7 +2789,7 @@ class ProviderAdapterTests(Base):
     def test_a_failed_launch_is_never_retried(self):
         self.reply.write_text("not json")
         path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 3})))
-        code, out = self.run_apply(path, "")
+        code, out = self.run_apply(path, "failed\n")
         self.assertEqual(code, 1)
         self.assertEqual(len(self.launches()), 1)
         self.assertIn("a: failed", out)
@@ -2806,15 +2813,15 @@ class ProviderAdapterTests(Base):
         self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "chat", '
                               '"sessionId": "chat-7"}}}')
         out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "done\n")[1]
-        self.assertIn("(session chat-7;", out)
+        self.assertIn("(reference chat-7;", out)
 
     def test_undecodable_and_nul_output_are_failed_launches_not_crashes(self):
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
                           f'printf "LAUNCH\\n" >> "{self.log}"; printf "\\377\\376"')
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
-        code, out = self.run_apply(path, "")
+        code, out = self.run_apply(path, "failed\n")
         self.assertEqual(code, 1)
-        self.assertIn("a: launch failed: orca output is not valid UTF-8", out)
+        self.assertIn("a: launch result unknown: orca output is not valid UTF-8", out)
         self.assertIn("blocked (a dependency failed, never started): b", out)
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
                           f'/bin/cat "{self.reply}"')
@@ -2858,7 +2865,7 @@ class ProviderAdapterTests(Base):
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
                           'printf \'{"ok": true, "result": {"outcome": {"sessionId": "a\\377b"}}}\'')
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
-        code, out = self.run_apply(path, "done\ndone\n")
+        code, out = self.run_apply(path, "failed\n")
         self.assertEqual(code, 1)
         self.assertIn("not valid UTF-8", out)
         self.assertNotIn("a launched", out)
@@ -2904,3 +2911,54 @@ class ProviderAdapterTests(Base):
         done = self.write(wf_data(wf_task("a", provider="codex", status="done"),
                                   wf_task("b", provider="codex")))
         self.assertEqual(self.cli("workflow", "plan", done, "--worktree", "name:s")[0], 0)
+
+    # --- regression tests for the third Codex review
+
+    def test_prompt_not_delivered_is_ambiguous_and_unconfirmed_warns(self):
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", ["a"], provider="codex")))
+        self.reply.write_text('{"ok": true, "result": {"outcome": {"sessionId": "c-1"}, '
+                              '"prompt": {"outcome": "not-delivered"}}}')
+        code, out = self.run_apply(path, "failed\n")
+        self.assertEqual(code, 1)
+        self.assertIn("prompt was not delivered (reference c-1)", out)
+        self.assertEqual(len(self.launches()), 1)
+        self.reply.write_text('{"ok": true, "result": {"outcome": {"sessionId": "c-1"}, '
+                              '"prompt": {"outcome": "unconfirmed"}}}')
+        out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "done\n")[1]
+        self.assertIn("a: warning: orca could not confirm the prompt was delivered", out)
+        self.assertIn("a launched", out)
+
+    def test_terminal_handle_is_shown_as_the_reference(self):
+        self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "terminal", "handle": "term-4"}}}')
+        out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "done\n")[1]
+        self.assertIn("(reference term-4;", out)
+
+    def test_doctor_reports_launch_manual_when_orca_cannot_run(self):
+        self.fake("orca", "exit 127")
+        out = self.cli("doctor")[1]
+        self.assertIn("`orca agent installed` failed", out)
+        self.assertIn("launch manual", out)
+        self.assertNotIn("launch supported", out)
+
+    def test_ambiguous_failure_keeps_the_worktree_and_slot(self):
+        self.reply.write_text("not json")
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        code, out = self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:shared")
+        self.assertEqual(len(self.launches()), 1, out)  # b waits for a signal on a
+
+    def test_a_completed_task_with_a_bad_model_does_not_block_planning(self):
+        path = self.write(wf_data(wf_task("a", status="done", provider="codex", model="display name"),
+                                  wf_task("b", provider="codex")))
+        code, out = self.cli("workflow", "plan", path)
+        self.assertEqual(code, 0, out)
+        self.assertIn("name:b", out)
+
+    def test_many_independent_tasks_plan_quickly(self):
+        import time
+        tasks = [wf_task(f"t{i}", provider="codex") for i in range(1000)]
+        path = self.write(wf_data(*tasks, max_launches=1000)) if "max_launches" in wf_data.__code__.co_varnames \
+            else self.write(dict(wf_data(*tasks), max_launches=1000))
+        start = time.time()
+        code, out = self.cli("workflow", "plan", path)
+        self.assertEqual(code, 0, out[-300:])
+        self.assertLess(time.time() - start, 30)

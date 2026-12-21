@@ -2435,6 +2435,9 @@ def cmd_doctor(args, env: dict, home: Path) -> int:
     host = _host_state(env)
     print(f"orca: {host['orca'] or 'not found on PATH (launches become manual)'}")
     listed = _orca_installed(env)  # authoritative when readable: custom commands, disabled agents
+    usable = bool(host["orca"]) and listed is not None
+    if host["orca"] and listed is None:
+        print("orca: `orca agent installed` failed, so launching is reported as manual")
     for prov, (exe, orca_id) in wfgraph.providers.PROVIDERS.items():
         path = host["cli"][prov]
         if listed is not None:
@@ -2442,7 +2445,7 @@ def cmd_doctor(args, env: dict, home: Path) -> int:
             why = "orca does not list it"
         else:
             ok, shown, why = bool(path), str(path), f"{exe} not on PATH"
-        caps = wfgraph.providers.capabilities(prov, ok, bool(host["orca"]))
+        caps = wfgraph.providers.capabilities(prov, ok, usable)
         print(f"{prov}: {'available (' + shown + ')' if ok else 'unavailable (' + why + ')'}")
         print("  " + ", ".join(f"{c} {caps[c]}" for c in wfgraph.providers.CAPABILITIES))
     return OK  # a missing CLI is a report, not a failure
@@ -2458,21 +2461,24 @@ def _launch_task(launch: dict, env: dict) -> dict:
     try:
         done = subprocess.run([exe, *launch["cmd"][1:]], env=env, capture_output=True,
                               timeout=LAUNCH_TIMEOUT_SECONDS)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:  # ValueError: NUL in an argument
+    except subprocess.TimeoutExpired:
+        raise P.LaunchError(f"orca did not answer within {LAUNCH_TIMEOUT_SECONDS}s", ambiguous=True)
+    except (OSError, ValueError) as exc:  # ValueError: NUL in an argument; nothing started
         raise P.LaunchError(f"could not run orca: {exc}")
     try:
         out = done.stdout.decode("utf-8")
     except UnicodeDecodeError:
-        raise P.LaunchError("orca output is not valid UTF-8")
+        raise P.LaunchError("orca output is not valid UTF-8", ambiguous=True)
     if done.returncode != 0:
         try:
-            detail = P.error_detail(json.loads(out))
+            detail = P.error_detail(P.load_json(out))
         except ValueError:
             detail = ""
         if not detail:
             tail = " ".join(done.stderr.decode("utf-8", errors="replace").split())[:200]
             detail = f": {tail}" if tail else ""
-        raise P.LaunchError(f"orca exited with status {done.returncode}{detail}")
+        raise P.LaunchError(f"orca exited with status {done.returncode}{detail}",
+                            ambiguous="operationId" in detail)
     return P.parse_launch(out)
 
 
@@ -2486,15 +2492,22 @@ def _orca_installed(env: dict, selector: str | None = None) -> set | None:
     cmd = [exe, "agent", "installed"] + (["--worktree", selector] if selector else []) + ["--json"]
     try:
         done = subprocess.run(cmd, env=env, capture_output=True, timeout=LAUNCH_TIMEOUT_SECONDS)
-        agents = json.loads(done.stdout.decode("utf-8", errors="replace"))["result"]["agents"]
+        agents = wfgraph.providers.load_json(done.stdout.decode("utf-8"))["result"]["agents"]
         return {a["id"] for a in agents}
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
         return None
 
 
-def _concurrent_pairs(data: dict, launchable: set) -> list[tuple[str, str]]:
-    """Launchable task pairs where neither depends (transitively) on the other: they may run
-    together. Iterative, so a deep chain cannot overflow the stack."""
+def _concurrent_pairs(data: dict, launchable: set, selector: dict) -> list[tuple[str, str]]:
+    """Launchable task pairs on the same worktree where neither depends (transitively) on the
+    other: they may run together. Only tasks sharing a selector are compared, and the ancestor
+    walk is iterative, so neither many tasks nor a deep chain blows up."""
+    groups: dict[str, list[str]] = {}
+    for i in sorted(launchable):
+        groups.setdefault(selector[i], []).append(i)
+    groups = {k: v for k, v in groups.items() if len(v) > 1}
+    if not groups:
+        return []
     deps = {t["id"]: list(t.get("depends_on", [])) for t in data["tasks"]}
     up: dict[str, set] = {}
     for root in sorted(deps):
@@ -2510,16 +2523,16 @@ def _concurrent_pairs(data: dict, launchable: set) -> list[tuple[str, str]]:
                 continue
             up[node] = set().union(*[{d} | up[d] for d in deps[node]]) if deps[node] else set()
             stack.pop()
-    ids = sorted(launchable)
-    return [(a, b) for n, a in enumerate(ids) for b in ids[n + 1:]
+    return [(a, b) for ids in groups.values() for n, a in enumerate(ids) for b in ids[n + 1:]
             if a not in up[b] and b not in up[a]]
 
 
-def _ask_completion(tid: str, session: str | None) -> bool | None:
+def _ask_completion(tid: str, ref: str | None, unsure: bool = False) -> bool | None:
     """The manual completion signal: a line 'done' or 'failed' on stdin. None at end of input."""
-    where = f" (session {session}; `orca agent show {session}`)" if session else ""
+    where = f" (reference {ref}; chats: `orca agent show {ref}`)" if ref else ""
+    what = "may have started" if unsure else "launched"
     while True:
-        print(f"{tid} launched{where}. Type 'done' or 'failed' when it finishes:", flush=True)
+        print(f"{tid} {what}{where}. Type 'done' or 'failed' when it finishes:", flush=True)
         line = sys.stdin.readline()
         if not line:
             return None
@@ -2528,14 +2541,16 @@ def _ask_completion(tid: str, session: str | None) -> bool | None:
 
 
 def _run_real(data: dict, args, env: dict) -> int:
-    launches = {t["id"]: _task_launch(t, args.worktree) for t in data["tasks"]}
-    selector = {i: launches[i]["cmd"][launches[i]["cmd"].index("--worktree") + 1] for i in launches}
     probe = wfgraph.Scheduler(data, args.concurrency)
     probe.propagate_blocked()  # tasks behind an already-failed dependency never launch
     launchable = {i for i, st in probe.status.items() if st == "pending"}
+    # only tasks that will launch are routed: a finished task's fields are never used
+    launches = {t["id"]: _task_launch(t, args.worktree) for t in data["tasks"]
+                if t["id"] in launchable}
+    selector = {i: launches[i]["cmd"][launches[i]["cmd"].index("--worktree") + 1] for i in launches}
     shared = [f"{a} and {b} ({selector[a]})"
-              for a, b in (_concurrent_pairs(data, launchable) if args.concurrency > 1 else [])
-              if selector[a] == selector[b]]
+              for a, b in (_concurrent_pairs(data, launchable, selector)
+                           if args.concurrency > 1 else [])]
     if shared:
         raise Refused("tasks that can run at the same time would share one worktree: "
                       + "; ".join(shared) + ". Give each its own worktree: use distinct task "
@@ -2554,6 +2569,7 @@ def _run_real(data: dict, args, env: dict) -> int:
             raise Refused("orca does not list these agents as installed: "
                           + ", ".join(sorted(missing)) + "; nothing was launched")
     planned = 0
+    unsure: set = set()
     sched = wfgraph.Scheduler(data, args.concurrency)
     stopped = False
     while not stopped:
@@ -2572,18 +2588,28 @@ def _run_real(data: dict, args, env: dict) -> int:
                 sched.finish(tid, True)  # a dry run assumes success to show the whole order
                 continue
             try:
-                sessions[tid] = _launch_task(ln, env)["session_id"]
+                got = _launch_task(ln, env)
+                sessions[tid] = got["reference"]
+                if got["prompt"] == "unconfirmed":
+                    print(f"{tid}: warning: orca could not confirm the prompt was delivered; "
+                          "check the agent")
             except wfgraph.providers.LaunchError as exc:
-                print(f"{tid}: launch failed: {exc}")
-                # no retry: the first request may have opened an agent already
-                print(f"{tid}: {sched.finish(tid, False, retry=False)}")
+                if exc.ambiguous:
+                    # an agent may be running: keep the task's slot and worktree until a person
+                    # says how it ended (check `orca agent list`); never launch it again
+                    print(f"{tid}: launch result unknown: {exc}")
+                    sessions[tid] = None
+                    unsure.add(tid)
+                else:
+                    print(f"{tid}: launch failed: {exc}")
+                    print(f"{tid}: {sched.finish(tid, False, retry=False)}")
         for tid in sorted(sessions):
-            ok = _ask_completion(tid, sessions[tid])
+            ok = _ask_completion(tid, sessions[tid], tid in unsure)
             if ok is None:
                 print("end of input: stopping; launched tasks are left running")
                 stopped = True
                 break
-            print(f"{tid}: {sched.finish(tid, ok)}")
+            print(f"{tid}: {sched.finish(tid, ok, retry=tid not in unsure)}")
     if not args.apply:
         print("Dry run: nothing launched. Add --apply to launch (worktrees must exist; "
               "see aw start).")

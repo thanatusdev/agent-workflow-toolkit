@@ -30,8 +30,8 @@ REASONS = {
     "launch": "orca agent launch",
     "model": "orca --model",
     "effort": "orca --effort",
-    "session_id": "orca_session_id in the launch --json result",
-    "status": "orca agent show <session id>",
+    "session_id": "outcome.sessionId (chat) or the terminal handle in the launch --json result",
+    "status": "orca agent show <session id> for chats; the runner does not poll it",
     "cancel": "close the agent's tab in Orca; orca has no cancel command",
     "structured_result": "not parsed; confirm completion by hand",
     "usage": "no usage or quota API is used",
@@ -50,8 +50,8 @@ def capabilities(provider: str, cli_found: bool, orca_found: bool) -> dict[str, 
         "launch": via_orca,
         "model": via_orca if provider in MODEL_PROVIDERS else "manual",
         "effort": via_orca if provider in EFFORT_PROVIDERS else "manual",
-        "session_id": via_orca,
-        "status": via_orca,
+        "session_id": via_orca,  # chat session id, else the terminal handle
+        "status": "manual",  # `orca agent show` takes chat session ids; nothing polls it
         "cancel": "manual",
         "structured_result": "manual",
         "usage": "unavailable",
@@ -59,30 +59,67 @@ def capabilities(provider: str, cli_found: bool, orca_found: bool) -> dict[str, 
 
 
 class LaunchError(Exception):
-    """The launch failed, or its output could not be parsed."""
+    """The launch failed, or its output could not be parsed. `ambiguous` means an agent may
+    already be running (the reply was lost, unparseable or its prompt undelivered), so the
+    task keeps its slot and worktree until a person says how it ended."""
+
+    def __init__(self, message: str, ambiguous: bool = False):
+        super().__init__(message)
+        self.ambiguous = ambiguous
+
+
+def _no_duplicates(pairs: list) -> dict:
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate key {k!r}")
+        out[k] = v
+    return out
+
+
+def _no_constant(name: str):
+    raise ValueError(f"{name} is not JSON")
+
+
+def load_json(text: str):
+    """Strict JSON for orca replies: no NaN/Infinity, no duplicate keys, and a reply nested
+    too deeply for the parser is an error, never a crash. Raises ValueError."""
+    try:
+        return json.loads(text, object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+    except RecursionError:
+        raise ValueError("JSON nested too deeply")
 
 
 def parse_launch(stdout: str) -> dict:
     """Parse `orca agent launch --json`: {"ok": true, "result": {...}}. Anything else raises
     LaunchError, whose message carries Orca's error text and operation id when it gave them.
-    Returns {"session_id": str | None, "kind": str | None}; a session id Orca did
-    not report is None (status then falls back to a manual completion signal)."""
+    Returns {"session_id", "reference", "kind"}: `reference` is the chat session id, else the
+    terminal handle, else None (completion is then a manual signal with nothing to look up).
+    A prompt Orca reports as not delivered is an ambiguous failure: the agent exists."""
     try:
-        doc = json.loads(stdout)
+        doc = load_json(stdout)
     except ValueError:
-        raise LaunchError("orca did not print JSON")
+        raise LaunchError("orca did not print valid JSON", ambiguous=True)
     if not isinstance(doc, dict):
-        raise LaunchError("orca JSON is not an object")
+        raise LaunchError("orca JSON is not an object", ambiguous=True)
     if doc.get("ok") is not True:
-        raise LaunchError("orca reported failure" + error_detail(doc))
+        detail = error_detail(doc)
+        raise LaunchError("orca reported failure" + detail, ambiguous="operationId" in detail)
     result = doc.get("result")
     if not isinstance(result, dict):
-        raise LaunchError("orca JSON has no result object")
+        raise LaunchError("orca JSON has no result object", ambiguous=True)
     outcome = result.get("outcome")
     session = outcome.get("sessionId") if isinstance(outcome, dict) else None
     if not (isinstance(session, str) and session):
         session = _find(result, "orca_session_id")
-    return {"session_id": session, "kind": _kind(result)}
+    reference = session or _find(result, "handle")
+    prompt = result.get("prompt")
+    state = prompt.get("outcome") if isinstance(prompt, dict) else None
+    if state == "not-delivered":
+        raise LaunchError("the agent started but its prompt was not delivered"
+                          + (f" (reference {reference})" if reference else ""), ambiguous=True)
+    return {"session_id": session, "reference": reference, "kind": _kind(result),
+            "prompt": state if isinstance(state, str) else None}
 
 
 def _find(node, key: str, depth: int = 0):
