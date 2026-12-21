@@ -1709,11 +1709,7 @@ def resolve_route(kind: str, agent: str | None = None, model: str | None = None,
             "escalated": escalate, "overridden": over}
 
 
-def _visible(text: str) -> str:
-    """Display form of a command: control characters (ANSI escapes, CR, ...) are shown as
-    \\xNN escapes so a task objective cannot rewrite the terminal. Newlines stay."""
-    return "".join(c if (c == "\n" or c.isprintable()) else f"\\x{ord(c):02x}" if ord(c) < 256
-                   else f"\\u{ord(c):04x}" for c in text)
+_visible = wfgraph.providers.visible  # one escaper for every printed external text
 
 
 def effort_status(r: dict) -> str:
@@ -2884,6 +2880,7 @@ def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
     After an unknown launch only 'failed' is accepted: nothing proves an agent exists, so it
     can never count as success. If it did run and finish, mark the task done in the graph
     file and rerun."""
+    ref = _visible(ref) if ref else ref
     if not ref:
         where = ""
     elif session:
@@ -2924,7 +2921,7 @@ def _run_real(data: dict, args, env: dict) -> int:
         raise Refused("a launch argument contains a NUL byte or an unpaired surrogate, which "
                       "no process can receive: "
                       + ", ".join(bad) + "; nothing was launched")
-    shared = [f"{a} and {b} ({selector[a]})"
+    shared = [_visible(f"{a} and {b} ({selector[a]})")
               for a, b in (_concurrent_pairs(data, launchable, selector)
                            if args.concurrency > 1 else [])]
     if shared:
@@ -2977,13 +2974,13 @@ def _run_real(data: dict, args, env: dict) -> int:
                 if exc.ambiguous:
                     # an agent may be running: keep the task's slot and worktree until a person
                     # says how it ended (check `orca agent list`); never launch it again
-                    print(f"{tid}: launch result unknown: {exc}")
+                    print(f"{tid}: launch result unknown: {_visible(exc)}")
                     sessions[tid] = None
                     unsure.add(tid)
                     held[selector[tid]] = tid  # an agent may still be editing this checkout
                     sched.held.add(tid)
                 else:
-                    print(f"{tid}: launch failed: {exc}")
+                    print(f"{tid}: launch failed: {_visible(exc)}")
                     print(f"{tid}: {sched.finish(tid, False, retry=False)}")
         for tid in dry:
             sched.finish(tid, True)
@@ -3000,7 +2997,7 @@ def _run_real(data: dict, args, env: dict) -> int:
     stuck = sorted(i for i in launches if sched.status[i] == "pending" and selector[i] in held)
     if stuck:
         print("not launched (worktree held by an unknown launch: "
-              + ", ".join(sorted({f"{selector[i]} by {held[selector[i]]}" for i in stuck}))
+              + ", ".join(sorted({_visible(f"{selector[i]} by {held[selector[i]]}") for i in stuck}))
               + "): " + ", ".join(stuck))
     if not args.apply:
         print("Dry run: nothing launched. Add --apply to launch (worktrees must exist; "

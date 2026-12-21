@@ -294,7 +294,7 @@ The `orca` flags come from `orca worktree create --help` and `orca agent launch 
 
 Without Orca, use plain `git worktree add` with the same prompts. Either way: one worktree and branch per task, and a `HANDOFF.md` before switching provider. Global rules exist only on hosts where you installed them.
 
-The toolkit calls no model, paid API or MCP. Only `start`, `switch`, `review`, `doctor` and `workflow run --apply` call Orca, when you run them. Only `install-extras --apply` and `review --after-ci` (through `gh`) touch the network. Without Orca the workflow is the same, with `git worktree add` and your terminals.
+The toolkit calls no model, paid API or MCP. Only `start`, `switch`, `review`, `doctor` and `workflow run --apply` call Orca, when you run them. `doctor` and applied workflows also run `orca agent installed`, which can reach a remote host when `ORCA_ENVIRONMENT` or `ORCA_PAIRING_CODE` is set. Only `install-extras --apply` and `review --after-ci` (through `gh`) touch the network. Without Orca the workflow is the same, with `git worktree add` and your terminals.
 
 ### Review limits config
 Optional JSON files set how many review rounds each complexity gets and the stagnation window. Order, lowest first: built-in defaults, global `~/.config/agent-workflow/review.json` (`$XDG_CONFIG_HOME` if set), project `<repo root>/.agent-workflow/review.json`. The project wins per key; a missing file changes nothing.
