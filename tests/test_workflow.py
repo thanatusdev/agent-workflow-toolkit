@@ -1206,6 +1206,28 @@ class OrcaShortcutTests(Base):
         missing = {**env, "ORCA_CLI_COMMAND": str(self.tmp / "nope")}  # never falls back to orca
         self.assertEqual(self.cli("review", "t3", "codex", env=missing)[0], wf.REFUSED)
 
+    def test_a_stale_orca_cli_command_is_ignored_outside_a_supervised_review(self):
+        env = {**self.env, "ORCA_CLI_COMMAND": str(self.tmp / "missing-wrapper")}
+        self.assertEqual(self.cli("review", "t3", "codex", env=env)[0], wf.OK)
+        self.assertEqual(self.orca_args()[:2], ["agent", "launch"])
+
+    def test_a_wrapper_that_cannot_start_is_a_refusal(self):
+        bad = self.tmp / "bad-orca"
+        bad.write_text("#!/nonexistent/interpreter\n")
+        bad.chmod(0o755)
+        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1", "ORCA_CLI_COMMAND": str(bad)}
+        made = []
+        real = tempfile.mkstemp
+        def spy(*a, **k):
+            fd, path = real(*a, **k)
+            made.append(path)
+            return fd, path
+        with mock.patch.object(wf.tempfile, "mkstemp", spy):
+            code, out = self.cli("review", "t3", "codex", env=env)
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertEqual(len(made), 1)
+        self.assertFalse(Path(made[0]).exists())  # the spec is removed
+
     def test_review_outside_an_orca_session_and_other_roles_are_unchanged(self):
         env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1"}
         self.assertEqual(self.cli("review", "t3", "codex")[0], wf.OK)

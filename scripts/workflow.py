@@ -1626,19 +1626,19 @@ REVIEW_NOTE = ("\n<base> is the Base recorded in TASK.md or the latest handoff; 
                "`git merge-base HEAD <the branch it started from>`.")
 
 
-def _run_orca(cmd: list[str], env: dict, dry_run: bool) -> int:
+def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca") -> int:
     print("$ " + " ".join(shlex.quote(c) for c in cmd))
     if dry_run:
         print("Dry run: nothing launched.")
         return OK
-    # Orca exports ORCA_CLI_COMMAND in sessions it starts; its guides say to use that executable
-    # and never fall back to another one.
-    name = env.get("ORCA_CLI_COMMAND") or "orca"
-    exe = shutil.which(name, path=env.get("PATH", ""))
+    exe = shutil.which(exe_name, path=env.get("PATH", ""))
     if not exe:
-        raise Refused(f"'{name}' is not on PATH; run the command above from a shell where it is, "
-                      "or use --dry-run")
-    rc = subprocess.run([exe, *cmd[1:]], env=env).returncode
+        raise Refused(f"'{exe_name}' is not on PATH; run the command above from a shell where it "
+                      "is, or use --dry-run")
+    try:
+        rc = subprocess.run([exe, *cmd[1:]], env=env).returncode
+    except (OSError, ValueError) as exc:  # a wrapper that cannot start: nothing was launched
+        raise Refused(f"could not run {exe_name}: {exc}; nothing was launched")
     if rc != 0:
         print(f"orca exited with status {rc}")
         return REFUSED
@@ -1860,7 +1860,9 @@ def _run_worker(selector: str, agent: str, model: str | None, effort: str | None
         raise Refused(f"cannot write the reviewer spec file: {exc}; nothing was launched")
     cmd[cmd.index("<spec file>")] = path
     try:
-        return _run_orca(cmd, env, False)
+        # Orca exports ORCA_CLI_COMMAND in sessions it starts; its guides say to use that
+        # executable and never fall back to another. Only the supervised launch does so.
+        return _run_orca(cmd, env, False, env.get("ORCA_CLI_COMMAND") or "orca")
     finally:
         _unlink_quietly(path)
 
