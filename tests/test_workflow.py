@@ -1159,7 +1159,7 @@ class OrcaShortcutTests(Base):
         self.assertEqual(args[:2], ["orchestration", "worker-start"])
         opt = lambda name: args[args.index(name) + 1]  # noqa: E731
         self.assertEqual(opt("--environment"), "local")
-        self.assertEqual(opt("--worktree"), "name:t3")
+        self.assertEqual(opt("--worktree"), "current")  # the caller's workspace, not a derived name
         self.assertEqual(opt("--agent"), "codex")
         self.assertEqual(opt("--model"), "m1")
         self.assertNotIn("--prompt", args)
@@ -1175,12 +1175,26 @@ class OrcaShortcutTests(Base):
         self.assertEqual(self.orca_args()[:2], ["orchestration", "worker-start"])
 
     def test_review_dry_run_in_an_orca_session_writes_no_spec_file(self):
-        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1", "TMPDIR": str(self.tmp / "t")}
-        (self.tmp / "t").mkdir()
-        code, out = self.cli("review", "t3", "codex", "--dry-run", env=env)
+        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1"}
+        with mock.patch.object(wf.tempfile, "mkstemp") as mk:
+            code, out = self.cli("review", "t3", "codex", "--dry-run", env=env)
         self.assertEqual(code, wf.OK, out)
         self.assertIn("orca orchestration worker-start --environment local --spec-file", out)
-        self.assertEqual(list((self.tmp / "t").iterdir()), [])
+        mk.assert_not_called()
+        self.assertFalse(self.log.exists())
+
+    def test_review_in_an_orca_session_keeps_an_explicit_worktree(self):
+        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1"}
+        self.assertEqual(self.cli("review", "t3", "codex", "--worktree", "branch:x", env=env)[0],
+                         wf.OK)
+        args = self.orca_args()
+        self.assertEqual(args[args.index("--worktree") + 1], "branch:x")
+
+    def test_review_refuses_when_the_spec_file_cannot_be_written(self):
+        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1"}
+        with mock.patch.object(wf.tempfile, "mkstemp", side_effect=OSError(28, "No space left")):
+            code, out = self.cli("review", "t3", "codex", env=env)
+        self.assertEqual(code, wf.REFUSED, out)
         self.assertFalse(self.log.exists())
 
     def test_review_outside_an_orca_session_and_other_roles_are_unchanged(self):

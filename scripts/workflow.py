@@ -1825,7 +1825,8 @@ def _relaunch(args, env: dict, role: str, note: str) -> int:
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
     if role == "reviewer" and any(env.get(v) for v in ORCA_SESSION_ENVS):
-        return _run_worker(selector, args.agent, args.model, args.effort, prompt, env,
+        # An agent's own workspace is "current"; a derived name:<worktree> may not exist.
+        return _run_worker(args.worktree or "current", args.agent, args.model, args.effort, prompt, env,
                            args.dry_run)
     cmd = _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
     return _run_orca(cmd, env, args.dry_run)
@@ -1845,17 +1846,27 @@ def _run_worker(selector: str, agent: str, model: str | None, effort: str | None
            "<spec file>", "--worktree", selector, "--agent", agent, *_model_opts(model, effort)]
     if dry_run:
         return _run_orca(cmd, env, True)
-    fd, path = tempfile.mkstemp(prefix="aw-review-spec-", suffix=".md")
+    path = None
     try:
+        fd, path = tempfile.mkstemp(prefix="aw-review-spec-", suffix=".md")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(prompt)
-        cmd[cmd.index("<spec file>")] = path
+    except OSError as exc:
+        if path:
+            _unlink_quietly(path)
+        raise Refused(f"cannot write the reviewer spec file: {exc}; nothing was launched")
+    cmd[cmd.index("<spec file>")] = path
+    try:
         return _run_orca(cmd, env, False)
     finally:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+        _unlink_quietly(path)
+
+
+def _unlink_quietly(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 def cmd_switch(args, env: dict, home: Path) -> int:
