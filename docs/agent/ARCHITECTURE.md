@@ -13,7 +13,7 @@ A map for agents and new contributors. Keep it to what the code layout doesn't m
 | Global targets and skills | `scripts/workflow.py` (global targets, global skills) | Resolve each CLI's instruction file and skill dir (env vars, `@`-imports, shared files) |
 | Project docs and checks | `scripts/workflow.py` (project docs, check-project) | `bootstrap-project`, `new-task`, `check-project` |
 | Claude settings | `scripts/workflow.py` (claude settings), `hooks/context_guard.py` | Merge the context-guard hook, compact window and model into Claude's `settings.json`; `settings-owned.json` records what the toolkit set |
-| Prompts and Orca | `scripts/workflow.py` (launch prompts, orca shortcuts) | `prompt`, `start`, `switch`, `review` |
+| Prompts and Orca | `scripts/workflow.py` (launch prompts, orca shortcuts) | `prompt`, `route`, `start`, `switch`, `review`; `ROUTES` is the one routing table behind `route` and `start --kind` |
 | Sources | `global/`, `skills/`, `templates/` | What gets installed; the only place to edit it |
 | Tests and demo | `tests/`, `examples/` | Unit tests; end-to-end demo against temp fixtures |
 
