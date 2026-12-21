@@ -2903,6 +2903,27 @@ class ProviderAdapterTests(Base):
                 self.assertIn("locked by another runner", out)
         self.assertEqual(self.launches(), [])
 
+    def test_replaced_file_keeps_its_lock_and_a_vanished_one_is_refused(self):
+        path = Path(self.write(wf_data(wf_task("a", provider="codex"))))
+        R = wf.wfgraph.runstore
+        store = R.RunStore(self.tmp / "state" / "runs", R.run_id(path), wf.atomic_write,
+                           R.file_identity(path))
+        with store.lock():
+            new = self.tmp / "new.json"  # an editor's atomic save: same name, new inode
+            new.write_text(path.read_text())
+            os.replace(new, path)
+            alias = path.with_name(path.name.upper())
+            if alias.exists():  # case-insensitive filesystem: the other spelling
+                code, out = self.cli("workflow", "run", str(alias), "--apply")
+                self.assertEqual(code, 2, out)
+                self.assertIn("locked by another runner", out)
+        gone = Path(self.write(wf_data(wf_task("a", provider="codex"))))
+        with mock.patch.object(wf.wfgraph.runstore, "file_identity", return_value=None):
+            code, out = self.cli("workflow", "run", str(gone), "--apply")
+        self.assertEqual(code, 2, out)
+        self.assertIn("cannot identify", out)
+        self.assertEqual(self.launches(), [])
+
     def test_malformed_state_and_bad_state_root_are_refused_not_crashes(self):
         path = self.write(wf_data(wf_task("a", provider="codex")))
         self.run_apply(path, "done\n")

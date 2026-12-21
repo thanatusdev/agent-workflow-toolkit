@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 import json
 import os
+import unicodedata
 from pathlib import Path
 
 STATE_VERSION = 1
@@ -39,13 +40,21 @@ def workflow_digest(data: dict) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
 
-def file_identity(path: Path) -> str | None:
-    """`<device>-<inode>` of an existing file: the same for every name that reaches it."""
+def file_identity(path: Path) -> tuple[str, ...] | None:
+    """Keys every name of a workflow file shares, or None when it cannot be read (callers
+    refuse then: a run without its identity locks could run twice). The file's `<device>-<inode>`
+    covers hard links and symlinks; the parent directory's `<device>-<inode>` plus the folded
+    base name (Unicode NFC, case) covers case and normalization variants and survives an editor
+    replacing the file with a new inode. Folding can make two files that differ only in case
+    share a lock on a case-sensitive filesystem; that only refuses them while one runs."""
+    p = Path(path).expanduser()
     try:
-        st = os.stat(Path(path).expanduser())
+        st, parent = os.stat(p), os.stat(p.parent)
     except OSError:
         return None
-    return f"{st.st_dev}-{st.st_ino}"
+    name = unicodedata.normalize("NFC", p.name).casefold()
+    return (f"{st.st_dev}-{st.st_ino}",
+            f"{parent.st_dev}-{parent.st_ino}-" + hashlib.sha256(name.encode()).hexdigest()[:16])
 
 
 @contextlib.contextmanager
@@ -88,7 +97,7 @@ def _exclusive(lock_path: Path):
 
 
 class RunStore:
-    def __init__(self, root: Path, rid: str, write, identity: str | None = None):
+    def __init__(self, root: Path, rid: str, write, identity: tuple[str, ...] | None = None):
         self.identity = identity  # see file_identity
         self.dir = Path(root) / rid
         self.path = self.dir / "state.json"
@@ -98,17 +107,14 @@ class RunStore:
     @contextlib.contextmanager
     def lock(self):
         """Hold the run lock for the block; a second runner is refused, never queued. Two locks
-        are taken: one per run id (the resolved path) and one per file identity (device and
-        inode), so a case variant, a Unicode-equivalent name or a hard link of the workflow
+        are taken: one per run id (the resolved path) and one per file identity key (see
+        file_identity), so a case variant, a Unicode-equivalent name or a hard link of the workflow
         file, which resolve to other paths, still meet the same lock."""
         with contextlib.ExitStack() as stack:
             stack.enter_context(_exclusive(self.lock_path))
-            if self.identity:
-                stack.enter_context(_exclusive(self.identity_lock()))
+            for key in self.identity or ():
+                stack.enter_context(_exclusive(self.dir.parent / ".identity" / f"{key}.lock"))
             yield
-
-    def identity_lock(self) -> Path:
-        return self.dir.parent / ".identity" / f"{self.identity}.lock"
 
     def load(self) -> dict | None:
         """The stored state, or None when the run has none yet."""

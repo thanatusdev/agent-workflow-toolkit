@@ -3594,9 +3594,13 @@ def cmd_run(args, env: dict, home: Path) -> int:
             raise Refused("--fail only applies to --mock")
         if not args.apply:
             return _run_real(data, args, env, home)
+        identity = wfgraph.runstore.file_identity(Path(args.file))
+        if identity is None:
+            raise Refused(f"cannot identify {_plain(args.file)} for the run lock (moved or "
+                          "removed since it was read?)")
         store = wfgraph.runstore.RunStore(state_dir(home, env) / "runs",
                                           wfgraph.runstore.run_id(Path(args.file)), atomic_write,
-                                          wfgraph.runstore.file_identity(Path(args.file)))
+                                          identity)
         try:
             with store.lock():
                 wfgraph.runstore.refuse_unfinished(store.load(), store.path)
