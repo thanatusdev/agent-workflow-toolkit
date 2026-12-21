@@ -2599,9 +2599,17 @@ def _run_real(data: dict, args, env: dict) -> int:
     launches = {t["id"]: _task_launch(t, args.worktree) for t in data["tasks"]
                 if t["id"] in launchable}
     selector = {i: launches[i]["cmd"][launches[i]["cmd"].index("--worktree") + 1] for i in launches}
-    bad = sorted(i for i, ln in launches.items() if any("\0" in c for c in ln["cmd"]))
+    def sendable(c: str) -> bool:
+        try:
+            c.encode("utf-8")
+        except UnicodeEncodeError:  # an unpaired surrogate cannot be printed or passed on
+            return False
+        return "\0" not in c
+
+    bad = sorted(i for i, ln in launches.items() if not all(sendable(c) for c in ln["cmd"]))
     if bad:
-        raise Refused("a launch argument contains a NUL byte, which no process can receive: "
+        raise Refused("a launch argument contains a NUL byte or an unpaired surrogate, which "
+                      "no process can receive: "
                       + ", ".join(bad) + "; nothing was launched")
     shared = [f"{a} and {b} ({selector[a]})"
               for a, b in (_concurrent_pairs(data, launchable, selector)
@@ -2634,6 +2642,7 @@ def _run_real(data: dict, args, env: dict) -> int:
             break
         sessions = {}
         isession = {}
+        dry = []
         for tid in batch:
             sched.start(tid)
             ln = launches[tid]
@@ -2642,7 +2651,7 @@ def _run_real(data: dict, args, env: dict) -> int:
                 print(f"  note: {note}")
             planned += 1
             if not args.apply:
-                sched.finish(tid, True)  # a dry run assumes success to show the whole order
+                dry.append(tid)  # a dry run assumes success, after the whole batch has started
                 continue
             try:
                 got = _launch_task(ln, env)
@@ -2663,6 +2672,8 @@ def _run_real(data: dict, args, env: dict) -> int:
                 else:
                     print(f"{tid}: launch failed: {exc}")
                     print(f"{tid}: {sched.finish(tid, False, retry=False)}")
+        for tid in dry:
+            sched.finish(tid, True)
         for tid in sorted(sessions):
             ok = _ask_completion(tid, sessions[tid], tid in unsure, isession.get(tid, True))
             if ok is None:

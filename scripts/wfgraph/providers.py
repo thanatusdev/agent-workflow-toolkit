@@ -108,28 +108,31 @@ def parse_launch(stdout: str) -> dict:
     if doc.get("ok") is not True:
         detail = error_detail(doc)
         raise LaunchError("orca reported failure" + detail, ambiguous=not clear_refusal(doc))
+    op = _find(doc, "operationId")
+    recover = (f" (operationId {op}; recover with --retry-launch, do not relaunch)" if op else "")
     result = doc.get("result")
     if not isinstance(result, dict):
-        raise LaunchError("orca JSON has no result object", ambiguous=True)
+        raise LaunchError("orca JSON has no result object" + recover, ambiguous=True)
     outcome = result.get("outcome")
     if not (isinstance(outcome, dict) and outcome.get("kind") in LAUNCH_KINDS):
         # a launch always reports which surface it started
-        raise LaunchError("orca result has no launch outcome", ambiguous=True)
-    session = outcome.get("sessionId") if isinstance(outcome, dict) else None
-    if not (isinstance(session, str) and session):
-        session = _find(result, "orca_session_id")
+        raise LaunchError("orca result has no launch outcome" + recover, ambiguous=True)
     handle = outcome.get("handle") if isinstance(outcome.get("handle"), str) else None
-    reference = session or handle  # the handle is read from outcome.handle only
-    if outcome.get("kind") == "terminal" and not handle:
-        raise LaunchError("orca terminal launch reported no handle", ambiguous=True)
+    if outcome["kind"] == "terminal":
+        if not handle:
+            raise LaunchError("orca terminal launch reported no handle" + recover, ambiguous=True)
+        session = None  # a terminal is found by its handle, never by an unrelated chat id
+    else:
+        session = outcome.get("sessionId")
+        if not (isinstance(session, str) and session):
+            session = _find(result, "orca_session_id")
+    reference = session or handle
     prompt = result.get("prompt")
     state = prompt.get("outcome") if isinstance(prompt, dict) else None
-    op = _find(doc, "operationId")
     if state == "not-delivered":
         raise LaunchError("the agent started but its prompt was not delivered"
                           + (f" (reference {reference})" if reference else "")
-                          + (f" (operationId {op}; recover with --retry-launch, do not relaunch)"
-                             if op else ""), ambiguous=True)
+                          + recover, ambiguous=True)
     return {"session_id": session, "reference": reference, "kind": _kind(result),
             "prompt": state if isinstance(state, str) else None}
 

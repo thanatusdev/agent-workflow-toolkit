@@ -3128,3 +3128,35 @@ class ProviderAdapterTests(Base):
 
     def test_doctor_says_launch_is_not_probed(self):
         self.assertIn("launch support is not probed", self.cli("doctor")[1])
+
+    # --- regression tests for the tenth Codex review
+
+    def test_dry_run_starts_the_whole_batch_before_finishing_it(self):
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("z", provider="codex"),
+                                  wf_task("b", ["a"], provider="codex"), wf_task("c", ["a"], provider="codex")))
+        code, out = self.cli("workflow", "plan", path, "--concurrency", "2")
+        self.assertEqual(code, 0, out[-300:])
+        self.assertIn("plan: 4 launches", out)
+
+    def test_unpaired_surrogate_is_refused_before_anything_launches(self):
+        path = self.tmp / "wf.json"
+        path.write_text(json.dumps(wf_data(wf_task("a", provider="codex"),
+                                           wf_task("b", provider="codex", objective="x\ud800y"))))
+        for argv in (("plan", str(path)), ("run", str(path), "--apply")):
+            code, out = self.cli("workflow", *argv)
+            self.assertEqual(code, 2, out)
+        self.assertEqual(self.launches(), [])
+
+    def test_operation_id_survives_a_malformed_result(self):
+        for body in ('{"ok": true, "operationId": "op-42", "result": {"outcome": {"kind": "terminal"}}}',
+                     '{"ok": true, "operationId": "op-42", "result": {}}'):
+            self.reply.write_text(body)
+            out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "failed\n")[1]
+            self.assertIn("operationId op-42", out)
+
+    def test_terminal_handle_wins_over_an_unrelated_chat_id(self):
+        self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "terminal", "handle": "term-4"}, '
+                              '"receipt": {"orca_session_id": "other-chat"}}}')
+        out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "done\n")[1]
+        self.assertIn("terminal handle term-4", out)
+        self.assertNotIn("other-chat", out)
