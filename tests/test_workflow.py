@@ -825,8 +825,11 @@ class SkillContentTests(unittest.TestCase):
             self.assertIn(token, prompts["reviewer"])
         for token in ("contest", "fixed", "deferred"):
             self.assertIn(token, prompts["implementer"])
+        self.assertIn("blocks only if it violates a requirement or gate", prompts["reviewer"])
+        self.assertIn("goes to the human", prompts["implementer"])
         checklist = (wf.TEMPLATES / "REVIEW_CHECKLIST.md").read_text(encoding="utf-8")
-        for token in ("P0", "P3", "evidence", "contest"):
+        for token in ("P0", "P3", "evidence", "contest", "blocks only if it violates a requirement or gate",
+                      "never force another round", "escalate to the owner"):
             self.assertIn(token, checklist)
 
     def test_skills_cover_both_trackers(self):

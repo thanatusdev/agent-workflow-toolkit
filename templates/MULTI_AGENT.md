@@ -41,7 +41,7 @@ Flag open questions instead of guessing. Report with <REPORT>.
 Implement task <ID> on its branch. Read AGENTS.md and the task record, <TASK>; load other context only as needed.
 Make the minimal change that meets the acceptance criteria, with tests. Run the validation commands from AGENTS.md.
 Stop and ask if blocked or if scope must grow. Report with <REPORT>.
-When fixing review findings: fix each valid blocker (P0, P1, or P2 that violates a requirement or gate); you may contest an incorrect finding with evidence. Report one line per finding: fixed (commit), contested (evidence) or deferred (reason).
+When fixing review findings: fix each valid blocker (P0, P1, or P2 that violates a requirement or gate); you may contest an incorrect finding with evidence; a contested blocker the reviewer maintains goes to the human, not another fix round. Report one line per finding: fixed (commit), contested (evidence) or deferred (reason).
 ```
 
 **Reviewer**

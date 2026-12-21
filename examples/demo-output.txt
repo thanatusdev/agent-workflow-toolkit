@@ -2,11 +2,11 @@
 
 $ workflow.py plan-global --home <tmp>/home --targets claude,codex,antigravity,gemini
 [claude] <tmp>/home/.claude/CLAUDE.md
-  action: append managed block (51 lines); existing text is left untouched
+  action: append managed block (52 lines); existing text is left untouched
 [codex] <tmp>/home/.codex/AGENTS.md
-  action: create file containing the managed block (51 lines)
+  action: create file containing the managed block (52 lines)
 [antigravity] <tmp>/home/.gemini/GEMINI.md
-  action: create file containing the managed block (51 lines)
+  action: create file containing the managed block (52 lines)
 note: gemini: same file as antigravity, handled once
 [skills: claude] <tmp>/home/.claude/skills
   task-handoff: install (1 file)
@@ -21,9 +21,9 @@ Dry run: nothing written. Rerun with --apply to install (3 file(s) and 4 skill(s
 
 $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply
 [claude] <tmp>/home/.claude/CLAUDE.md
-  action: append managed block (51 lines); existing text is left untouched
+  action: append managed block (52 lines); existing text is left untouched
 [codex] <tmp>/home/.codex/AGENTS.md
-  action: create file containing the managed block (51 lines)
+  action: create file containing the managed block (52 lines)
 [skills: claude] <tmp>/home/.claude/skills
   task-handoff: install (1 file)
   task-sizing: install (1 file)
@@ -31,8 +31,8 @@ $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply
   task-handoff: install (1 file)
   task-sizing: install (1 file)
 
-Applied to 2 file(s) and 4 skill(s). Backup id: 20261221T185408Z
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T185408Z --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261221T195127Z
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T195127Z --apply
 [exit 0]
 
 $ workflow.py check-global --home <tmp>/home --targets claude,codex
@@ -47,7 +47,7 @@ $ workflow.py check-global --home <tmp>/home --targets claude,codex
 # My personal preferences
 Use British spelling.
 
-<!-- BEGIN agent-workflow:global v=1.0.0 sha256=da84e34c481a (managed by agent-workflow; edit global/AGENT_RULES.md in the toolkit and reinstall) -->
+<!-- BEGIN agent-workflow:global v=1.0.0 sha256=1dfbab9fa7ca (managed by agent-workflow; edit global/AGENT_RULES.md in the toolkit and reinstall) -->
 # Global agent rules
 
 
@@ -109,8 +109,8 @@ $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply --
   task-handoff: no change (already current)
   task-sizing: update in place (1 file changed)
 
-Applied to 1 skill(s). Backup id: 20261221T185408Z-1
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T185408Z-1 --apply
+Applied to 1 skill(s). Backup id: 20261221T195127Z-1
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T195127Z-1 --apply
 [exit 0]
 
 ### Precedence problem: a Codex override file hides AGENTS.md
@@ -134,20 +134,20 @@ $ workflow.py uninstall-global --home <tmp>/home --targets claude,codex --apply
   task-handoff: remove the files agent-workflow installed
   task-sizing: remove the files agent-workflow installed
 
-Applied to 2 file(s) and 4 skill(s). Backup id: 20261221T185408Z-2
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T185408Z-2 --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261221T195127Z-2
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261221T195127Z-2 --apply
 [exit 0]
 --- CLAUDE.md after uninstall ---
 # My personal preferences
 Use British spelling.
 
 $ workflow.py backups --home <tmp>/home
-20261221T185408Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
-20261221T185408Z-1  install-global  <tmp>/home/.agents/skills/task-sizing/SKILL.md
-20261221T185408Z-2  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
+20261221T195127Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
+20261221T195127Z-1  install-global  <tmp>/home/.agents/skills/task-sizing/SKILL.md
+20261221T195127Z-2  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
 [exit 0]
 
-$ workflow.py restore 20261221T185408Z-2 --home <tmp>/home --apply
+$ workflow.py restore 20261221T195127Z-2 --home <tmp>/home --apply
 <tmp>/home/.claude/CLAUDE.md: restore previous content
 <tmp>/home/.codex/AGENTS.md: restore previous content
 <tmp>/home/.claude/skills/task-handoff/SKILL.md: restore previous content
@@ -159,13 +159,13 @@ $ workflow.py restore 20261221T185408Z-2 --home <tmp>/home --apply
 <tmp>/home/.agents/skills/task-sizing/SKILL.md: restore previous content
 <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json: restore previous content
 
-Restored. The state before this restore is saved as backup 20261221T185409Z.
+Restored. The state before this restore is saved as backup 20261221T195127Z-3.
 [exit 0]
 --- CLAUDE.md after restore (first 4 lines) ---
 # My personal preferences
 Use British spelling.
 
-<!-- BEGIN agent-workflow:global v=1.0.0 sha256=da84e34c481a (managed by agent-workflow; edit global/AGENT_RULES.md in the toolkit and reinstall) -->
+<!-- BEGIN agent-workflow:global v=1.0.0 sha256=1dfbab9fa7ca (managed by agent-workflow; edit global/AGENT_RULES.md in the toolkit and reinstall) -->
 
 ### New repository
 
@@ -221,6 +221,7 @@ $ workflow.py prompt implementer T-1
 Implement task T-1 on its branch. Read AGENTS.md and the task record, docs/agent/tasks/T-1/TASK.md; load other context only as needed.
 Make the minimal change that meets the acceptance criteria, with tests. Run the validation commands from AGENTS.md.
 Stop and ask if blocked or if scope must grow. Report with docs/agent/tasks/T-1/HANDOFF.md.
+When fixing review findings: fix each valid blocker (P0, P1, or P2 that violates a requirement or gate); you may contest an incorrect finding with evidence; a contested blocker the reviewer maintains goes to the human, not another fix round. Report one line per finding: fixed (commit), contested (evidence) or deferred (reason).
 [exit 0]
 
 $ workflow.py install-extras --home <tmp>/home --targets claude,codex
@@ -235,7 +236,7 @@ Dry run: nothing downloaded. --apply runs the command(s) above: npx fetches skil
 $ workflow.py new-task <tmp>/new-repo T-1 --home <tmp>/home --apply
   create docs/agent/tasks/T-1/TASK.md
   create docs/agent/tasks/T-1/HANDOFF.md
-  base b7add95, branch feat/T-1
+  base 5d9f052, branch feat/T-1
 
 Created. Commit these files on the task's branch.
 [exit 0]
