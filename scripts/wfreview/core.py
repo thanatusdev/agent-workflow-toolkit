@@ -47,13 +47,16 @@ def make_policy(complexity: str, overrides: dict | None = None,
 
 
 def _norm(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z\s]", " ", str(text).lower())).strip()
+    """Lowercase words and numbers; line references are dropped so a shifted line does not make
+    a new finding, but other numbers (HTTP 401 vs 403) stay."""
+    t = re.sub(r"\blines?\s*\d+(?:\s*-\s*\d+)?|:\d+\b", " ", str(text).lower())
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", t)).strip()
 
 
 def fingerprint(file: str, category: str, description: str) -> str:
     """Stable id of a problem across rounds: path, category and the description's words
     (digits and punctuation dropped, so a shifted line number does not make a new finding)."""
-    path = str(file).replace("\\", "/").lstrip("./")
+    path = re.sub(r"^(?:\./)+", "", str(file).replace("\\", "/"))
     raw = "\x00".join((path, _norm(category), _norm(description)))
     return hashlib.sha256(raw.encode()).hexdigest()[:12]
 
@@ -80,7 +83,12 @@ def _check(raw: dict) -> dict:
     line = raw.get("line")
     if line is not None and (type(line) is not int or line < 1):
         raise ReviewError("line must be a positive integer")
-    blocking = is_blocking(sev, raw.get("violates_gate", False))
+    gate = raw.get("violates_gate", False)
+    if type(gate) is not bool:
+        raise ReviewError("violates_gate must be true or false")
+    if raw.get("regression_of") is not None and not isinstance(raw["regression_of"], str):
+        raise ReviewError("regression_of must be a finding id")
+    blocking = is_blocking(sev, gate)
     evidence = str(raw.get("evidence") or "").strip()
     if blocking and not evidence:
         raise ReviewError(f"blocking finding in {raw['file']} needs evidence and a justification")
@@ -141,9 +149,13 @@ class Review:
         implementer marked resolved. All input is validated before anything changes."""
         checked = [_check(f) for f in findings]
         verdicts = verdicts or []
+        seen: set = set()
         for v in verdicts:
-            if self.get(v.get("id", ""))["status"] != "resolved":
-                raise ReviewError(f"verdict for {v.get('id')} but it is not resolved")
+            if not isinstance(v, dict) or not isinstance(v.get("id"), str) or type(v.get("ok")) is not bool:
+                raise ReviewError("a verdict needs a string id and a true/false ok")
+            if v["id"] in seen or self.get(v["id"])["status"] != "resolved":
+                raise ReviewError(f"verdict for {v['id']} but it is not resolved, or given twice")
+            seen.add(v["id"])
         self.round += 1
         for v in verdicts:
             f = self.get(v["id"])
@@ -169,10 +181,14 @@ class Review:
             if not c["blocking"]:
                 out["deferred"].append(f["id"])
             return
-        # Same problem again: only new evidence re-opens a closed discussion.
-        if old["status"] in ("resolved", "verified", "rejected") and c["evidence"] != old["evidence"]:
-            old.update(severity=c["severity"], blocking=c["blocking"], evidence=c["evidence"],
-                       status="open" if c["blocking"] else "deferred", disputed=False,
+        # Same problem again. A blocking report re-opens a finding that was deferred, resolved
+        # or verified (the fix did not hold, or it is a regression), and a rejected one only
+        # with new evidence. A non-blocking report never changes anything: it cannot clear a
+        # blocker or downgrade it.
+        if c["blocking"] and (old["status"] in ("deferred", "resolved", "verified")
+                              or (old["status"] == "rejected" and c["evidence"] != old["evidence"])):
+            old.update(severity=c["severity"], confidence=c["confidence"], blocking=True,
+                       evidence=c["evidence"], status="open", disputed=False, fix_commit=None,
                        reopened=old["reopened"] + 1, regression_of=c["regression_of"])
             out["reopened"].append(old["id"])
         else:
@@ -221,13 +237,15 @@ class Review:
         if self.disputed():
             ids = ", ".join(f["id"] for f in self.disputed())
             return Decision("blocked", f"disagreement on blocking finding(s) {ids}: human decision")
+        if budget_exhausted:
+            return Decision("blocked", "review budget exhausted: never an approval, human decision")
         max_rounds = self.policy["max_rounds"]
         if self.round == 0:
-            if max_rounds == 0:
-                return Decision("approved", "independent review not required for this complexity")
-            if budget_exhausted:
-                return Decision("blocked", "review budget exhausted before the initial review")
-            return Decision("review", "initial review of the full task diff")
+            if max_rounds > 0:
+                return Decision("review", "initial review of the full task diff")
+            if not criteria_met:
+                return Decision("fix", "acceptance criteria not met")
+            return Decision("approved", "independent review not required for this complexity")
         pending = self.blockers()
         if not pending and criteria_met:
             return Decision("approved", "checks pass, criteria met, no valid blocking finding")
@@ -235,8 +253,6 @@ class Review:
             return Decision("blocked", f"no progress in {self.stagnation} rounds: human decision")
         if self.round >= max_rounds:
             return Decision("blocked", f"round limit {max_rounds} reached with unresolved work")
-        if budget_exhausted:
-            return Decision("blocked", "review budget exhausted with unresolved work")
         if any(f["status"] == "open" for f in pending) or not criteria_met:
             return Decision("fix", "fix valid blocking findings or unmet criteria")
         return Decision("review", "follow-up review of the fixes (delta only)")

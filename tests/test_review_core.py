@@ -151,6 +151,72 @@ class DedupeTests(unittest.TestCase):
         self.assertEqual((out["reopened"], r.get("F-001")["status"]), (["F-001"], "open"))
 
 
+class ReviewRoundTwoTests(unittest.TestCase):
+    """Regressions for the independent review of #31."""
+
+    def test_simple_task_with_unmet_criteria_is_not_approved(self):
+        self.assertEqual(rv.Review("simple").decide(criteria_met=False).action, "fix")
+
+    def test_blocker_with_new_evidence_upgrades_a_deferred_duplicate(self):
+        r = rv.Review("complex")
+        r.report([finding("P3", evidence="")])
+        out = r.report([finding("P1", evidence="crashes on empty input")])
+        self.assertEqual((out["reopened"], r.get("F-001")["status"]), (["F-001"], "open"))
+        self.assertEqual(r.decide().action, "fix")
+
+    def test_verified_blocker_recurring_with_same_evidence_reopens(self):
+        r = rv.Review("critical")
+        r.report([finding()])
+        r.resolve("F-001", "c1")
+        r.report([], verdicts=[{"id": "F-001", "ok": True, "result": "ok"}])
+        r.report([finding()])
+        self.assertEqual(r.get("F-001")["status"], "open")
+        self.assertNotEqual(r.decide().action, "approved")
+
+    def test_non_blocking_report_cannot_clear_a_resolved_blocker(self):
+        r = rv.Review("complex")
+        r.report([finding()])
+        r.resolve("F-001", "c1")
+        r.report([finding("P3", evidence="style only")])
+        self.assertEqual(r.get("F-001")["status"], "resolved")
+        self.assertEqual(r.decide().action, "review")
+
+    def test_verdict_ok_must_be_boolean(self):
+        r = rv.Review("complex")
+        r.report([finding()])
+        r.resolve("F-001", "c1")
+        for bad in ("false", 1, None):
+            with self.assertRaises(rv.ReviewError):
+                r.report([], verdicts=[{"id": "F-001", "ok": bad, "result": "x"}])
+        self.assertEqual((r.round, r.get("F-001")["status"]), (1, "resolved"))
+
+    def test_duplicate_verdicts_refused(self):
+        r = rv.Review("complex")
+        r.report([finding()])
+        r.resolve("F-001", "c1")
+        v = {"id": "F-001", "ok": True, "result": "x"}
+        with self.assertRaises(rv.ReviewError):
+            r.report([], verdicts=[v, v])
+
+    def test_violates_gate_must_be_boolean(self):
+        with self.assertRaises(rv.ReviewError):
+            rv.Review().report([finding("P2", violates_gate="false")])
+
+    def test_fingerprint_keeps_dot_directories_and_numbers_apart(self):
+        self.assertNotEqual(rv.fingerprint(".github/rules.py", "", "x"),
+                            rv.fingerprint("github/rules.py", "", "x"))
+        self.assertNotEqual(rv.fingerprint("a.py", "auth", "HTTP 401 accepted"),
+                            rv.fingerprint("a.py", "auth", "HTTP 403 accepted"))
+        self.assertEqual(rv.fingerprint("a.py", "", "bug at line 4"),
+                         rv.fingerprint("a.py", "", "bug at line 90"))
+
+    def test_p2_deferred_cannot_absorb_a_distinct_blocker(self):
+        r = rv.Review("complex")
+        r.report([finding("P3", desc="HTTP 401 accepted", evidence="")])
+        out = r.report([finding("P1", desc="HTTP 403 accepted", evidence="curl returns 200")])
+        self.assertEqual(out["new"], ["F-002"])
+
+
 class RegressionTests(unittest.TestCase):
     def test_fix_that_fails_verification_reopens(self):
         r = rv.Review("complex")
@@ -230,10 +296,13 @@ class LimitTests(unittest.TestCase):
         r.report([finding()])
         self.assertEqual(r.decide(budget_exhausted=True).action, "blocked")
 
-    def test_budget_exhausted_after_clean_review_is_still_approved(self):
+    def test_budget_exhausted_after_clean_review_is_blocked(self):
         r = rv.Review("medium")
         r.report([])
-        self.assertEqual(r.decide(budget_exhausted=True).action, "approved")
+        self.assertEqual(r.decide(budget_exhausted=True).action, "blocked")
+
+    def test_budget_exhausted_blocks_simple_task(self):
+        self.assertEqual(rv.Review("simple").decide(budget_exhausted=True).action, "blocked")
 
     def test_unverified_fix_at_limit_is_blocked(self):
         r = rv.Review("medium")
