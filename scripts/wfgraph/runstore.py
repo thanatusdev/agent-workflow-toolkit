@@ -219,13 +219,21 @@ def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None) -> t
     kept only if its inputs digest and output hashes still equal the recorded ones; anything
     changed goes back to pending. A failed task stays failed. A blocked one starts over."""
     now = fingerprints(data, base, bases)
+    in_graph = {t["id"] for t in data["tasks"]}
+    for tid, e in sorted(doc["tasks"].items()):
+        if tid not in in_graph and e.get("status") == "running":
+            raise RunStoreError(f"task {tid} was running when this run stopped but is no longer "
+                                "in the workflow; put it back to settle it, or remove the run "
+                                "state after checking `orca agent list`")
     status: dict[str, str] = {}
     recover: dict[str, dict] = {}
     for t in data["tasks"]:
         tid = t["id"]
         e = doc["tasks"].get(tid)
         st = e["status"] if e else "pending"
-        if st == "completed" and e.get("inputs") == now[tid]["inputs"] \
+        if t.get("status") == "done":  # marked done in the graph file itself: nothing to rerun
+            status[tid] = "done"
+        elif st == "completed" and e.get("inputs") == now[tid]["inputs"] \
                 and e.get("outputs") == now[tid]["outputs"]:
             status[tid] = "done"
         elif st == "failed":
@@ -235,4 +243,17 @@ def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None) -> t
             recover[tid] = e.get("launch") or {}
         else:
             status[tid] = "pending"
+    changed = True
+    while changed:  # a task that runs again invalidates everything that was built on it
+        changed = False
+        for t in data["tasks"]:
+            tid = t["id"]
+            if status[tid] == "done" and t.get("status") != "done" and any(
+                    status[d] in ("pending", "running") for d in t.get("depends_on", [])):
+                status[tid] = "pending"
+                changed = True
+    for t in data["tasks"]:  # a task that starts over starts with a fresh attempt count; one
+        e = doc["tasks"].get(t["id"])  # pending after a failed attempt keeps what it used
+        if e and status[t["id"]] == "pending" and e["status"] != "pending":
+            e["attempts"] = 0
     return status, recover

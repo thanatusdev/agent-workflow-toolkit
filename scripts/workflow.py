@@ -3413,6 +3413,15 @@ def _workflow_target(data: dict, args, env: dict) -> Path | None:
     return next(iter(roots.values()), None)
 
 
+def _may_retry(recover: dict | None, resumed: dict | None, data: dict, launches: dict) -> set:
+    """Recovered tasks that may launch again: a known launch with attempts left. One whose launch
+    is unknown, refused or out of attempts is only settled, never relaunched."""
+    tasks = {t["id"]: t for t in data["tasks"]}
+    return {tid for tid, j in (recover or {}).items()
+            if tid in launches and j.get("state") == "launched"
+            and resumed["tasks"][tid]["attempts"] < wfgraph.graph.task_attempts(tasks[tid])}
+
+
 def _task_bases(data: dict, args, env: dict, stored: dict | None = None) -> dict:
     """tid -> the checkout a task works in (its worktree selector, resolved by Orca), for hashing
     the files it declares. A task already launched keeps the selector it was launched with, even
@@ -3468,7 +3477,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                       "no process can receive: "
                       + ", ".join(bad) + "; nothing was launched")
     shared = [_visible(f"{a} and {b} ({selector[a]})")
-              for a, b in (_concurrent_pairs(data, launchable | (set(recover or {}) & set(launches)), selector)
+              for a, b in (_concurrent_pairs(data, launchable | _may_retry(recover, resumed, data, launches), selector)
                            if args.concurrency > 1 else [])]
     if shared:
         raise Refused("tasks that can run at the same time would share one worktree: "
@@ -3509,7 +3518,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     if resumed:
         for tid, e in state["tasks"].items():
             if tid in sched.attempts:
-                sched.attempts[tid] = e["attempts"] if sched.status[tid] != "pending" else 0
+                sched.attempts[tid] = e["attempts"]
     base = Path.cwd()
     if bases is None:
         bases = _task_bases(data, args, env) if store else {}
@@ -3549,6 +3558,10 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         for tid in sorted(recover or {}):
             j = recover[tid]
             ref, session, unsure_t = j.get("reference"), j.get("session", True), j.get("state") != "launched"
+            if j.get("state") == "refused":  # a definite refusal, saved before the crash: no agent
+                print(f"{tid}: its launch was refused before the run stopped")
+                print(f"{tid}: {finish_task(tid, False, retry=False)}")
+                continue
             if unsure_t and j.get("operation_id") and j.get("cmd") and j.get("cwd") == str(base) \
                     and j.get("host") == _host_key(env):
                 print(f"{tid}: re-issuing the lost launch with operation id {j['operation_id']}")
@@ -3636,6 +3649,11 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             if not args.apply:
                 dry.append(tid)  # a dry run assumes success, after the whole batch has started
                 continue
+            where = _selector_repo(selector[tid], env)  # this attempt's checkout, not the last one's
+            if where:
+                bases[tid] = where
+            else:
+                bases.pop(tid, None)
             journal(tid, state="launching", cmd=ln["cmd"], selector=selector[tid], cwd=str(base),
                     host=_host_key(env), attempt=sched.attempts[tid], operation_id=None,
                     reference=None, inputs=(wfgraph.runstore.fingerprints(data, base, bases)[tid]["inputs"]

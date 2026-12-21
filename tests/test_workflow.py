@@ -3139,6 +3139,90 @@ class ProviderAdapterTests(Base):
         doc = json.loads(self.state_file().read_text())
         self.assertIsNotNone(doc["tasks"]["a"]["outputs"]["out.txt"])  # read in wa, not wb
 
+    def two_checkouts(self):
+        a, b = self.tmp / "wa", self.tmp / "wb"
+        for d in (a, b):
+            subprocess.run(["git", "init", "-q", str(d)], check=True)
+        show = ('[ "$2" = show ] && { case "$*" in *name:wa*) d="%s";; *) d="%s";; esac; '
+                'printf \'{"result": {"worktree": {"path": "%%s"}}}\' "$d"; exit 0; }') % (a, b)
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{show}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'/bin/cat "{self.reply}"')
+        return a, b
+
+    def edit_state(self, tid, **fields):
+        f = self.state_file()
+        doc = json.loads(f.read_text())
+        doc["tasks"][tid].update(fields)
+        f.write_text(json.dumps(doc))
+
+    def test_retry_in_another_checkout_is_hashed_there(self):
+        self.in_tmp()
+        a, b = self.two_checkouts()
+        (b / "out.txt").write_text("x")
+        path = self.write(wf_data(wf_task("a", provider="codex", outputs=["out.txt"],
+                                          retry={"max_attempts": 2})))
+        self.run_apply(path, "", None, "--worktree", "name:wa")
+        self.assertEqual(self.resume(path, "failed\ndone\n", "--worktree", "name:wb")[0], 0)
+        self.assertEqual(self.resume(path, "", "--worktree", "name:wb")[0], 0)
+        self.assertEqual(len(self.launches()), 2)
+
+    def test_a_rerun_producer_invalidates_its_consumer(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("p", provider="codex"),
+                                  wf_task("c", ["p"], provider="codex")))
+        self.run_apply(path, "")  # p running
+        Path(path).write_text(json.dumps(wf_data(wf_task("p", provider="codex", objective="new"),
+                                                 wf_task("c", ["p"], provider="codex"))))
+        self.resume(path, "done\ndone\n")
+        self.assertEqual(len(self.launches()), 2)
+        self.resume(path, "done\ndone\n")  # p's inputs changed after it ran: both run again
+        self.assertEqual(len(self.launches()), 4)
+
+    def test_resume_refuses_a_running_task_removed_from_the_graph(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        Path(path).write_text(json.dumps(wf_data(wf_task("b", provider="codex"))))
+        code, out = self.resume(path, "", "--concurrency", "1", "--worktree", "name:w")
+        self.assertEqual(code, 2, out)
+        self.assertIn("no longer in the workflow", out)
+        self.assertEqual(len(self.launches()), 1)
+
+    def test_task_marked_done_in_the_graph_stays_skipped_on_resume(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex", status="done"),
+                                  wf_task("b", ["a"], provider="codex")))
+        self.run_apply(path, "done\n")
+        self.assertEqual(self.resume(path, "")[0], 0)
+        self.assertEqual(len(self.launches()), 1)
+
+    def test_recovered_task_out_of_attempts_does_not_block_the_shared_worktree_check(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        code, out = self.resume(path, "failed\ndone\n", "--concurrency", "2",
+                                "--worktree", "name:w")
+        self.assertNotEqual(code, 2, out)
+        self.assertIn("b: done", out)
+
+    def test_pending_retry_keeps_the_attempts_it_used(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 2})))
+        self.run_apply(path, "")
+        self.edit_state("a", status="pending", attempts=1, launch={})  # crashed after a failure
+        self.resume(path, "failed\nfailed\nfailed\n")
+        self.assertEqual(len(self.launches()), 2)  # one more attempt, not two
+
+    def test_a_journaled_refusal_is_settled_without_a_hold(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        self.edit_state("a", status="running", launch={"state": "refused", "selector": "name:w"})
+        code, out = self.resume(path, "done\n", "--concurrency", "1", "--worktree", "name:w")
+        self.assertIn("a: failed", out)
+        self.assertIn("b: done", out)
+
     def test_resume_needs_a_stored_run_and_apply(self):
         path = self.write(wf_data(wf_task("a", provider="codex")))
         self.assertEqual(self.cli("workflow", "run", path, "--resume")[0], 2)
