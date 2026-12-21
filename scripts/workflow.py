@@ -1628,7 +1628,11 @@ REVIEW_NOTE = ("\n<base> is the Base recorded in TASK.md or the latest handoff; 
 
 def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
               supervised: bool = False) -> int:
-    print("$ " + " ".join(shlex.quote(c) for c in cmd))
+    line = "$ " + " ".join(shlex.quote(c) for c in cmd)
+    if supervised:  # a temp path the terminal cannot encode must not stop the launch
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        line = line.encode(enc, "backslashreplace").decode(enc)
+    print(line)
     if dry_run:
         print("Dry run: nothing launched.")
         return OK
@@ -1851,7 +1855,7 @@ def _run_worker(selector: str, agent: str, model: str | None, effort: str | None
     cmd = ["orca", "orchestration", "worker-start", "--environment", "local", "--spec-file",
            "<spec file>", "--worktree", selector, "--agent", agent, *_model_opts(model, effort)]
     if dry_run:
-        return _run_orca(cmd, env, True)
+        return _run_orca(cmd, env, True, supervised=True)
     path = None
     try:
         fd, path = tempfile.mkstemp(prefix="aw-review-spec-", suffix=".md")

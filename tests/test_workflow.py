@@ -1238,6 +1238,20 @@ class OrcaShortcutTests(Base):
         with self.assertRaises(FileNotFoundError):  # not turned into a refusal
             self.cli("review", "t3", "codex")
 
+    def test_a_non_ascii_spec_path_does_not_stop_a_launch_on_an_ascii_terminal(self):
+        tmpdir = self.tmp / "caf\u00e9"
+        tmpdir.mkdir()
+        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1"}
+        raw = io.BytesIO()
+        out = io.TextIOWrapper(raw, encoding="ascii", errors="strict", write_through=True)
+        with mock.patch.object(wf.tempfile, "tempdir", str(tmpdir)), \
+                contextlib.redirect_stdout(out):
+            code = wf.main(["review", "--home", str(self.home), "t3", "codex"], env=env)
+        self.assertEqual(code, wf.OK)
+        self.assertIn(b"caf\\xe9", raw.getvalue())  # escaped in the printed command
+        args = self.orca_args()  # but the real argument reached orca unchanged
+        self.assertIn("caf\u00e9", args[args.index("--spec-file") + 1])
+
     def test_review_outside_an_orca_session_and_other_roles_are_unchanged(self):
         env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1"}
         self.assertEqual(self.cli("review", "t3", "codex")[0], wf.OK)
