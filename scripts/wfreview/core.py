@@ -127,7 +127,8 @@ class Review:
     def from_dict(cls, data: dict) -> "Review":
         """Rebuild a review from stored state. Anything malformed is refused, never repaired:
         resetting a damaged round counter would quietly reopen an unbounded loop."""
-        if not isinstance(data, dict) or data.get("version") != SCHEMA_VERSION:
+        if (not isinstance(data, dict) or type(data.get("version")) is not int
+                or data["version"] != SCHEMA_VERSION):
             raise ReviewError(f"unsupported review state version "
                               f"{data.get('version') if isinstance(data, dict) else None!r}")
         try:
@@ -143,7 +144,9 @@ class Review:
             for i, f in enumerate(data["findings"], 1):
                 ok = ok and (f["id"] == f"F-{i:03d}" and f["status"] in STATUSES
                              and f["severity"] in SEVERITIES and type(f["blocking"]) is bool
-                             and type(f["disputed"]) is bool and isinstance(f["fingerprint"], str))
+                             and type(f["disputed"]) is bool and isinstance(f["fingerprint"], str)
+                             and type(f["reopened"]) is int and f["reopened"] >= 0
+                             and isinstance(f["evidence"], str))
         except (KeyError, TypeError, AttributeError) as exc:
             raise ReviewError(f"review state is damaged ({type(exc).__name__}: {exc})") from None
         if not ok:

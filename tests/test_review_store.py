@@ -41,7 +41,7 @@ class TaskKeyTests(unittest.TestCase):
         self.assertEqual(rv.task_key("T-42"), "T-42")
 
     def test_unsafe_ids_refused(self):
-        for bad in ("", "../x", "a/b", "a\\b", "..", "a..b", ".hidden", "-x", "x" * 65, "0", "#0"):
+        for bad in ("", "../x", "a/b", "a\\b", "..", "a..b", ".hidden", "-x", "x" * 65, "0", "#0", "issue-42"):
             with self.assertRaises(rv.ReviewError, msg=bad):
                 rv.task_key(bad)
 
@@ -230,3 +230,61 @@ class CacheLimitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewFixTests(StoreBase):
+    mutated = RefusalTests.mutated
+
+    def test_symlinked_reviews_dir_refused(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        os.symlink(outside, self.store.dir)
+        with self.assertRaises(rv.ReviewError):
+            self.fresh()
+        with self.assertRaises(rv.ReviewError):
+            self.store.save(rv.ReviewState(self.store.key, rv.Review(), "b", "s"))
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_save_never_overwrites_newer_or_foreign_file(self):
+        state = self.saved_state()
+        for name, fn in (("newer", lambda d: d.update(version=2)), ("foreign", lambda d: d.update(task="x"))):
+            with self.subTest(name):
+                data = json.loads(self.store.path.read_text())
+                fn(data)
+                text = json.dumps(data)
+                self.store.path.write_text(text)
+                with self.assertRaises(rv.ReviewError):
+                    self.store.save(state)
+                self.assertEqual(self.store.path.read_text(), text)
+                self.store.path.unlink()
+                self.store.save(state)
+
+    def test_cache_order_survives_round_trip(self):
+        state, _ = self.fresh()
+        keys = [f"k{i:02d}" for i in range(16)][::-1]
+        for k in keys:
+            state.remember(k, {"k": k})
+        self.store.save(state)
+        state, _ = self.fresh()
+        state.remember("new", {})
+        self.assertNotIn("k15", state.cache)  # k15 was inserted first, so it is the oldest
+        self.assertIn("k00", state.cache)
+
+    def test_new_state_uses_supplied_policy(self):
+        state, _ = self.fresh(policy=rv.Review("simple").policy, complexity="complex")
+        self.assertEqual(state.review.policy, rv.Review("simple").policy)
+
+    def test_malformed_versions_refused(self):
+        for v in (True, 1.0):
+            with self.subTest(v=v):
+                self.mutated(lambda d: d.update(version=v))
+                with self.assertRaises(rv.ReviewError):
+                    self.fresh()
+                self.mutated(lambda d: d["review"].update(version=v))
+                with self.assertRaises(rv.ReviewError):
+                    self.fresh()
+
+    def test_finding_without_reopened_refused(self):
+        self.mutated(lambda d: d["review"]["findings"][0].pop("reopened"))
+        with self.assertRaises(rv.ReviewError):
+            self.fresh()

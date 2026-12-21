@@ -23,9 +23,10 @@ def task_key(task_id: str) -> str:
     tid = str(task_id).strip()
     if re.fullmatch(r"#?[1-9][0-9]{0,8}", tid):
         return f"issue-{tid.lstrip('#')}"
-    if not re.fullmatch(TASK_RE, tid) or ".." in tid or tid.isdigit():
+    if (not re.fullmatch(TASK_RE, tid) or ".." in tid or tid.isdigit()
+            or re.fullmatch(r"issue-[0-9]+", tid)):
         raise ReviewError("task id must be 1-64 characters: letters, digits, '.', '_' or '-', "
-                          "starting with a letter or digit, or an issue number like 42 or #42")
+                          "starting with a letter or digit (not issue-<n>), or an issue number like 42 or #42")
     return tid
 
 
@@ -97,19 +98,13 @@ class Store:
           cleared, so the next review covers the full diff again. Rounds already spent still
           count, so a rebase never buys a free round.
         - policy changed: cached results are dropped and the new limits apply."""
-        if self.path.is_symlink():
-            raise ReviewError(f"{self.path} is a symlink; refusing to use it")
+        self._check_paths("use")
         if not self.path.exists():
-            return ReviewState(self.key, new(), base, scope), []
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise ReviewError(f"{self.path} is unreadable ({exc}); fix or remove it") from None
-        if not isinstance(data, dict) or data.get("version") != STATE_VERSION:
-            raise ReviewError(f"{self.path} has unsupported version "
-                              f"{data.get('version') if isinstance(data, dict) else None!r}")
-        if data.get("task") != self.key:
-            raise ReviewError(f"{self.path} belongs to task {data.get('task')!r}")
+            review = new()
+            if policy is not None and policy != review.policy:
+                review.policy = dict(policy)
+            return ReviewState(self.key, review, base, scope), []
+        data = self._read()
         try:
             review = Review.from_dict(data["review"])
             state = ReviewState(self.key, review, data["base"], data["scope"])
@@ -136,10 +131,31 @@ class Store:
             notes.append("policy changed: cached results dropped, new round limits apply")
         return state, notes
 
+    def _check_paths(self, verb: str) -> None:
+        for p in (self.dir, self.path):
+            if p.is_symlink():
+                raise ReviewError(f"{p} is a symlink; refusing to {verb} it")
+
+    def _read(self) -> dict:
+        """The stored file, if it is a readable state of this version for this task."""
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ReviewError(f"{self.path} is unreadable ({exc}); fix or remove it") from None
+        if not isinstance(data, dict) or type(data.get("version")) is not int \
+                or data["version"] != STATE_VERSION:
+            raise ReviewError(f"{self.path} has unsupported version "
+                              f"{data.get('version') if isinstance(data, dict) else None!r}")
+        if data.get("task") != self.key:
+            raise ReviewError(f"{self.path} belongs to task {data.get('task')!r}")
+        return data
+
     def save(self, state: ReviewState) -> None:
         if state.task != self.key:
             raise ReviewError(f"state is for task {state.task!r}, store is for {self.key!r}")
-        if self.path.is_symlink():
-            raise ReviewError(f"{self.path} is a symlink; refusing to write through it")
+        self._check_paths("write through")
+        if self.path.exists():
+            self._read()  # never overwrite a newer, damaged or foreign file
         self.dir.mkdir(parents=True, exist_ok=True)
-        _atomic_write(self.path, (json.dumps(state.to_dict(), indent=2, sort_keys=True) + "\n").encode())
+        # Insertion order is kept (no sort_keys): the cache is ordered oldest to newest.
+        _atomic_write(self.path, (json.dumps(state.to_dict(), indent=2) + "\n").encode())
