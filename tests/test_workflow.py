@@ -1003,6 +1003,57 @@ class SkillInstallTests(Base):
         self.assertEqual(code, wf.REFUSED)
 
 
+class RouteTests(Base):
+    def kv(self, *argv):
+        code, out = self.cli("route", *argv)
+        return code, dict(line.split(": ", 1) for line in out.splitlines() if ": " in line)
+
+    def test_every_kind_prints_provider_model_effort(self):
+        for kind in wf.ROUTES:
+            code, kv = self.kv(kind)
+            self.assertEqual(code, wf.OK, kind)
+            self.assertEqual(kv["kind"], kind)
+            for key in ("agent", "model", "effort", "mode", "overridden"):
+                self.assertTrue(kv[key], (kind, key))
+            self.assertEqual(kv["overridden"], "none")
+
+    def test_unknown_kind_refused_with_valid_list(self):
+        code, out = self.cli("route", "nope")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("plan-complex", out)
+
+    def test_overrides_win_and_are_reported(self):
+        code, kv = self.kv("fix", "--model", "m1", "--effort", "max")
+        self.assertEqual((kv["agent"], kv["model"], kv["effort"]), ("codex", "m1", "max"))
+        self.assertEqual(kv["overridden"], "model, effort")
+        code, kv = self.kv("fix", "--agent", "claude")  # table model belongs to codex
+        self.assertEqual((kv["agent"], kv["model"]), ("claude", "provider default"))
+        self.assertEqual(kv["overridden"], "agent")
+
+    def test_override_with_a_newline_is_refused(self):
+        self.assertEqual(self.cli("route", "fix", "--model", "x\nagent: bogus")[0], wf.REFUSED)
+        self.assertEqual(self.cli("route", "fix", "--effort", "a b")[0], wf.REFUSED)
+        self.assertEqual(self.cli("route", "fix", "--model", "x\u2028agent:bogus")[0],
+                         wf.REFUSED)
+
+    def test_escalate_is_the_next_tier_and_stops_at_the_top(self):
+        _, base = self.kv("fix")
+        code, up = self.kv("fix", "--escalate")
+        self.assertEqual(code, wf.OK)
+        self.assertEqual(up["escalated"], "yes")
+        self.assertNotEqual((base["model"], base["effort"]), (up["model"], up["effort"]))
+        self.assertEqual(self.cli("route", "architecture", "--escalate")[0], wf.REFUSED)
+
+    def test_effort_is_passed_only_for_clis_with_a_flag(self):
+        self.assertTrue(self.kv("plan")[1]["effort_passed"].startswith("yes"))
+        self.assertTrue(self.kv("fix")[1]["effort_passed"].startswith("no, advisory"))
+
+    def test_route_agents_are_known_clis(self):
+        for tiers in wf.ROUTES.values():
+            for agent, *_ in tiers:
+                self.assertIn(agent, wf.CLIS)
+
+
 class OrcaShortcutTests(Base):
     """aw start / switch / review only build and run one orca command."""
 
@@ -1083,6 +1134,53 @@ class OrcaShortcutTests(Base):
         self.assertNotIn("--model", self.orca_args())
         self.assertEqual(self.cli("review", "t", "claude")[0], wf.OK)
         self.assertNotIn("--model", self.orca_args())
+
+    def test_start_kind_uses_the_route(self):
+        self.assertEqual(self.cli("start", "t", "--kind", "plan", "x")[0], wf.OK)
+        args = self.orca_args()
+        self.assertEqual(args[args.index("--agent") + 1], "claude")
+        self.assertEqual(args[args.index("--model") + 1], "claude-sonnet-5-5")
+        self.assertEqual(args[args.index("--effort") + 1], "medium")
+        self.assertIn("Task t: x", args[args.index("--prompt") + 1])
+        # codex has no checked effort flag: the model is passed, the effort is advisory
+        code, out = self.cli("start", "t", "--kind", "fix", "x")
+        self.assertEqual(code, wf.OK, out)
+        args = self.orca_args()
+        self.assertEqual(args[args.index("--agent") + 1], "codex")
+        self.assertEqual(args[args.index("--model") + 1], "gpt-6.2-sol")
+        self.assertNotIn("--effort", args)
+        self.assertIn("advisory", out)
+
+    def test_start_accepts_an_option_between_agent_and_request(self):
+        code, out = self.cli("start", "t", "codex", "--dry-run", "do it")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("Task t: do it", out)
+        code, out = self.cli("start", "t", "--kind", "plan", "--dry-run", "do it")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("Task t: do it", out)
+
+    def test_start_kind_reports_overrides(self):
+        code, out = self.cli("start", "t", "--kind", "plan", "--agent", "claude", "--model",
+                             "custom", "--effort", "low", "x", "--dry-run")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("overridden: agent, model, effort", out)
+
+    def test_start_kind_overrides_and_refusals(self):
+        self.assertEqual(self.cli("start", "t", "--kind", "fix", "--agent", "claude", "x")[0],
+                         wf.OK)
+        args = self.orca_args()
+        self.assertEqual(args[args.index("--agent") + 1], "claude")
+        self.assertNotIn("--model", args)
+        self.assertEqual(self.cli("start", "t", "--kind", "nope", "x")[0], wf.REFUSED)
+        self.log.unlink()
+        self.assertEqual(self.cli("start", "t", "x", "--kind", "bad")[0], wf.REFUSED)
+        self.assertEqual(self.cli("start", "t", "x", "--kind", "")[0], wf.REFUSED)
+        with contextlib.redirect_stderr(io.StringIO()) as err, \
+                self.assertRaises(SystemExit) as ctx:
+            self.cli("start", "t")  # no agent, no kind: argparse's own error, as before
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("required: agent", err.getvalue())
+        self.assertFalse(self.log.exists())
 
     def test_refusals(self):
         self.assertEqual(self.cli("start", "bad id", "codex", "x")[0], wf.REFUSED)

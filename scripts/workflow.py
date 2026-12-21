@@ -1633,6 +1633,74 @@ def _run_orca(cmd: list[str], env: dict, dry_run: bool) -> int:
     return OK
 
 
+# Routing table: the single source for `route` and `start --kind`. Each kind lists its tiers,
+# lowest first; `route --escalate` returns the next one. It follows templates/MULTI_AGENT.md:
+# Antigravity for discovery and content, Claude for complex work, Codex for focused work and
+# review. Model ids are those `orca agent models` lists. Advisory, never automatic.
+ROUTES = {
+    "docs": [("antigravity", "gemini-4-hydrogen", "low", "one agent"),
+             ("antigravity", "gemini-4-neon", "medium", "one agent")],
+    "content": [("antigravity", "gemini-4-neon", "medium", "one agent"),
+                ("antigravity", "gemini-4-neon", "high", "one agent")],
+    "plan": [("claude", "claude-sonnet-5-5", "medium", "planner"),
+             ("claude", "claude-opus-5-5", "high", "planner")],
+    "plan-complex": [("claude", "claude-opus-5-5", "high", "planner, then implementer")],
+    "fix": [("codex", "gpt-6.2-sol", "low", "one agent"),
+            ("codex", "gpt-6.2-sol", "high", "one agent")],
+    "feature": [("codex", "gpt-6.2-sol", "medium", "one agent; reviewer if the risk is medium"),
+                ("claude", "claude-opus-5-5", "high", "one agent; independent reviewer")],
+    "architecture": [("claude", "claude-opus-5-5", "high",
+                      "planner, then implementer, plus an independent reviewer")],
+    "review": [("codex", "gpt-6.2-sol", "high", "independent reviewer"),
+               ("claude", "claude-opus-5-5", "high", "independent reviewer")],
+}
+EFFORT_FLAG_AGENTS = ("claude", "antigravity")  # CLIs whose --help documents --effort (checked
+# 2026-12: claude --effort, agy --effort; codex sets effort through -c config, gemini unchecked)
+
+
+def resolve_route(kind: str, agent: str | None = None, model: str | None = None,
+                  effort: str | None = None, escalate: bool = False) -> dict:
+    if kind not in ROUTES:
+        raise Refused(f"unknown kind '{kind}'; valid kinds: {', '.join(ROUTES)}")
+    for name, value in (("agent", agent), ("model", model), ("effort", effort)):
+        if value and any(c.isspace() or not c.isprintable() for c in value):  # one key per line
+            raise Refused(f"--{name} must not contain whitespace or control characters")
+    tiers = ROUTES[kind]
+    if escalate and len(tiers) < 2:
+        raise Refused(f"'{kind}' is already at its top tier; escalate by hand "
+                      "(split the task or ask the user)")
+    r_agent, r_model, r_effort, mode = tiers[1 if escalate else 0]
+    over = []
+    if agent and agent != r_agent:
+        r_agent, r_model, r_effort = agent, None, None  # table model and effort fit the table's agent
+        over.append("agent")
+    elif agent:
+        over.append("agent")
+    if model:
+        r_model = model
+        over.append("model")
+    if effort:
+        r_effort = effort
+        over.append("effort")
+    return {"kind": kind, "agent": r_agent, "model": r_model, "effort": r_effort, "mode": mode,
+            "escalated": escalate, "overridden": over}
+
+
+def cmd_route(args, env: dict, home: Path) -> int:
+    r = resolve_route(args.kind, args.agent, args.model, args.effort, args.escalate)
+    flagged = r["effort"] and r["agent"] in EFFORT_FLAG_AGENTS and r["model"]
+    print(f"kind: {r['kind']}")
+    print(f"agent: {r['agent']}")
+    print(f"model: {r['model'] or 'provider default'}")
+    print(f"effort: {r['effort'] or 'provider default'}")
+    print("effort_passed: " + ("yes" if flagged else
+          f"no, advisory ({r['agent']} has no checked effort flag or no model is set)"))
+    print(f"mode: {r['mode']}")
+    print(f"escalated: {'yes' if r['escalated'] else 'no'}")
+    print(f"overridden: {', '.join(r['overridden']) or 'none'}")
+    return OK
+
+
 START_MODELS = {"claude": "opusplan"}  # start's default when no --model: plan on Opus, build on Sonnet
 
 
@@ -1648,6 +1716,14 @@ def _launch_opts(args) -> list[str]:
 
 
 def cmd_start(args, env: dict, home: Path) -> int:
+    if args.kind is not None:  # the agent comes from the route unless --agent is given
+        args.request = ([args.agent] if args.agent else []) + args.request
+        args.agent = args.agent_opt
+    else:
+        if args.agent_opt:
+            raise Refused("--agent needs --kind; without it the agent is the second argument")
+        if not args.agent:  # the same argparse error the command gave before --kind existed
+            args.start_parser.error("the following arguments are required: agent")
     n = issue_number(args.task_id)
     if not n:
         check_task_id(args.task_id)
@@ -1662,7 +1738,16 @@ def cmd_start(args, env: dict, home: Path) -> int:
         raise Refused("say what the task is, e.g. aw start fix-login codex \"login fails on ...\", "
                       "or give a GitHub issue number: aw start 42 codex")
     name = worktree_name(args.task_id)
-    args.model = args.model or START_MODELS.get(args.agent)
+    if args.kind is not None:
+        r = resolve_route(args.kind, args.agent, args.model, args.effort)
+        args.agent, args.model = r["agent"], r["model"]
+        args.effort = r["effort"] if r["agent"] in EFFORT_FLAG_AGENTS and r["model"] else None
+        print(f"Route {r['kind']}: {r['agent']}, model {r['model'] or 'default'}, "
+              f"effort {r['effort'] or 'default'} "
+              f"({'passed' if args.effort else 'advisory, not passed'}); {r['mode']}; "
+              f"overridden: {', '.join(r['overridden']) or 'none'}")
+    else:
+        args.model = args.model or START_MODELS.get(args.agent)
     cmd = ["orca", "worktree", "create", "--repo", f"path:{repo}", "--name", name,
            "--branch", branch]
     if args.base:
@@ -2297,6 +2382,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("task_id")
     p.add_argument("--home", help=argparse.SUPPRESS)
 
+    p = sub.add_parser("route", help="print the recommended agent, model and effort for a task "
+                                     "kind (no model calls)")
+    p.add_argument("kind", help=f"one of: {', '.join(ROUTES)}")
+    p.add_argument("--agent", help="override the routed agent")
+    p.add_argument("--model", help="override the routed model")
+    p.add_argument("--effort", help="override the routed effort")
+    p.add_argument("--escalate", action="store_true",
+                   help="the next tier up, for after a failed approach (never automatic)")
+    p.add_argument("--home", help=argparse.SUPPRESS)
+
     def launch_args(p):
         p.add_argument("task_id")
         p.add_argument("agent", help="an id from 'orca agent installed', e.g. claude, codex, "
@@ -2306,10 +2401,22 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--dry-run", action="store_true", help="print the orca command only")
         p.add_argument("--home", help=argparse.SUPPRESS)
         return p
-    p = launch_args(sub.add_parser("start", help="new Orca worktree task/<ID> (issue/<n> for a "
-                                                 "GitHub issue number) with an agent on it"))
+    p = sub.add_parser("start", help="new Orca worktree task/<ID> (issue/<n> for a GitHub issue "
+                                     "number) with an agent on it")
+    p.add_argument("task_id")
+    p.add_argument("agent", nargs="?", help="an id from 'orca agent installed', e.g. claude, "
+                                            "codex, antigravity (omit with --kind)")
     p.add_argument("request", nargs="*", help="what the task is, in plain words (optional "
                                               "for an issue number)")
+    p.set_defaults(start_parser=p)
+    p.add_argument("--kind", help="pick agent, model and effort from the routing table "
+                                  f"({', '.join(ROUTES)}); see 'route'")
+    p.add_argument("--agent", dest="agent_opt", metavar="AGENT",
+                   help="with --kind, override the routed agent")
+    p.add_argument("--model", help="provider model id (see 'orca agent models')")
+    p.add_argument("--effort", help="reasoning effort for --model")
+    p.add_argument("--dry-run", action="store_true", help="print the orca command only")
+    p.add_argument("--home", help=argparse.SUPPRESS)
     p.add_argument("--repo", default=".", help="the repository (default: current directory)")
     p.add_argument("--base", help="base branch or ref (default: the repo's base ref in Orca)")
     p.add_argument("--branch", help="branch name (default: task/<ID>, or issue/<n>)")
@@ -2375,7 +2482,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         handler = {"check-global": cmd_check_global, "backups": cmd_backups,
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt, "start": cmd_start, "switch": cmd_switch,
+                   "prompt": cmd_prompt, "route": cmd_route, "start": cmd_start, "switch": cmd_switch,
                    "review": cmd_review, "install-extras": cmd_install_extras}[args.cmd]
         return handler(args, env, home)
     except Refused as exc:
