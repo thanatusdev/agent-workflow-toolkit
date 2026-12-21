@@ -1626,16 +1626,26 @@ REVIEW_NOTE = ("\n<base> is the Base recorded in TASK.md or the latest handoff; 
                "`git merge-base HEAD <the branch it started from>`.")
 
 
-def _run_orca(cmd: list[str], env: dict, dry_run: bool) -> int:
-    print("$ " + " ".join(shlex.quote(c) for c in cmd))
+def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
+              supervised: bool = False) -> int:
+    line = "$ " + " ".join(shlex.quote(c) for c in cmd)
+    if supervised:  # a temp path the terminal cannot encode must not stop the launch
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        line = line.encode(enc, "backslashreplace").decode(enc)
+    print(line)
     if dry_run:
         print("Dry run: nothing launched.")
         return OK
-    exe = shutil.which("orca", path=env.get("PATH", ""))
+    exe = shutil.which(exe_name, path=env.get("PATH", ""))
     if not exe:
-        raise Refused("'orca' is not on PATH; run the command above from a shell where it is, "
-                      "or use --dry-run")
-    rc = subprocess.run([exe, *cmd[1:]], env=env).returncode
+        raise Refused(f"'{exe_name}' is not on PATH; run the command above from a shell where it "
+                      "is, or use --dry-run")
+    try:
+        rc = subprocess.run([exe, *cmd[1:]], env=env).returncode
+    except (OSError, ValueError) as exc:
+        if not supervised:  # the shortcut launches keep their earlier behaviour
+            raise
+        raise Refused(f"could not run {exe_name}: {exc}; nothing was launched")
     if rc != 0:
         print(f"orca exited with status {rc}")
         return REFUSED
@@ -1824,8 +1834,52 @@ def _relaunch(args, env: dict, role: str, note: str) -> int:
     root = Path(git_toplevel(Path.cwd()) or ".")
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
+    if role == "reviewer" and any(env.get(v) for v in ORCA_SESSION_ENVS):
+        # An agent's own workspace is "current"; a derived name:<worktree> may not exist.
+        return _run_worker(args.worktree or "current", args.agent, args.model, args.effort, prompt, env,
+                           args.dry_run)
     cmd = _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
     return _run_orca(cmd, env, args.dry_run)
+
+
+# Orca documents no single "inside an agent session" marker. ORCA_TERMINAL_HANDLE is documented
+# (a terminal agent's own handle, "when set"); ORCA_AGENT_SESSION_ID is only observed in agent
+# chats (Orca's guides say "Orca session ID" but never name this variable).
+ORCA_SESSION_ENVS = ("ORCA_TERMINAL_HANDLE", "ORCA_AGENT_SESSION_ID")
+
+
+def _run_worker(selector: str, agent: str, model: str | None, effort: str | None, prompt: str,
+                env: dict, dry_run: bool) -> int:
+    """Inside an Orca agent session the reviewer is a supervised worker, so the caller can wait
+    for its result. The prompt goes in a spec file; a dry run prints a placeholder, writes none."""
+    cmd = ["orca", "orchestration", "worker-start", "--environment", "local", "--spec-file",
+           "<spec file>", "--worktree", selector, "--agent", agent, *_model_opts(model, effort)]
+    if dry_run:
+        return _run_orca(cmd, env, True, supervised=True)
+    path = None
+    try:
+        fd, path = tempfile.mkstemp(prefix="aw-review-spec-", suffix=".md")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(prompt)
+    except OSError as exc:
+        if path:
+            _unlink_quietly(path)
+        raise Refused(f"cannot write the reviewer spec file: {exc}; nothing was launched")
+    cmd[cmd.index("<spec file>")] = path
+    try:
+        # Orca exports ORCA_CLI_COMMAND in sessions it starts; its guides say to use that
+        # executable and never fall back to another. Only the supervised launch does so.
+        return _run_orca(cmd, env, False, env.get("ORCA_CLI_COMMAND") or "orca",
+                         supervised=True)
+    finally:
+        _unlink_quietly(path)
+
+
+def _unlink_quietly(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 def cmd_switch(args, env: dict, home: Path) -> int:

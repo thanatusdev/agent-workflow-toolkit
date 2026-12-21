@@ -23,7 +23,7 @@ Rules that must hold across changes (API compatibility, data ownership, security
 - Never write outside a managed block in a file the user owns, and never write without `--apply`.
 - A managed block's recorded sha256 must match its body; a mismatch means a hand edit and is refused unless `--force-modified`.
 - One copy of the global block per CLI: Antigravity and Gemini share `~/.gemini/GEMINI.md`, and a Claude file that imports the block is not given a second copy.
-- Every `--apply` that writes files is undoable with `restore <backup id>`. The launching commands (`start`, `switch`, `review`, `workflow run --apply`) write nothing themselves, so they have no backup; the agents they start edit their worktrees, which git covers.
+- Every `--apply` that writes files is undoable with `restore <backup id>`. The launching commands (`start`, `switch`, `review`, `workflow run --apply`) write nothing themselves (one exception: `review` inside an Orca session writes the reviewer prompt to a temporary spec file and removes it after `worker-start` returns; a dry run writes none), so they have no backup; the agents they start edit their worktrees, which git covers.
 - In `settings.json`, change only the toolkit's own hook entries and values it recorded as set; keep every other key and any value the user set or edited.
 
 ## External dependencies
