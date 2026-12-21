@@ -3344,6 +3344,10 @@ class ProviderAdapterTests(Base):
                               '"sessionId": "c-1"}, "prompt": {"outcome": "not-delivered"}}}')
         out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "failed\n")[1]
         self.assertNotIn("\x1b", out)
+        self.reply.write_text('{"ok": false, "error": {"message": "refused\\nrun: 2 done"}}')
+        out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "")[1]
+        self.assertIn("refused\\x0arun: 2 done", out)
+        self.assertNotIn("\nrun: 2 done", out)
         P = wf.wfgraph.providers
         self.assertNotIn("\x1b", P.error_detail({"error": {"message": "x\x1b[2Jy"}, "operationId": "o\x07"}))
 

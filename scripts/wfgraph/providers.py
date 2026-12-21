@@ -58,12 +58,14 @@ def capabilities(provider: str, cli_found: bool, orca_found: bool) -> dict[str, 
     }
 
 
-def visible(text) -> str:
+def visible(text, keep_newlines: bool = False) -> str:
     """Display form of text that came from outside (Orca replies, selectors, task fields):
-    control characters (ANSI escapes, CR, ...) show as \\xNN escapes so it cannot rewrite the
-    operator's terminal. Newlines stay."""
-    return "".join(c if (c == "\n" or c.isprintable()) else f"\\x{ord(c):02x}" if ord(c) < 256
-                   else f"\\u{ord(c):04x}" for c in str(text))
+    control characters (ANSI escapes, CR, LF, ...) show as \\xNN escapes so it cannot rewrite
+    the operator's terminal or forge a status line. `keep_newlines` leaves LF alone, for a
+    multi-line plan layout we own."""
+    return "".join(c if (c.isprintable() or (keep_newlines and c == "\n"))
+                   else f"\\x{ord(c):02x}" if ord(c) < 256 else f"\\u{ord(c):04x}"
+                   for c in str(text))
 
 
 class LaunchError(Exception):
@@ -104,9 +106,9 @@ LAUNCH_KINDS = ("structured", "terminal")  # outcome.kind values of Orca 1.4.314
 def parse_launch(stdout: str) -> dict:
     """Parse `orca agent launch --json`: {"ok": true, "result": {...}}. Anything else raises
     LaunchError, whose message carries Orca's error text and operation id when it gave them.
-    Returns {"session_id", "reference", "kind"}: `reference` is the chat session id, else the
-    terminal handle, else None (completion is then a manual signal with nothing to look up).
-    A prompt Orca reports as not delivered is an ambiguous failure: the agent exists."""
+    Returns {"session_id", "reference", "kind", "prompt"}: `reference` is the chat session id,
+    else the terminal handle. A launch with neither is an ambiguous LaunchError, and so is a
+    prompt receipt that is not one of PROMPT_STATES. A prompt Orca reports as not delivered is an ambiguous failure: the agent exists."""
     try:
         doc = load_json(stdout)
     except ValueError:
