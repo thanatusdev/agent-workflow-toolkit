@@ -3206,7 +3206,7 @@ def cmd_doctor(args, env: dict, home: Path) -> int:
     return OK  # a missing CLI is a report, not a failure
 
 
-def _launch_task(launch: dict, env: dict) -> dict:
+def _launch_task(launch: dict, env: dict, retry_op: str | None = None) -> dict:
     """Run one launch and parse it; raise LaunchError on any failure. Orca's own error text
     and operation id are kept so a lost reply can be recovered with --retry-launch."""
     P = wfgraph.providers
@@ -3216,7 +3216,8 @@ def _launch_task(launch: dict, env: dict) -> dict:
         err.not_started = True  # nothing ran, so the slot is given back
         raise err
     try:
-        done = subprocess.run([exe, *launch["cmd"][1:]], env=env, capture_output=True,
+        argv = [exe, *launch["cmd"][1:]] + (["--retry-launch", retry_op] if retry_op else [])
+        done = subprocess.run(argv, env=env, capture_output=True,
                               timeout=LAUNCH_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
         raise P.LaunchError(f"orca did not answer within {LAUNCH_TIMEOUT_SECONDS}s", ambiguous=True)
@@ -3230,8 +3231,10 @@ def _launch_task(launch: dict, env: dict) -> dict:
         raise P.LaunchError("orca output is not valid UTF-8", ambiguous=True)
     if done.returncode != 0:
         unreadable = True  # a signal, a crash or an odd reply may follow a dispatch: unknown
+        op = None
         try:
             doc = P.load_json(out)
+            op = P.operation_id(doc)
             detail = P.error_detail(doc)
             unreadable = not P.clear_refusal(doc)  # only an explicit refusal is definite
             if done.returncode < 0:
@@ -3243,7 +3246,7 @@ def _launch_task(launch: dict, env: dict) -> dict:
                                                  .split()) if ch.isprintable())[:200]
             detail = f": {tail}" if tail else ""
         raise P.LaunchError(f"orca exited with status {done.returncode}{detail}",
-                            ambiguous=unreadable)
+                            ambiguous=unreadable, operation_id=op)
     return P.parse_launch(out)
 
 
@@ -3395,7 +3398,8 @@ def _workflow_target(data: dict, args, env: dict) -> Path | None:
     return next(iter(roots.values()), None)
 
 
-def _run_real(data: dict, args, env: dict, home: Path, store=None) -> int:
+def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict | None = None,
+              recover: dict | None = None) -> int:
     target = _workflow_target(data, args, env)  # a workflow aimed at another repo uses its budget
     ctx = _budget_ctx(args, env, home, target)
     limit = ctx["eff"]["concurrency"]
@@ -3437,7 +3441,9 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None) -> int:
     ledger = _read_budget_json(_scope_file(home, env, scope), "budget ledger")
     sim = ledger
     try:  # every first launch must fit before any starts, in the order they will run
-        for tid in _launch_order(data, args.concurrency, launches):
+        resolved = dict(data, tasks=[dict(t, status="done") if t.get("status") == "running" else t
+                                     for t in data["tasks"]])  # recovered before new launches
+        for tid in _launch_order(resolved, args.concurrency, launches):
             sim = _budget_check(ctx, scope, launches[tid]["role"], launches[tid]["agent"], tid,
                                 record=False, ledger=sim)
     except wfbudget.BudgetError as exc:
@@ -3461,12 +3467,67 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None) -> int:
     sched = wfgraph.Scheduler(data, args.concurrency)
     tasks = {t["id"]: t for t in data["tasks"]}
     stopped = False
-    state = store.new(data) if store else None
+    state = (resumed or store.new(data)) if store else None
+    if resumed:
+        for tid, e in state["tasks"].items():
+            if tid in sched.attempts:
+                sched.attempts[tid] = e["attempts"] if sched.status[tid] != "pending" else 0
+    base = Path.cwd()
 
     def persist() -> None:  # the run state follows every scheduler change
         if store:
             store.record(state, sched.status, sched.attempts)
+
+    def finish_task(tid: str, ok: bool, retry: bool = True) -> str:
+        """Record an outcome; a completed task keeps the fingerprint a resume checks."""
+        res = sched.finish(tid, ok, retry)
+        if store and res == "done":
+            state["tasks"][tid].update(wfgraph.runstore.fingerprints(data, base)[tid])
+        persist()
+        return res
+
+    def journal(tid: str, **fields) -> None:
+        if store:
+            state["tasks"][tid].setdefault("launch", {}).update(fields)
+            persist()
+
+    def recover_launches() -> bool:
+        """Settle every task a resumed run found running. A launch whose reply was lost is
+        re-issued with the operation id Orca named (same command, same directory); without an
+        id nothing can be retried and a person says how it ended. True when input ended."""
+        for tid in sorted(recover or {}):
+            j = recover[tid]
+            ref, session, unsure_t = j.get("reference"), j.get("session", True), j.get("state") != "launched"
+            if unsure_t and j.get("operation_id") and j.get("cmd") and j.get("cwd") == str(base):
+                print(f"{tid}: re-issuing the lost launch with operation id {j['operation_id']}")
+                try:
+                    got = _launch_task({"cmd": j["cmd"]}, env, retry_op=j["operation_id"])
+                    ref, session, unsure_t = got["reference"], bool(got["session_id"]), False
+                    journal(tid, state="launched", reference=ref, session=session)
+                except wfgraph.providers.LaunchError as exc:
+                    print(f"{tid}: retry failed: {exc}")
+                    journal(tid, state="unknown", operation_id=exc.operation_id
+                            or j["operation_id"])
+            elif unsure_t:
+                print(f"{tid}: its launch result was never recorded"
+                      + ("" if j.get("operation_id") else " and Orca named no operation id")
+                      + ("" if j.get("cwd") in (None, str(base)) else
+                         f" (it started in {_plain(j['cwd'])}, not here)")
+                      + ": check `orca agent list`")
+            if unsure_t:
+                if j.get("selector"):
+                    held[j["selector"]] = tid  # an agent may still be editing this checkout
+                sched.held.add(tid)
+            ok = _ask_completion(tid, ref, unsure_t, session)
+            if ok is None:
+                print("end of input: stopping; launched tasks are left running")
+                return True
+            print(f"{tid}: {finish_task(tid, ok, retry=not unsure_t)}")
+        return False
+
     persist()
+    if recover:
+        stopped = recover_launches()
     while not stopped:
         if args.apply:  # a lowered concurrency limit applies to the next batch, not only the next task
             ctx = _budget_ctx(args, env, home, target)
@@ -3520,14 +3581,19 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None) -> int:
             if not args.apply:
                 dry.append(tid)  # a dry run assumes success, after the whole batch has started
                 continue
+            journal(tid, state="launching", cmd=ln["cmd"], selector=selector[tid], cwd=str(base),
+                    attempt=sched.attempts[tid], operation_id=None, reference=None)
             try:
                 got = _launch_task(ln, env)
                 sessions[tid] = got["reference"]
                 isession[tid] = bool(got["session_id"])
+                journal(tid, state="launched", reference=got["reference"], session=isession[tid])
                 if got["prompt"] == "unconfirmed":
                     print(f"{tid}: warning: orca could not confirm the prompt was delivered; "
                           "check the agent")
             except wfgraph.providers.LaunchError as exc:
+                journal(tid, state="unknown" if exc.ambiguous else "refused",
+                        operation_id=exc.operation_id)
                 if exc.ambiguous:
                     # an agent may be running: keep the task's slot and worktree until a person
                     # says how it ended (check `orca agent list`); never launch it again
@@ -3550,8 +3616,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None) -> int:
                 print("end of input: stopping; launched tasks are left running")
                 stopped = True
                 break
-            print(f"{tid}: {sched.finish(tid, ok, retry=tid not in unsure)}")
-            persist()
+            print(f"{tid}: {finish_task(tid, ok, retry=tid not in unsure)}")
             # `failed` stops the task blocking others, but an unknown launch may still be
             # running: its worktree stays locked and its slot counted for the rest of the run
     sched.propagate_blocked()
@@ -3587,12 +3652,16 @@ def cmd_run(args, env: dict, home: Path) -> int:
     data = _load_workflow(args)
     if args.concurrency is not None and args.concurrency < 1:
         raise Refused("--concurrency must be at least 1")
+    if args.mock and getattr(args, "resume", False):
+        raise Refused("--mock and --resume cannot be combined")
     if args.mock:
         args.concurrency = args.concurrency or DEFAULT_CONCURRENCY
     if not args.mock:
         if args.fail:
             raise Refused("--fail only applies to --mock")
         if not args.apply:
+            if getattr(args, "resume", False):
+                raise Refused("--resume needs --apply")
             return _run_real(data, args, env, home)
         identity = wfgraph.runstore.file_identity(Path(args.file))
         if identity is None:
@@ -3603,8 +3672,15 @@ def cmd_run(args, env: dict, home: Path) -> int:
                                           identity)
         try:
             with store.lock():
-                wfgraph.runstore.refuse_unfinished(store.load(), store.path)
-                return _run_real(data, args, env, home, store)
+                stored = store.load()
+                if not args.resume:
+                    wfgraph.runstore.refuse_unfinished(stored, store.path)
+                    return _run_real(data, args, env, home, store)
+                if stored is None:
+                    raise Refused(f"nothing to resume: no run state for {_plain(args.file)}")
+                status, recover = wfgraph.runstore.reconcile(stored, data, Path.cwd())
+                seeded = dict(data, tasks=[dict(t, status=status[t["id"]]) for t in data["tasks"]])
+                return _run_real(seeded, args, env, home, store, stored, recover)
         except wfgraph.runstore.RunStoreError as exc:
             raise Refused(str(exc))
     ids = {t["id"] for t in data["tasks"]}
@@ -3880,6 +3956,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="use a mock provider: no subprocess, no network, no writes")
     p.add_argument("--apply", action="store_true",
                    help="really launch each task with orca (default: dry run)")
+    p.add_argument("--resume", action="store_true",
+                   help="continue the stored run (needs --apply): skip completed tasks whose "
+                        "inputs and outputs are unchanged, settle tasks left running, never "
+                        "launch one twice")
     p.add_argument("--worktree", help="orca worktree selector for every task (default: "
                                       "name:<worktree name of the task ID>)")
     p.add_argument("--concurrency", type=int, metavar="N",

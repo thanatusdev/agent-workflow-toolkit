@@ -2924,6 +2924,93 @@ class ProviderAdapterTests(Base):
         self.assertIn("cannot identify", out)
         self.assertEqual(self.launches(), [])
 
+    def in_tmp(self):
+        subprocess.run(["git", "init", "-q", str(self.tmp)], check=True)  # the budget needs a repo
+        old = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, old)
+
+    def resume(self, path, answers, *extra):
+        with mock.patch.object(sys, "stdin", io.StringIO(answers)):
+            return self.cli("workflow", "run", path, "--apply", "--resume", *extra)
+
+    def test_resume_skips_completed_work_and_settles_a_running_task(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex"),
+                                  wf_task("b", ["a"], provider="claude")))
+        self.run_apply(path, "done\n")  # a done; input ends while b runs
+        doc = json.loads(self.state_file().read_text())
+        self.assertEqual(doc["tasks"]["b"]["status"], "running")
+        self.assertEqual(doc["tasks"]["b"]["launch"]["state"], "launched")
+        self.assertEqual(len(self.launches()), 2)
+        code, out = self.resume(path, "done\n")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.launches()), 2)  # nothing launched again
+        self.assertIn("b: done", out)
+        code, out = self.resume(path, "")  # everything completed and unchanged
+        self.assertEqual((code, len(self.launches())), (0, 2))
+
+    def test_resume_reruns_a_task_whose_output_changed_and_its_dependents(self):
+        self.in_tmp()
+        out = self.tmp / "out.txt"
+        out.write_text("one")
+        path = self.write(wf_data(wf_task("a", provider="codex", outputs=["out.txt"]),
+                                  wf_task("b", ["a"], provider="claude")))
+        self.run_apply(path, "done\ndone\n")
+        self.assertEqual(len(self.launches()), 2)
+        self.assertEqual(self.resume(path, "")[0], 0)
+        self.assertEqual(len(self.launches()), 2)
+        out.write_text("two")
+        code, text = self.resume(path, "done\ndone\n")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(len(self.launches()), 4)
+
+    def test_crash_between_journal_and_launch_never_launches_twice(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        with mock.patch.object(wf, "_launch_task", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_apply(path, "")
+        doc = json.loads(self.state_file().read_text())
+        self.assertEqual((doc["tasks"]["a"]["status"], doc["tasks"]["a"]["launch"]["state"]),
+                         ("running", "launching"))
+        self.assertEqual(self.launches(), [])
+        self.assertEqual(self.cli("workflow", "run", path, "--apply")[0], 2)  # needs --resume
+        code, out = self.resume(path, "done\nfailed\n")  # 'done' is not accepted: unknown launch
+        self.assertEqual(code, 1, out)
+        self.assertIn("never recorded", out)
+        self.assertIn("a: failed", out)
+        self.assertEqual(self.launches(), [])  # resume reconciled; it did not launch
+
+    def test_lost_reply_is_retried_with_the_recorded_operation_id(self):
+        self.in_tmp()
+        lost = '{"ok": false, "error": {"message": "reply lost", "operationId": "op-7"}}'
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\n'
+                          f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          'case "$*" in *--retry-launch*) ;; *) printf \'%s\' \''
+                          + lost + f"' ; exit 3;; esac\n/bin/cat \"{self.reply}\"")
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        code, out = self.run_apply(path, "")  # unknown launch, input ends
+        self.assertIn("launch result unknown", out)
+        doc = json.loads(self.state_file().read_text())
+        launch = doc["tasks"]["a"]["launch"]
+        self.assertEqual((doc["tasks"]["a"]["status"], launch["state"], launch["operation_id"]),
+                         ("running", "unknown", "op-7"))
+        code, out = self.resume(path, "done\n")
+        self.assertEqual(code, 0, out)
+        runs = self.launches()
+        self.assertEqual(len(runs), 2)
+        self.assertNotIn("--retry-launch", runs[0])
+        self.assertIn("--retry-launch op-7", runs[1])
+        self.assertIn("a: done", out)
+
+    def test_resume_needs_a_stored_run_and_apply(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.assertEqual(self.cli("workflow", "run", path, "--resume")[0], 2)
+        code, out = self.resume(path, "")
+        self.assertEqual(code, 2)
+        self.assertIn("nothing to resume", out)
+
     def test_malformed_state_and_bad_state_root_are_refused_not_crashes(self):
         path = self.write(wf_data(wf_task("a", provider="codex")))
         self.run_apply(path, "done\n")

@@ -153,10 +153,11 @@ class RunStore:
                 "tasks": {t["id"]: {"status": "pending", "attempts": 0} for t in data["tasks"]}}
 
     def record(self, doc: dict, status: dict, attempts: dict) -> None:
-        """Copy the scheduler's statuses and attempts into the state and write it."""
+        """Copy the scheduler's statuses and attempts into the state and write it; the launch
+        journal, inputs and outputs a task already has are kept."""
         for tid, st in status.items():
-            doc["tasks"][tid] = {"status": _SCHEDULER_TO_RUN.get(st, st),
-                                 "attempts": attempts.get(tid, 0)}
+            doc["tasks"].setdefault(tid, {}).update(
+                status=_SCHEDULER_TO_RUN.get(st, st), attempts=attempts.get(tid, 0))
         self.save(doc)
 
 
@@ -173,3 +174,62 @@ def summary(doc: dict) -> dict[str, int]:
     for t in doc["tasks"].values():
         out[t["status"]] = out.get(t["status"], 0) + 1
     return out
+
+
+def _hash_file(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def fingerprints(data: dict, base: Path) -> dict[str, dict]:
+    """tid -> {"inputs": digest, "outputs": {path: sha256 or None}}. A task's inputs digest covers
+    its own definition and, for each dependency, that dependency's inputs digest and current
+    output hashes, so a change anywhere upstream changes everything below it. Output paths are
+    read relative to `base`; a missing file hashes to None."""
+    tasks = {t["id"]: t for t in data["tasks"]}
+    out: dict[str, dict] = {}
+    todo = sorted(tasks)
+    while todo:  # dependencies first; the graph is acyclic (validated)
+        later = []
+        for tid in todo:
+            deps = tasks[tid].get("depends_on", [])
+            if any(d not in out for d in deps):
+                later.append(tid)
+                continue
+            outputs = {p: _hash_file(Path(base) / p) for p in tasks[tid].get("outputs", [])}
+            body = {"task": {k: v for k, v in tasks[tid].items() if k != "status"},
+                    "deps": {d: [out[d]["inputs"], out[d]["outputs"]] for d in sorted(deps)}}
+            out[tid] = {"inputs": hashlib.sha256(
+                json.dumps(body, sort_keys=True).encode()).hexdigest(), "outputs": outputs}
+        if len(later) == len(todo):
+            raise RunStoreError("the workflow has a dependency cycle or unknown dependency")
+        todo = later
+    return out
+
+
+def reconcile(doc: dict, data: dict, base: Path) -> tuple[dict, dict]:
+    """Decide what a resumed run does with each task. Returns (status, recover): `status` maps
+    each task to the scheduler status to start from (done, failed, running or pending), and
+    `recover` maps each task that was running to its stored launch journal. A completed task is
+    kept only if its inputs digest and output hashes still equal the recorded ones; anything
+    changed goes back to pending. A failed task stays failed. A blocked one starts over."""
+    now = fingerprints(data, base)
+    status: dict[str, str] = {}
+    recover: dict[str, dict] = {}
+    for t in data["tasks"]:
+        tid = t["id"]
+        e = doc["tasks"].get(tid)
+        st = e["status"] if e else "pending"
+        if st == "completed" and e.get("inputs") == now[tid]["inputs"] \
+                and e.get("outputs") == now[tid]["outputs"]:
+            status[tid] = "done"
+        elif st == "failed":
+            status[tid] = "failed"
+        elif st == "running":
+            status[tid] = "running"
+            recover[tid] = e.get("launch") or {}
+        else:
+            status[tid] = "pending"
+    return status, recover
