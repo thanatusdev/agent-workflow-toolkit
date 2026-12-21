@@ -2668,6 +2668,9 @@ class WorkflowSchedulerTests(Base):
         self.assertEqual(s.running(), [])
         self.assertEqual(s.ready(), ["a", "b"])
         self.assertEqual(s.attempts["a"], 0)
+        s.start("a")  # a deferred task can launch again
+        self.assertEqual(s.running(), ["a"])
+        self.assertEqual(s.attempts["a"], 1)
 
     def test_ready_sorted_and_capped(self):
         s = wf.wfgraph.Scheduler(wf_data(*(wf_task(i) for i in "dbca")), cap=3)
