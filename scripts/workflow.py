@@ -2360,7 +2360,7 @@ def _load_workflow(args) -> dict:
     try:
         path = Path(args.file).expanduser()
     except RuntimeError as exc:  # unknown ~user
-        raise Refused(f"cannot expand {args.file}: {exc}")
+        raise Refused(f"cannot expand {_plain(args.file)}: {exc}")
     try:
         data = wfgraph.load(path)
         errors = wfgraph.validate(data, args.max_launches)
@@ -2403,6 +2403,10 @@ def cmd_run(args, env: dict, home: Path) -> int:
 
 
 def cmd_workflow(args, env: dict, home: Path) -> int:
+    if hasattr(sys.stdout, "reconfigure") and getattr(sys.stdout, "errors", "") == "strict":
+        # a name the terminal cannot encode must not crash; only this command, and only when
+        # the caller set no policy of its own
+        sys.stdout.reconfigure(errors="backslashreplace")
     return {"validate": cmd_validate, "run": cmd_run}[args.wf_cmd](args, env, home)
 
 
@@ -2568,9 +2572,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None, env: dict | None = None) -> int:
-    if hasattr(sys.stdout, "reconfigure") and getattr(sys.stdout, "errors", "") == "strict":
-        # a name the terminal cannot encode must not crash (a caller's own policy is kept)
-        sys.stdout.reconfigure(errors="backslashreplace")
     ap = build_parser()
     args, extra = ap.parse_known_args(argv)
     if extra:

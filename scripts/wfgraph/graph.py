@@ -115,6 +115,12 @@ def _show(s: str) -> str:
     return s if s.isprintable() else repr(s)
 
 
+def _too_big(p: str) -> bool:
+    """An owned path past the length or part limits (parts counted, not slashes)."""
+    return len(p) > MAX_PATH_CHARS or sum(1 for x in p.split("/") if x not in ("", ".")) \
+        > MAX_PATH_PARTS
+
+
 def _overlaps(a: str, b: str) -> bool:
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
@@ -159,9 +165,9 @@ def _check_task(t: dict, where: str, errors: list[str]) -> None:
             if "\\" in p:
                 errors.append(f"{where}: {key} path {p!r} must use / as the separator")
                 continue
-            if len(p) > MAX_PATH_CHARS or p.count("/") >= MAX_PATH_PARTS:
+            if _too_big(p):
                 errors.append(f"{where}: {key} path is longer than {MAX_PATH_CHARS} characters "
-                              f"or has {MAX_PATH_PARTS} or more parts")
+                              f"or has more than {MAX_PATH_PARTS} parts")
                 continue
             n = _norm(p)
             if p.startswith("/") or ".." in p.split("/") or n in ("", ".") \
@@ -289,8 +295,7 @@ def validate(data, max_launches: int | None = None) -> list[str]:
     for t in tasks:
         if isinstance(t, dict) and isinstance(t.get("id"), str) and _strs(t.get("files", [])):
             owners += [(_norm(p), t["id"], p) for p in t.get("files", [])
-                       if _clean(p) and "\\" not in p and len(p) <= MAX_PATH_CHARS
-                       and p.count("/") < MAX_PATH_PARTS]
+                       if _clean(p) and "\\" not in p and not _too_big(p)]
     # Linear in paths x depth (not paths squared): remember, per path and per ancestor
     # directory, which earlier task owns something there.
     exact: dict[str, dict[str, str]] = {}   # key -> {task: path as written}

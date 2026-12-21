@@ -2442,6 +2442,19 @@ class WorkflowValidateTests(Base):
                              env={**os.environ, "PYTHONIOENCODING": "ascii:ignore"})
         self.assertIn("caf", out.stdout)
         self.assertNotIn("\\xe9", out.stdout)
+        out = subprocess.run([sys.executable, str(WORKFLOW_PATH), "check-project", str(d)],
+                             capture_output=True, text=True,
+                             env={**os.environ, "PYTHONIOENCODING": "ascii:strict"})
+        self.assertNotIn("\\xe9", out.stdout)  # strict was asked for: other commands keep it
+
+    def test_part_limit_counts_parts_not_slashes_and_unknown_user_name_is_escaped(self):
+        ok = "/".join(["d"] * 63) + "/f.md"
+        self.assertEqual(self.errors(wf_data(wf_task("a", docs=[ok]))), [])
+        self.assertEqual(len(self.errors(wf_data(wf_task("a", docs=[ok + "/g"])))), 1)
+        self.assertEqual(self.errors(wf_data(wf_task("a", files=["src" + "/" * 70 + "f.md"]))), [])
+        code, out = self.cli("workflow", "validate", "~aw-no-such-user-20/x\nforged.json")
+        self.assertEqual(code, 2)
+        self.assertFalse(any(l.startswith("forged") for l in out.splitlines()), out)
 
     def test_backslash_in_a_path_is_refused_not_rewritten(self):
         errs = self.errors(wf_data(wf_task("a", files=["src\\x.py"])))
