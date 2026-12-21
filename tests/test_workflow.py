@@ -2828,7 +2828,9 @@ class ProviderAdapterTests(Base):
     def test_applied_run_is_stored_and_status_reports_it(self):
         path = self.write(wf_data(wf_task("a", provider="codex"),
                                   wf_task("b", ["a"], provider="claude")))
-        self.assertIn("no run state", self.cli("workflow", "status", path)[1])
+        code, out = self.cli("workflow", "status", path)
+        self.assertEqual(code, 1)
+        self.assertIn("no run state", out)
         self.assertEqual(self.run_apply(path, "done\ndone\n")[0], 0)
         doc = json.loads(self.state_file().read_text())
         self.assertEqual(doc["version"], 1)
@@ -2882,6 +2884,41 @@ class ProviderAdapterTests(Base):
         self.assertEqual(code, 2)
         self.assertIn("still running", out)
         self.assertEqual(len(self.launches()), before)
+
+    def test_same_file_in_another_case_shares_the_lock_and_run_id(self):
+        path = Path(self.write(wf_data(wf_task("a", provider="codex"))))
+        upper = path.with_name(path.name.upper())
+        if not upper.exists():
+            self.skipTest("case-sensitive filesystem")
+        R = wf.wfgraph.runstore
+        self.assertEqual(R.run_id(path), R.run_id(upper))
+        store = R.RunStore(self.tmp / "state" / "runs", R.run_id(path), wf.atomic_write)
+        with store.lock():
+            code, out = self.cli("workflow", "run", str(upper), "--apply")
+        self.assertEqual(code, 2, out)
+        self.assertIn("locked by another runner", out)
+
+    def test_malformed_state_and_bad_state_root_are_refused_not_crashes(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "done\n")
+        f = self.state_file()
+        for doc in ({"version": 1, "tasks": {"a": 5}},
+                    {"version": 1, "tasks": {"a": {"status": "completed"}}},
+                    {"version": 1, "tasks": {"a": {"status": "completed", "attempts": "x"}}},
+                    {"version": 1, "tasks": {"a": {"status": ["x"], "attempts": 1}}}):
+            f.write_text(json.dumps(doc))
+            for argv in (("status", path), ("run", path, "--apply")):
+                code, out = self.cli("workflow", *argv)
+                self.assertEqual(code, 2, out)
+                self.assertIn("run state", out)
+        blocker = self.tmp / "afile"
+        blocker.write_text("x")
+        code, out = self.cli("workflow", "run", path, "--apply",
+                             env=dict(self.env, AGENT_WORKFLOW_STATE_DIR=str(blocker)))
+        self.assertEqual(code, 2, out)
+        self.assertIn("run state directory", out)
+        self.assertEqual(self.cli("workflow", "status", path,
+                                  env=dict(self.env, AGENT_WORKFLOW_STATE_DIR=str(blocker)))[0], 1)
 
     def test_unreadable_or_foreign_state_is_refused(self):
         path = self.write(wf_data(wf_task("a", provider="codex")))

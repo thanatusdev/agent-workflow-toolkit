@@ -3630,7 +3630,7 @@ def cmd_status(args, env: dict, home: Path) -> int:
         raise Refused(str(exc))
     if doc is None:
         print(f"no run state for {_plain(args.file)}")
-        return OK
+        return CHANGES
     for tid in sorted(doc["tasks"]):
         t = doc["tasks"][tid]
         print(f"{_plain(tid)}: {t['status']} (attempts {t['attempts']})")

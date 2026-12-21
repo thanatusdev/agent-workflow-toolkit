@@ -27,9 +27,29 @@ class RunStoreError(Exception):
     """The run state cannot be read, is of another version, or the run is locked."""
 
 
+def _true_case(path: Path) -> Path:
+    """The path with each component spelled as the directory stores it, so `FLOW.JSON` and
+    `flow.json` on a case-insensitive filesystem give one run id. A name with no other match
+    (case-sensitive filesystem, or a missing file) is kept as written."""
+    out = Path(path.anchor)
+    for part in path.parts[1:]:
+        found = part
+        try:
+            if not (out / part).is_symlink():
+                for name in os.listdir(out):
+                    if name != part and name.casefold() == part.casefold() \
+                            and os.path.samefile(out / name, out / part):
+                        found = name
+                        break
+        except OSError:
+            pass
+        out = out / found
+    return out
+
+
 def run_id(workflow_path: Path) -> str:
     """A stable id for a workflow file: its stem plus a hash of its resolved path."""
-    resolved = str(Path(workflow_path).expanduser().resolve())
+    resolved = str(_true_case(Path(workflow_path).expanduser().resolve()))
     stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in Path(resolved).stem)[:30]
     return f"{stem}-{hashlib.sha256(resolved.encode()).hexdigest()[:8]}"
 
@@ -48,13 +68,20 @@ class RunStore:
     @contextlib.contextmanager
     def lock(self):
         """Hold the run lock for the block; a second runner is refused, never queued."""
-        self.dir.mkdir(parents=True, exist_ok=True)
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise RunStoreError(f"cannot create the run state directory {self.dir}: {exc}")
         try:
             import fcntl
         except ImportError:
             fcntl = None
         if fcntl:
-            with open(self.lock_path, "a") as fh:
+            try:
+                fh = open(self.lock_path, "a")
+            except OSError as exc:
+                raise RunStoreError(f"cannot open the run lock {self.lock_path}: {exc}")
+            with fh:
                 try:
                     fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except OSError:
@@ -69,6 +96,8 @@ class RunStore:
         except FileExistsError:
             raise RunStoreError(f"run is locked by another runner ({self.lock_path}); remove "
                                 "it if no run is active")
+        except OSError as exc:
+            raise RunStoreError(f"cannot create the run lock {self.lock_path}: {exc}")
         try:
             yield
         finally:
@@ -77,9 +106,9 @@ class RunStore:
 
     def load(self) -> dict | None:
         """The stored state, or None when the run has none yet."""
-        if not self.path.exists():
-            return None
         try:
+            if not self.path.exists():
+                return None
             doc = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise RunStoreError(f"run state {self.path} is unreadable ({exc}); fix or remove it")
@@ -88,16 +117,24 @@ class RunStore:
         if doc.get("version") != STATE_VERSION:
             raise RunStoreError(f"run state {self.path} is version {doc.get('version')!r}; "
                                 f"this toolkit reads version {STATE_VERSION}")
-        bad = sorted(str(t.get("status")) for t in doc["tasks"].values()
-                     if not isinstance(t, dict) or t.get("status") not in RUN_STATUSES)
-        if bad:
-            raise RunStoreError(f"run state {self.path} has unknown status {bad[0]!r}")
+        for tid, t in sorted(doc["tasks"].items()):
+            if not isinstance(t, dict):
+                raise RunStoreError(f"run state {self.path}: task {tid!r} is not an object")
+            if t.get("status") not in RUN_STATUSES:
+                raise RunStoreError(f"run state {self.path} has unknown status "
+                                    f"{t.get('status')!r} for task {tid!r}")
+            if type(t.get("attempts")) is not int or t["attempts"] < 0:
+                raise RunStoreError(f"run state {self.path}: task {tid!r} has no valid "
+                                    "attempts count")
         return doc
 
     def save(self, doc: dict) -> None:
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self._write(self.path, (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
-                    0o600)
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            self._write(self.path, (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode(
+                "utf-8"), 0o600)
+        except OSError as exc:
+            raise RunStoreError(f"cannot write run state {self.path}: {exc}")
 
     def new(self, data: dict) -> dict:
         return {"version": STATE_VERSION, "digest": workflow_digest(data),
