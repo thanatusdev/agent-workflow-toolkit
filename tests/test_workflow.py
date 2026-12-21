@@ -2652,6 +2652,14 @@ class WorkflowValidateTests(Base):
 
 
 class WorkflowSchedulerTests(Base):
+    def test_a_deferred_task_is_ready_again_and_not_counted_as_running(self):
+        s = wf.wfgraph.Scheduler(wf_data(wf_task("a"), wf_task("b")), cap=2)
+        s.start("a")
+        s.defer("a")
+        self.assertEqual(s.running(), [])
+        self.assertEqual(s.ready(), ["a", "b"])
+        self.assertEqual(s.attempts["a"], 0)
+
     def test_ready_sorted_and_capped(self):
         s = wf.wfgraph.Scheduler(wf_data(*(wf_task(i) for i in "dbca")), cap=3)
         self.assertEqual(s.ready(), ["a", "b", "c"])
