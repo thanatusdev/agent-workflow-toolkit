@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # the wfgraph package 
 _dwb = sys.dont_write_bytecode
 sys.dont_write_bytecode = True  # importing the package must not write __pycache__ beside it
 try:
+    import wfbudget  # noqa: E402
     import wfgraph  # noqa: E402
     import wfreview  # noqa: E402
 finally:
@@ -1731,6 +1732,177 @@ def cmd_route(args, env: dict, home: Path) -> int:
     return OK
 
 
+# --------------------------------------------------------------------------- budgets
+# Profiles, modes and the per-task launch ledger live in scripts/wfbudget.py (pure). The ledger
+# and the user-entered provider quotas are JSON files under <state dir>/budget/.
+BUDGET_CONFIG = Path("docs") / "agent" / "budget.json"  # optional repo overrides of the limits
+KIND_ROLES = {"plan": "planner", "plan-complex": "planner", "review": "reviewer"}
+
+
+def _budget_dir(home: Path, env: dict) -> Path:
+    return state_dir(home, env) / "budget"
+
+
+def _read_budget_json(path: Path, what: str) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise Refused(f"{what} {path} is unreadable ({exc}); fix or remove it")
+    if not isinstance(doc, dict):
+        raise Refused(f"{what} {path} is not a JSON object; fix or remove it")
+    return doc
+
+
+def _write_budget_json(path: Path, doc: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(path, (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+
+
+def _scope_file(home: Path, env: dict, scope: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", scope).lstrip(".") or "task"
+    return _budget_dir(home, env) / "ledgers" / f"{safe}.json"
+
+
+def _budget_ctx(args, env: dict, home: Path) -> dict:
+    """Profile, effective limits, mode and quotas for this command (nothing is written)."""
+    top = git_toplevel(Path.cwd())
+    cfg_path = Path(env["AW_BUDGET_CONFIG"]) if env.get("AW_BUDGET_CONFIG") else (
+        Path(top) / BUDGET_CONFIG if top else None)
+    cfg = _read_budget_json(cfg_path, "budget config") if cfg_path else {}
+    try:
+        limits = wfbudget.merge_limits(cfg.get("profiles"))
+        profile = getattr(args, "profile", None) or env.get("AW_PROFILE") or wfbudget.DEFAULT_PROFILE
+        if profile not in limits:
+            raise wfbudget.BudgetError(f"unknown profile {profile!r}; one of: "
+                                       f"{', '.join(limits)}")
+        usage = _read_budget_json(_budget_dir(home, env) / "usage.json", "usage file")
+        mode = usage.get("mode", "normal")
+        eff = wfbudget.effective(limits[profile], mode)
+    except wfbudget.BudgetError as exc:
+        raise Refused(str(exc))
+    return {"profile": profile, "mode": mode, "eff": eff, "usage": usage,
+            "approve": bool(getattr(args, "approve_escalation", False)), "home": home, "env": env}
+
+
+def _quota_line(ctx: dict, agent: str) -> str:
+    q = ctx["usage"].get("providers", {}).get(agent)
+    if not q:
+        return f"provider {agent}: no quota entered"
+    state = wfbudget.quota_state(q, time.time())
+    if state == "reset":
+        return f"provider {agent}: quota entry expired (reset time passed), ignored"
+    return (f"provider {agent}: advisory quota {q.get('used')}/{q.get('limit')} used"
+            f"{', resets ' + str(q['resets_at']) if q.get('resets_at') else ''}"
+            f"{' (near)' if state == 'near' else ''}")
+
+
+def _budget_header(ctx: dict, agents: list[str], concurrency: bool = False) -> None:
+    for line in wfbudget.describe(ctx["profile"], ctx["eff"], ctx["mode"], concurrency):
+        print(line)
+    for a in agents:
+        print(_visible(_quota_line(ctx, a)))
+
+
+def _budget_check(ctx: dict, scope: str, role: str, agent: str, task: str,
+                  record: bool, ledger: dict | None = None) -> dict:
+    """Check one launch against the scope's ledger; return the ledger with it counted (saved
+    only when `record`). Raises wfbudget.BudgetError."""
+    path = _scope_file(ctx["home"], ctx["env"], scope)
+    ledger = ledger if ledger is not None else _read_budget_json(path, "budget ledger")
+    now = time.time()
+    wfbudget.check_escalation(ledger.get("profile"), ctx["profile"], ctx["approve"])
+    wfbudget.check_launch(ctx["eff"], ctx["mode"], ledger, role, now)
+    new = wfbudget.record(ledger, ctx["profile"], role, agent, now, task)
+    if record:
+        _write_budget_json(path, new)
+    return new
+
+
+def _budget_gate(args, env: dict, home: Path, scope: str, role: str, agent: str, task: str,
+                 dry_run: bool) -> None:
+    """The gate of a single-launch command: print profile, provider and limits, then refuse
+    past any enforced limit. Counts the launch unless it is a dry run."""
+    ctx = _budget_ctx(args, env, home)
+    _budget_header(ctx, [agent])
+    try:
+        _budget_check(ctx, scope, role, agent, task, record=not dry_run)
+    except wfbudget.BudgetError as exc:
+        raise Refused(f"budget: {exc}")
+
+
+def _prefer_agent(ctx: dict, agent: str) -> str:
+    """A routed task's agent, or another authorized provider when its advisory quota is near.
+    Only for a launch not yet made."""
+    alt = wfbudget.prefer_provider(agent, ctx["usage"], time.time(), wfgraph.providers.PROVIDERS)
+    if alt != agent:
+        print(f"note: advisory quota for {agent} is near; this task prefers {alt}")
+    return alt
+
+
+def cmd_usage(args, env: dict, home: Path) -> int:
+    ctx = _budget_ctx(args, env, home)
+    path = _budget_dir(home, env) / "usage.json"
+    doc = dict(ctx["usage"])
+    changes = []
+    if args.set_mode:
+        doc["mode"] = args.set_mode
+        changes.append(f"mode -> {args.set_mode}")
+    if args.quota:
+        if args.quota not in wfgraph.providers.PROVIDERS:
+            raise Refused(f"unknown provider {args.quota!r}")
+        if args.limit is None or args.used is None or args.limit < 1 or args.used < 0:
+            raise Refused("--quota needs --limit (>= 1) and --used (>= 0)")
+        if args.resets_at and wfbudget._parse_time(args.resets_at) is None:
+            raise Refused("--resets-at must be an ISO 8601 time like 2026-12-22T09:00:00Z")
+        entry = {"limit": args.limit, "used": args.used}
+        if args.resets_at:
+            entry["resets_at"] = args.resets_at
+        doc.setdefault("providers", {})[args.quota] = entry
+        changes.append(f"quota {args.quota} -> {args.used}/{args.limit} (advisory)")
+    if args.clear_quota:
+        doc.setdefault("providers", {}).pop(args.clear_quota, None)
+        changes.append(f"quota {args.clear_quota} cleared")
+    for prov in args.authorize:
+        if prov not in wfgraph.providers.PROVIDERS:
+            raise Refused(f"unknown provider {prov!r}")
+        if prov not in doc.setdefault("authorized", []):
+            doc["authorized"].append(prov)
+            changes.append(f"authorized {prov}")
+    ledger_gone = _scope_file(home, env, worktree_name(args.reset)) if args.reset else None
+    if ledger_gone:
+        changes.append(f"forget ledger {args.reset}")
+    if changes:
+        for c in changes:
+            print(("set: " if args.apply else "would set: ") + c)
+        if not args.apply:
+            print("Dry run: nothing written. Add --apply.")
+            return CHANGES
+        if doc != ctx["usage"]:
+            _write_budget_json(path, doc)
+        if ledger_gone and ledger_gone.exists():
+            ledger_gone.unlink()
+        return OK
+    _budget_header(ctx, sorted(doc.get("providers", {})), concurrency=True)
+    print("authorized providers: " + (", ".join(doc.get("authorized", [])) or "none")
+          + " (a near quota moves only the next routed task to one of these)")
+    ledgers = _budget_dir(home, env) / "ledgers"
+    names = [_scope_file(home, env, worktree_name(args.task)).name] if args.task else (
+        sorted(f.name for f in ledgers.glob("*.json")) if ledgers.is_dir() else [])
+    if not names:
+        print("launches: none recorded")
+    for name in names:
+        led = _read_budget_json(ledgers / name, "budget ledger")
+        n = len(led.get("launches", []))
+        roles = {}
+        for e in led.get("launches", []):
+            roles[e.get("role")] = roles.get(e.get("role"), 0) + 1
+        print(f"{name[:-5]}: {n}/{ctx['eff']['max_launches']} launches (enforced), profile "
+              f"{led.get('profile', '?')}; " + (", ".join(f"{k} {v}" for k, v in sorted(roles.items())) or "none"))
+    return OK
+
+
 START_MODELS = {"claude": "opusplan"}  # start's default when no --model: plan on Opus, build on Sonnet
 
 
@@ -1781,6 +1953,10 @@ def cmd_start(args, env: dict, home: Path) -> int:
     name = worktree_name(args.task_id)
     if args.kind is not None:
         r = resolve_route(args.kind, args.agent, args.model, args.effort)
+        if args.agent is None:  # routed, not chosen: a near advisory quota prefers another provider
+            alt = _prefer_agent(_budget_ctx(args, env, home), r["agent"])
+            if alt != r["agent"]:
+                r = resolve_route(args.kind, alt, args.model, args.effort)
         args.agent, args.model = r["agent"], r["model"]
         status = effort_status(r)
         args.effort = r["effort"] if status == "passed" else None
@@ -1803,6 +1979,8 @@ def cmd_start(args, env: dict, home: Path) -> int:
         prompt += GRILL_NOTE
         _note_missing_grilling(args.agent, home, env)
     cmd += ["--agent", args.agent, *_launch_opts(args), "--prompt", prompt]
+    _budget_gate(args, env, home, worktree_name(args.task_id),
+                 KIND_ROLES.get(args.kind, "implementer"), args.agent, args.task_id, args.dry_run)
     rc = _run_orca(cmd, env, args.dry_run)
     if rc == OK:
         tid = n or args.task_id
@@ -1820,18 +1998,21 @@ def _note_missing_grilling(agent: str, home: Path, env: dict) -> None:
               "interview you without it. To add it: aw install-extras --apply")
 
 
-def _relaunch(args, env: dict, role: str, note: str) -> int:
+def _relaunch(args, env: dict, role: str, note: str, home: Path) -> int:
     root = Path(git_toplevel(Path.cwd()) or ".")
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
     cmd = _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
+    _budget_gate(args, env, home, worktree_name(args.task_id),
+                 "reviewer" if role == "reviewer" else "implementer", args.agent, args.task_id,
+                 args.dry_run)
     return _run_orca(cmd, env, args.dry_run)
 
 
 def cmd_switch(args, env: dict, home: Path) -> int:
     print("Before switching: the current agent has written its handoff (task-handoff skill) "
           "and has stopped, so two agents never edit the same worktree.")
-    return _relaunch(args, env, "takeover", SWITCH_NOTE)
+    return _relaunch(args, env, "takeover", SWITCH_NOTE, home)
 
 
 CI_POLL_SECONDS = 30
@@ -2182,16 +2363,16 @@ def cmd_review(args, env: dict, home: Path) -> int:
             return rc
         gate_note = "\n" + note
         args.worktree = f"path:{git_toplevel(Path.cwd())}"
-    return _cmd_review(args, env, gate_note, gate_head)
+    return _cmd_review(args, env, gate_note, gate_head, home)
 
 
-def _cmd_review(args, env: dict, gate_note: str, gate_head: str | None) -> int:
+def _cmd_review(args, env: dict, gate_note: str, gate_head: str | None, home: Path) -> int:
     if not args.after_ci:
         if args.pr or args.require:
             raise Refused("--pr and --require only apply with --after-ci")
         if gate_head:
             _head_unchanged(Path(git_toplevel(Path.cwd()) or "."), gate_head)
-        return _relaunch(args, env, "reviewer", REVIEW_NOTE + gate_note)
+        return _relaunch(args, env, "reviewer", REVIEW_NOTE + gate_note, home)
     if not args.pr:
         raise Refused("--after-ci needs --pr REF (owner/repo#N, the pull request URL or its number)")
     _launch_opts(args)  # refuse bad launch options before a long CI wait
@@ -2209,7 +2390,7 @@ def _cmd_review(args, env: dict, gate_note: str, gate_head: str | None) -> int:
         _head_unchanged(Path(git_toplevel(Path.cwd()) or "."), gate_head)
     note = (REVIEW_NOTE + f"\nCI passed on commit {sha}. Review that commit: check it out and "
             "confirm `git rev-parse HEAD` equals it before reading the diff." + gate_note)
-    return _relaunch(args, env, "reviewer", note)
+    return _relaunch(args, env, "reviewer", note, home)
 
 
 # --------------------------------------------------------------------------- extra skills
@@ -2647,11 +2828,15 @@ def _task_prompt(t: dict) -> str:
     return "\n".join(lines)
 
 
-def _task_launch(t: dict, worktree: str | None) -> dict:
+def _task_launch(t: dict, worktree: str | None, ctx: dict | None = None) -> dict:
     """What to launch for one task: the route for its role, with the task's own choices over it.
     Effort reaches orca only where the route says it does; otherwise it is dropped and noted."""
-    r = resolve_route(ROLE_KINDS.get(t.get("role"), "feature"), t.get("provider"),
-                      t.get("model"), t.get("effort"))
+    kind = ROLE_KINDS.get(t.get("role"), "feature")
+    r = resolve_route(kind, t.get("provider"), t.get("model"), t.get("effort"))
+    if ctx and not t.get("provider"):  # routed, not chosen: a near quota prefers another provider
+        alt = _prefer_agent(ctx, r["agent"])
+        if alt != r["agent"]:
+            r = resolve_route(kind, alt, t.get("model"), t.get("effort"))
     notes = []
     if r["agent"] not in wfgraph.providers.MODEL_PROVIDERS and r["model"]:
         notes.append(f"model {r['model']} not passed: orca cannot select a model for {r['agent']}")
@@ -2664,7 +2849,8 @@ def _task_launch(t: dict, worktree: str | None) -> dict:
             notes.append("effort " + status.replace("not passed, ", "not passed: "))
     selector = worktree or f"name:{worktree_name(t['id'])}"
     cmd = _launch_cmd(selector, r["agent"], r["model"], effort, _task_prompt(t), json_out=True)
-    return {"id": t["id"], "agent": r["agent"], "cmd": cmd, "notes": notes}
+    return {"id": t["id"], "agent": r["agent"], "cmd": cmd, "notes": notes,
+            "role": KIND_ROLES.get(kind, "implementer")}
 
 
 def _host_state(env: dict) -> dict:
@@ -2833,12 +3019,21 @@ def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
             return line.strip().lower() == "done"
 
 
-def _run_real(data: dict, args, env: dict) -> int:
+def _run_real(data: dict, args, env: dict, home: Path) -> int:
+    ctx = _budget_ctx(args, env, home)
+    limit = ctx["eff"]["concurrency"]
+    if args.concurrency is None:
+        args.concurrency = limit
+    elif args.concurrency > limit:
+        raise Refused(f"budget: concurrency {limit} (enforced) is the {ctx['profile']} profile's "
+                      f"limit; --concurrency {args.concurrency} needs a higher --profile")
+    scope = "wf-" + re.sub(r"\W", "_", Path(args.file).stem)[:30] + "-" + hashlib.sha256(
+        str(Path(args.file).expanduser().resolve()).encode()).hexdigest()[:8]
     probe = wfgraph.Scheduler(data, args.concurrency)
     probe.propagate_blocked()  # tasks behind an already-failed dependency never launch
     launchable = {i for i, st in probe.status.items() if st == "pending"}
     # only tasks that will launch are routed: a finished task's fields are never used
-    launches = {t["id"]: _task_launch(t, args.worktree) for t in data["tasks"]
+    launches = {t["id"]: _task_launch(t, args.worktree, ctx) for t in data["tasks"]
                 if t["id"] in launchable}
     selector = {i: launches[i]["cmd"][launches[i]["cmd"].index("--worktree") + 1] for i in launches}
     def sendable(c: str) -> bool:
@@ -2861,6 +3056,15 @@ def _run_real(data: dict, args, env: dict) -> int:
                       + "; ".join(shared) + ". Give each its own worktree: use distinct task "
                       "IDs (21 and issue-21 both map to name:issue-21), drop --worktree, or "
                       "use --concurrency 1.")
+    _budget_header(ctx, sorted({ln["agent"] for ln in launches.values()}), concurrency=True)
+    ledger = _read_budget_json(_scope_file(home, env, scope), "budget ledger")
+    sim = ledger
+    try:  # every first launch must fit before any starts
+        for tid in sorted(launchable):
+            sim = _budget_check(ctx, scope, launches[tid]["role"], launches[tid]["agent"], tid,
+                                record=False, ledger=sim)
+    except wfbudget.BudgetError as exc:
+        raise Refused(f"budget: {exc}; nothing was launched")
     if args.apply:
         if not shutil.which("orca", path=env.get("PATH", "")):
             raise Refused("'orca' is not on PATH; nothing was launched")
@@ -2888,6 +3092,14 @@ def _run_real(data: dict, args, env: dict) -> int:
         for tid in batch:
             sched.start(tid)
             ln = launches[tid]
+            try:  # a retry (second attempt on) counts against the retry limit
+                ledger = _budget_check(ctx, scope, "retry" if sched.attempts[tid] > 1
+                                       else ln["role"], ln["agent"], tid, record=args.apply,
+                                       ledger=ledger)
+            except wfbudget.BudgetError as exc:
+                print(f"{tid}: budget refused the launch: {exc}")
+                print(f"{tid}: {sched.finish(tid, False, retry=False)}")
+                continue
             print("$ " + _visible(" ".join(shlex.quote(c) for c in ln["cmd"])))
             for note in ln["notes"]:
                 print(f"  note: {note}")
@@ -2955,12 +3167,14 @@ def cmd_run(args, env: dict, home: Path) -> int:
     if args.mock and args.apply:
         raise Refused("--mock and --apply cannot be combined")
     data = _load_workflow(args)
-    if args.concurrency < 1:
+    if args.concurrency is not None and args.concurrency < 1:
         raise Refused("--concurrency must be at least 1")
+    if args.mock:
+        args.concurrency = args.concurrency or DEFAULT_CONCURRENCY
     if not args.mock:
         if args.fail:
             raise Refused("--fail only applies to --mock")
-        return _run_real(data, args, env)
+        return _run_real(data, args, env, home)
     ids = {t["id"] for t in data["tasks"]}
     unknown = sorted(set(args.fail) - ids)
     if unknown:
@@ -3058,6 +3272,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the next tier up, for after a failed approach (never automatic)")
     p.add_argument("--home", help=argparse.SUPPRESS)
 
+    def budget_args(p):
+        p.add_argument("--profile", choices=list(wfbudget.PROFILES),
+                       help="budget profile (default: $AW_PROFILE, else eco)")
+        p.add_argument("--approve-escalation", action="store_true",
+                       help="allow this task to move up to a higher profile than it ran under")
+
     def launch_args(p):
         p.add_argument("task_id")
         p.add_argument("agent", help="an id from 'orca agent installed', e.g. claude, codex, "
@@ -3066,6 +3286,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--effort", help="reasoning effort for --model")
         p.add_argument("--dry-run", action="store_true", help="print the orca command only")
         p.add_argument("--home", help=argparse.SUPPRESS)
+        budget_args(p)
         return p
     p = sub.add_parser("start", help="new Orca worktree task/<ID> (issue/<n> for a GitHub issue "
                                      "number) with an agent on it")
@@ -3088,6 +3309,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--branch", help="branch name (default: task/<ID>, or issue/<n>)")
     p.add_argument("--grill", action="store_true",
                    help="the agent interviews you (grilling skill) before sizing or coding")
+    budget_args(p)
     for name, hlp in (("install-claude-settings", "add the context-guard hook, an auto-compact "
                                                   "window and a default model to Claude Code"),
                       ("uninstall-claude-settings", "remove only what install-claude-settings "
@@ -3136,6 +3358,23 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--complexity", default="medium",
                            choices=sorted(wfreview.DEFAULT_POLICY),
                            help="gate: round limits for a new review (default: medium)")
+    p = common(sub.add_parser("usage", help="show launch budgets, ledgers and advisory provider "
+                                            "quotas; set mode and quotas with --apply"),
+               targets=False)
+    budget_args(p)
+    p.add_argument("--task", help="show this task's ledger (default: all)")
+    p.add_argument("--set-mode", choices=list(wfbudget.MODES), help="normal, economic, reserve "
+                   "or protective")
+    p.add_argument("--quota", metavar="PROVIDER", help="enter an advisory quota for a provider "
+                   "(with --limit, --used, --resets-at); it is typed in, never read")
+    p.add_argument("--limit", type=int)
+    p.add_argument("--used", type=int)
+    p.add_argument("--resets-at", metavar="ISO8601", help="e.g. 2026-12-22T09:00:00Z")
+    p.add_argument("--clear-quota", metavar="PROVIDER")
+    p.add_argument("--authorize", action="append", default=[], metavar="PROVIDER",
+                   help="a provider a task may be moved to when another's quota is near")
+    p.add_argument("--reset", metavar="TASK", help="forget a task's launch ledger")
+    p.add_argument("--apply", action="store_true", help="write (default: dry run)")
     common(sub.add_parser("doctor", help="report each provider CLI and what the adapter can do "
                                          "with it"), targets=False)
     def review_args(p):
@@ -3173,8 +3412,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = common(wfsub.add_parser("plan", help="show the launches a run would make; launches "
                                              "nothing"), targets=False)
     p.add_argument("file", help="workflow JSON file")
-    p.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, metavar="N")
+    p.add_argument("--concurrency", type=int, metavar="N",
+                   help="tasks running at once (default: the profile's limit)")
     p.add_argument("--max-launches", type=int, metavar="N", help="cap on planned launches")
+    budget_args(p)
     p.add_argument("--worktree", help="orca worktree selector for every task (default: "
                                       "name:<worktree name of the task ID>)")
     p.add_argument("--fail", action="append", default=[], help=argparse.SUPPRESS)
@@ -3187,9 +3428,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="really launch each task with orca (default: dry run)")
     p.add_argument("--worktree", help="orca worktree selector for every task (default: "
                                       "name:<worktree name of the task ID>)")
-    p.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, metavar="N",
-                   help=f"tasks running at once (default: {DEFAULT_CONCURRENCY})")
+    p.add_argument("--concurrency", type=int, metavar="N",
+                   help="tasks running at once (default: the profile's limit; --mock: "
+                        f"{DEFAULT_CONCURRENCY})")
     p.add_argument("--max-launches", type=int, metavar="N", help="cap on planned launches")
+    budget_args(p)
     p.add_argument("--fail", action="append", default=[], metavar="ID",
                    help="make this task fail in the mock run (repeatable)")
     return ap
@@ -3228,7 +3471,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         handler = {"check-global": cmd_check_global, "backups": cmd_backups,
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt, "route": cmd_route, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch,
+                   "prompt": cmd_prompt, "route": cmd_route, "usage": cmd_usage, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch,
                    "review": cmd_review, "review-gate": cmd_review_gate,
                    "review-record": cmd_review_record, "install-extras": cmd_install_extras,
                    "workflow": cmd_workflow}[args.cmd]
