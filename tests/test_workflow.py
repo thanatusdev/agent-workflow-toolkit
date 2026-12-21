@@ -1397,8 +1397,17 @@ class OrcaShortcutTests(Base):
             info = queue.pop(0) if len(queue) > 1 else queue[0]
             return subprocess.CompletedProcess(args, 0, json.dumps(info), "")
 
-        sleeps = []
-        for target, repl in ((wf, ("_gh", fake)), (wf.time, ("sleep", sleeps.append))):
+        sleeps, real_sleep = [], time.sleep
+
+        def fake_sleep(seconds):
+            # only the CI poll's own waits count; subprocess.run(timeout=) polls through
+            # time.sleep on Python 3.9, and those sleeps must still really sleep
+            if sys._getframe(1).f_code.co_name == "wait_for_ci":
+                sleeps.append(seconds)
+            else:
+                real_sleep(seconds)
+
+        for target, repl in ((wf, ("_gh", fake)), (wf.time, ("sleep", fake_sleep))):
             patcher = mock.patch.object(target, repl[0], repl[1])
             patcher.start()
             self.addCleanup(patcher.stop)
