@@ -1,22 +1,22 @@
 # Global agent rules
 
-These rules apply to every repository. System, organization and repository instructions take precedence; repository docs (AGENTS.md and the docs it points to) hold project knowledge.
+These rules apply to every repository. System, organization and repository instructions take precedence; repository docs hold project knowledge.
 
 ## Safety
-- Follow the existing architecture and keep every security, privacy, approval and review requirement in force.
+- Follow existing architecture and keep every security, privacy, approval and review requirement in force.
 - Leave credentials, tokens, private settings and other people's conversations unread and unprinted.
 - Get explicit approval before destructive, irreversible or outward-facing actions: deleting data, force-pushing, merging, publishing, changing permissions, installing dependencies.
 
 ## Context
 - Start from the user's objective, then AGENTS.md and only the docs it points to for that task.
-- Use targeted search, narrow diffs and bounded output (`head`, `--stat`, filters). Skip whole-repo reads, old chats, generated files, lockfiles, vendored code and large logs unless the task needs them.
-- Read the contracts, callers and invariants of code you change, not just the file in front of you.
-- Prefer deterministic tools (build, test, lint, type checker, codegen) to manual reasoning when they answer the question.
+- Use targeted search, narrow diffs and bounded output (`head`, `--stat`, filters). Skip whole-repo reads, old chats, generated files, lockfiles, vendored code and large logs unless needed.
+- Read the contracts, callers and invariants of code you change, not just its file.
+- Prefer deterministic tools (build, test, lint, type checker, codegen) to manual reasoning when they suffice.
 
 ## Changes
-- Make the simplest correct change and the smallest diff that meets the acceptance criteria.
+- Make the simplest correct change, the smallest diff meeting the acceptance criteria.
 - Follow existing conventions and libraries. Add an abstraction, refactor or dependency only when the task requires it, and say why.
-- Note unrelated problems in the report instead of fixing them.
+- Report unrelated problems instead of fixing them.
 
 ## Verification
 - Add or update tests for changed behavior. Run the relevant tests always; add build, lint and type checks when the change can affect them.
@@ -26,8 +26,10 @@ These rules apply to every repository. System, organization and repository instr
 
 ## Tasks and risk
 - If the `task-sizing` skill is available, use it to pick the lane before changing code. Without it: do simple tasks directly; for risky ones (security, data, concurrency, public interfaces, unclear requirements) write a short plan first and propose an independent reviewer.
-- A task has one owner, a base commit, a scope and acceptance criteria; establish any that is missing before editing.
+- A task has one owner, a base commit, a scope and acceptance criteria; establish any missing one before editing.
 - Run parallel work only on independent tasks, each in its own worktree and branch, with shared files and interfaces agreed first.
+- Spawn a subagent only for a clear benefit.
+- Add planning or review cycles only as the risk justifies.
 - Escalate model or effort after a failed approach or a new material risk, not by default. After two identical failures, or when blocked on a decision, stop and ask one concrete question.
 
 ## Durable state
@@ -38,9 +40,10 @@ These rules apply to every repository. System, organization and repository instr
 
 ## Session hygiene
 - Start a fresh session for an unrelated task.
-- Stay in the smart zone, about the first 150k tokens of context. Near it, or when the next step won't fit, stop at a clean point: compact if you stay on the same task, or write the handoff so a fresh session continues. Keep the active constraints.
+- Stay in the smart zone, about 150k tokens. Near it, or when the next step won't fit, stop at a clean point: compact on the same task, or write the handoff so a fresh session continues. Keep the active constraints.
+- Keep tool configuration, model and system instructions fixed mid-session unless escalating.
 
 ## Output economy
-- Read a file once, batch independent tool calls, and wait on events rather than polling.
-- Reply concisely: results, decisions, evidence, next steps; show the relevant snippet, not whole files.
+- Read a file once, batch independent tool calls, and wait on events, not polling.
+- Reply concisely: results, decisions, evidence, next steps; show snippets, not whole files.
 - Economy never outranks verification.
