@@ -21,8 +21,8 @@ Pick the lightest safe lane, tell the user lane and reason in one line, then act
 Do it, run the AGENTS.md checks, no record. Close a named issue from the PR (`Closes #<n>`).
 
 ## 4. Normal
-1. **Existing work.** If a `## Handoff` comment or `docs/agent/tasks/<ID>/` exists, use the task-handoff skill to take over instead.
-2. **Record.** GitHub: use the named issue, or draft one (Objective, Scope in/out, `- [ ]` Acceptance criteria ending in the AGENTS.md validation commands, Context to load; behavior, not paths) and publish once the user agrees; read it with `gh issue view <n> --comments` (no draft for comments on an issue assigned to them or you). Local: take the ID from the request or branch, else ask for a slug (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`); copy the `TASK.md`/`HANDOFF.md` templates into `docs/agent/tasks/<ID>/`, filling the `{{...}}` fields (`{{BASE}}` is the current HEAD).
+1. **Record.** GitHub: use the named issue, or draft one (Objective, Scope in/out, `- [ ]` Acceptance criteria ending in the AGENTS.md validation commands, Context to load; behavior, not paths) and publish once the user agrees; read it with `gh issue view <n> --comments` (no draft for comments on an issue assigned to them or you). Local: take the ID from the request or branch, else ask for a slug (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`).
+2. **Existing work.** If a `## Handoff` comment or `docs/agent/tasks/<ID>/` exists, take over with the task-handoff skill. Else (local) copy the `TASK.md`/`HANDOFF.md` templates into `docs/agent/tasks/<ID>/`, filling the `{{...}}` fields (`{{BASE}}` is the current HEAD).
 3. **Branch.** One branch per task (`issue/<n>` on GitHub). On the default branch, ask before creating a branch or worktree.
 4. **Claim and fill.** GitHub: `gh issue edit <n> --add-assignee @me`. Local: in `TASK.md` set Status `in progress`, Owner (agent and model), Risk, scope, criteria, validation and context; resolve each `TODO(agent-workflow)`, listing leftovers as open questions.
 5. Show the user objective, scope and criteria, then implement, ticking criteria off and updating scope.
