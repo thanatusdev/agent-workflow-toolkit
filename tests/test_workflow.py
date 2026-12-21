@@ -3110,3 +3110,21 @@ class ProviderAdapterTests(Base):
 
     def test_doctor_qualifies_session_id_support(self):
         self.assertIn("terminal launch returns a handle", self.cli("doctor")[1])
+
+    # --- regression tests for the ninth Codex review
+
+    def test_signal_death_overrides_refusal_json(self):
+        self._slot_kept("printf '{\"ok\": false, \"error\": {\"message\": \"refused\"}}'; kill -TERM $$")
+
+    def test_stderr_control_characters_are_not_printed(self):
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          "printf '\\033[2J' >&2; exit 2")
+        out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "failed\n")[1]
+        self.assertNotIn("\x1b", out)
+
+    def test_terminal_handle_comes_only_from_the_outcome(self):
+        self._slot_kept("printf '{\"ok\": true, \"result\": {\"outcome\": {\"kind\": \"terminal\"}, "
+                        "\"other\": {\"handle\": \"x\"}}}'")
+
+    def test_doctor_says_launch_is_not_probed(self):
+        self.assertIn("launch support is not probed", self.cli("doctor")[1])

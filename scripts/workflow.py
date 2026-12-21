@@ -2448,6 +2448,9 @@ def cmd_doctor(args, env: dict, home: Path) -> int:
         caps = wfgraph.providers.capabilities(prov, ok, usable)
         print(f"{prov}: {'available (' + shown + ')' if ok else 'unavailable (' + why + ')'}")
         print("  " + ", ".join(f"{c} {caps[c]}" for c in wfgraph.providers.CAPABILITIES))
+        if caps["launch"] == "supported":
+            print("  note: launch support is not probed; an Orca host that cannot carry launch "
+                  "prompts refuses at run time and that task fails with Orca's message")
         if caps["session_id"] == "supported":
             print("  note: session_id is an Orca session id for chat launches; a terminal launch "
                   "returns a handle that `orca agent show` cannot look up")
@@ -2478,10 +2481,13 @@ def _launch_task(launch: dict, env: dict) -> dict:
             doc = P.load_json(out)
             detail = P.error_detail(doc)
             unreadable = not P.clear_refusal(doc)  # only an explicit refusal is definite
+            if done.returncode < 0:
+                unreadable = True  # killed by a signal: no reply can be trusted
         except ValueError:
             detail = ''
         if not detail:
-            tail = " ".join(done.stderr.decode("utf-8", errors="replace").split())[:200]
+            tail = "".join(ch for ch in " ".join(done.stderr.decode("utf-8", errors="replace")
+                                                 .split()) if ch.isprintable())[:200]
             detail = f": {tail}" if tail else ""
         raise P.LaunchError(f"orca exited with status {done.returncode}{detail}",
                             ambiguous=unreadable)

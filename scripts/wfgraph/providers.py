@@ -118,8 +118,9 @@ def parse_launch(stdout: str) -> dict:
     session = outcome.get("sessionId") if isinstance(outcome, dict) else None
     if not (isinstance(session, str) and session):
         session = _find(result, "orca_session_id")
-    reference = session or _find(result, "handle")
-    if outcome.get("kind") == "terminal" and not _find(result, "handle"):
+    handle = outcome.get("handle") if isinstance(outcome.get("handle"), str) else None
+    reference = session or handle  # the handle is read from outcome.handle only
+    if outcome.get("kind") == "terminal" and not handle:
         raise LaunchError("orca terminal launch reported no handle", ambiguous=True)
     prompt = result.get("prompt")
     state = prompt.get("outcome") if isinstance(prompt, dict) else None
