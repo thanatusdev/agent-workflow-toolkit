@@ -301,8 +301,8 @@ Optional JSON files set how many review rounds each complexity gets and the stag
 ```json
 {"version": 1, "rounds": {"complex": {"initial": 1, "followups": 2}}, "stagnation": 3}
 ```
-- Complexities: `simple`, `medium`, `complex`; `initial` and `followups` are non-negative integers, `stagnation` is a positive integer. Unknown keys, wrong types, invalid JSON or a file over 64 KB are refused (exit 2).
-- The files are read only when a task's review state is first created; later edits do not change an existing review. Budgets and escalation are not configurable here.
+- Complexities: `simple`, `medium`, `complex`, `critical`; `initial` and `followups` are non-negative integers, and positive `followups` need a positive effective `initial` (a default of 0 counts, so `simple` needs both); `stagnation` is a positive integer. Unknown keys, wrong types, invalid JSON or a file over 64 KB are refused (exit 2).
+- The limits apply only through the bounded flow: `aw review-gate`/`review-record`, or `aw review <id> <agent> --base <sha> --complexity <level>` (a bare `aw review <id> <agent>` on a fresh task keeps its old behaviour and ignores them). The files are read only when a task's review state is first created; later edits do not change an existing review. Budgets and escalation are not configurable here.
 - Claude Code, Codex, Gemini CLI and Antigravity all go through the same `aw review-gate`/`review-record`, so one file covers them. In Orca the project file travels with each worktree; the global one stays on the host.
 
 ## Tests and demo

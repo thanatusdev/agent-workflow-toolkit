@@ -7,6 +7,8 @@ Schema: {"version": 1, "rounds": {"complex": {"initial": 1, "followups": 2}}, "s
 from __future__ import annotations
 
 import json
+import os
+import stat
 from pathlib import Path
 
 from .core import DEFAULT_POLICY, ReviewError
@@ -17,12 +19,19 @@ _TOP = {"version", "rounds", "stagnation"}
 
 def _read(path: Path) -> dict:
     try:
-        if path.stat().st_size > MAX_BYTES:
+        # O_NONBLOCK so a named pipe cannot hang the open; only a regular file is read, and
+        # never more than MAX_BYTES + 1 bytes, whatever the file grows to.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise ReviewError(f"{path}: not a regular file")
+            raw = fh.read(MAX_BYTES + 1)
+        if len(raw) > MAX_BYTES:
             raise ReviewError(f"{path}: larger than {MAX_BYTES} bytes")
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(raw.decode("utf-8"))
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError) as exc:  # includes bad UTF-8 and bad JSON
+    except (OSError, ValueError, RecursionError) as exc:  # bad UTF-8, bad or too deep JSON
         raise ReviewError(f"{path}: cannot read as JSON: {exc}")
     if not isinstance(data, dict):
         raise ReviewError(f"{path}: must be a JSON object")

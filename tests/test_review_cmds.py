@@ -291,9 +291,6 @@ class ReviewFixTests2(ReviewCmdBase):
         self.assertEqual(code, wf.REFUSED, out)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class ConfigTests(ReviewCmdBase):
     def write(self, path, data):
@@ -346,6 +343,21 @@ class ConfigTests(ReviewCmdBase):
             self.assertEqual(code, wf.REFUSED, (bad, out))
             self.assertFalse(self.state_file().exists())
 
+    def test_deeply_nested_config_is_refused(self):
+        self.write(self.pc(), '{"rounds": ' + "[" * 5000 + "]" * 5000 + "}")
+        self.assertEqual(self.record(findings=[])[0], wf.REFUSED)
+
+    def test_non_regular_config_is_refused(self):
+        self.pc().parent.mkdir(parents=True)
+        os.mkfifo(self.pc())
+        self.assertEqual(self.record(findings=[])[0], wf.REFUSED)
+
+    def test_simple_followups_alone_need_an_initial_round(self):
+        self.write(self.pc(), {"rounds": {"simple": {"followups": 1}}})
+        code, out = self.cli("review-gate", "42", "--base", self.base, "--complexity", "simple")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("follow-ups need an initial review", out)
+
     def test_oversized_config_is_refused(self):
         self.write(self.pc(), '{"version": 1, "pad": "' + "x" * 70000 + '"}')
         self.assertEqual(self.record(findings=[])[0], wf.REFUSED)
@@ -359,3 +371,7 @@ class ConfigTests(ReviewCmdBase):
         d = json.loads(self.state_file().read_text())
         rev = d.get("review", d)
         self.assertEqual((rev["policy"], rev["stagnation"]), before)
+
+
+if __name__ == "__main__":
+    unittest.main()
