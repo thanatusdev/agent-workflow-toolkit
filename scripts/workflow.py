@@ -2379,7 +2379,7 @@ def cmd_run(args, env: dict, home: Path) -> int:
     ids = {t["id"] for t in data["tasks"]}
     unknown = sorted(set(args.fail) - ids)
     if unknown:
-        raise Refused("--fail names unknown task(s): " + ", ".join(unknown))
+        raise Refused("--fail names unknown task(s): " + ", ".join(u if u.isprintable() else repr(u) for u in unknown))
     if args.concurrency < 1:
         raise Refused("--concurrency must be at least 1")
     result = wfgraph.run_mock(data, args.concurrency, frozenset(args.fail))
@@ -2562,6 +2562,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None, env: dict | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):  # a name the terminal cannot encode must not crash
+        sys.stdout.reconfigure(errors="backslashreplace")
     ap = build_parser()
     args, extra = ap.parse_known_args(argv)
     if extra:
