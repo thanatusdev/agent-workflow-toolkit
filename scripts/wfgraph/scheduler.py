@@ -1,6 +1,8 @@
 """Deterministic scheduler and mock executor. Pure: no subprocess, network or file writes."""
 from __future__ import annotations
 
+import heapq
+
 from .graph import task_attempts
 
 DEAD = ("failed", "blocked")
@@ -19,37 +21,85 @@ class Scheduler:
         self.status = {i: t.get("status", "pending") for i, t in self.tasks.items()}
         self.attempts = {i: 0 for i in self.tasks}
         self.held: set = set()  # unknown launches: dead for the graph, still occupying a slot
+        # Incremental readiness: every status change goes through _set, which keeps these in step.
+        self._rank = {i: n for n, i in enumerate(sorted(self.tasks))}
+        self._dependents: dict[str, list[str]] = {i: [] for i in self.tasks}
+        for i, ds in self.deps.items():
+            for d in ds:
+                self._dependents[d].append(i)
+        self._unmet = {i: sum(self.status[d] != "done" for d in ds) for i, ds in self.deps.items()}
+        self._running = {i for i, s in self.status.items() if s == "running"}
+        self._ready = {i for i, s in self.status.items() if s == "pending" and not self._unmet[i]}
+        self._dead = [i for i, s in self.status.items() if s in DEAD]  # dependents to re-check
+
+    def _set(self, tid: str, new: str) -> None:
+        old = self.status[tid]
+        self.status[tid] = new
+        self._running.discard(tid)
+        self._ready.discard(tid)
+        if new == "running":
+            self._running.add(tid)
+        elif new == "pending" and not self._unmet[tid]:
+            self._ready.add(tid)
+        elif new == "done" and old != "done":
+            for d in self._dependents[tid]:
+                self._unmet[d] -= 1
+                if self.status[d] == "pending" and not self._unmet[d]:
+                    self._ready.add(d)
+        if new in DEAD:
+            self._dead.append(tid)
 
     def running(self) -> list[str]:
-        return sorted(i for i, s in self.status.items() if s == "running")
+        return sorted(self._running)
 
     def propagate_blocked(self) -> list[str]:
-        """Mark pending tasks whose dependency failed or is blocked; repeat to a fixed point."""
+        """Mark pending tasks whose dependency failed or is blocked; repeat to a fixed point.
+        Order matches repeated sorted sweeps: a task blocked mid-sweep reaches later ids in the
+        same sweep and earlier ids in the next."""
         newly: list[str] = []
-        changed = True
-        while changed:
-            changed = False
-            for i in sorted(self.tasks):
-                if self.status[i] == "pending" and any(self.status[d] in DEAD
-                                                       for d in self.deps[i]):
-                    self.status[i] = "blocked"
-                    newly.append(i)
-                    changed = True
+        sweep = sorted({d for t in self._dead for d in self._dependents[t]}, key=self._rank.get)
+        self._dead = []
+        while sweep:
+            heap = [(self._rank[i], i) for i in sweep]
+            heapq.heapify(heap)
+            queued, nxt = set(sweep), set()
+            while heap:
+                r, i = heapq.heappop(heap)
+                if self.status[i] != "pending":
+                    continue
+                self._set(i, "blocked")
+                newly.append(i)
+                for d in self._dependents[i]:
+                    if self.status[d] == "pending":
+                        if self._rank[d] > r:
+                            if d not in queued:
+                                queued.add(d)
+                                heapq.heappush(heap, (self._rank[d], d))
+                        else:
+                            nxt.add(d)
+            self._dead = []
+            sweep = sorted(nxt, key=self._rank.get)
         return newly
+
+    def _free(self) -> int:
+        return max(self.cap - len(self._running) - len(self.held - self._running), 0)
+
+    def _ready_within(self, skip: frozenset | set) -> list[str]:
+        cand = self._ready - skip if skip else self._ready
+        return heapq.nsmallest(self._free(), cand)
 
     def ready(self, skip: frozenset | set = frozenset()) -> list[str]:
         """Pending tasks whose dependencies are all done, sorted, within the free capacity
         (held slots count as busy). Tasks in `skip` are passed over."""
         self.propagate_blocked()
-        free = self.cap - len(self.running()) - len(self.held - set(self.running()))
-        out = [i for i in sorted(self.tasks) if self.status[i] == "pending" and i not in skip
-               and all(self.status[d] == "done" for d in self.deps[i])]
-        return out[:max(free, 0)]
+        return self._ready_within(skip)
 
     def start(self, tid: str) -> None:
-        if tid not in self.ready():
+        self.propagate_blocked()
+        if tid not in self._ready or (self._free() < len(self._ready)
+                                      and tid not in self._ready_within(frozenset())):
             raise ValueError(f"task {tid} is not ready")
-        self.status[tid] = "running"
+        self._set(tid, "running")
         self.attempts[tid] += 1
 
     def finish(self, tid: str, ok: bool, retry: bool = True) -> str:
@@ -58,11 +108,11 @@ class Scheduler:
         if self.status[tid] != "running":
             raise ValueError(f"task {tid} is not running")
         if ok:
-            self.status[tid] = "done"
+            self._set(tid, "done")
         elif retry and self.attempts[tid] < task_attempts(self.tasks[tid]):
-            self.status[tid] = "pending"
+            self._set(tid, "pending")
         else:
-            self.status[tid] = "failed"
+            self._set(tid, "failed")
         return self.status[tid]
 
     def finished(self) -> bool:
