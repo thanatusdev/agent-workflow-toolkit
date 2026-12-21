@@ -1,6 +1,7 @@
 #!/bin/sh
 # Demonstrates every command against throwaway fixtures in a temp directory.
-# It never reads or writes your real home: every call passes --home and a temp state dir.
+# It never reads or writes your real home: every call passes --home and a temp state dir, and the
+# environment variables that redirect a target (CLAUDE_CONFIG_DIR, CODEX_HOME, GEMINI_CLI_HOME, XDG_CONFIG_HOME) are unset.
 # Usage: sh examples/run_demo.sh            (output saved in examples/demo-output.txt)
 set -u
 TOOL="$(cd "$(dirname "$0")/.." && pwd)/scripts/workflow.py"
@@ -8,7 +9,7 @@ T="$(mktemp -d "${TMPDIR:-/tmp}/agent-workflow-demo.XXXXXX")"
 T="$(cd "$T" && pwd -P)"  # physical path, so output paths can be shortened reliably
 trap 'rm -rf "$T"' EXIT
 export AGENT_WORKFLOW_STATE_DIR="$T/state"
-unset CLAUDE_CONFIG_DIR  # else the claude target is your real Claude config dir
+unset CLAUDE_CONFIG_DIR CODEX_HOME GEMINI_CLI_HOME XDG_CONFIG_HOME  # else a target resolves to your real config dir
 H="$T/home"
 mkdir -p "$H/.claude" "$H/.codex" "$H/.gemini"
 GIT="git -c user.name=demo -c user.email=demo@example.invalid"

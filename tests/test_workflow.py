@@ -1150,6 +1150,122 @@ class OrcaShortcutTests(Base):
         self.assertEqual(args[args.index("--worktree") + 1], "branch:task/t3")
         self.assertIn("Review task t3.", args[args.index("--prompt") + 1])
 
+    def test_review_in_an_orca_session_starts_a_supervised_worker(self):
+        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1",
+               "ORCA_SPEC_COPY": str(self.tmp / "spec.copy")}
+        orca = self.bin / "orca"  # also keep a copy of the spec file, which is removed after
+        orca.write_text('#!/bin/sh\n' + SHOW_OK + '\nfor a in "$@"; do printf \'%s\\n--\\n\' "$a"; done '
+                        '> "$ORCA_LOG"\nwhile [ $# -gt 0 ]; do if [ "$1" = --spec-file ]; then '
+                        '/bin/cp "$2" "$ORCA_SPEC_COPY"; printf %s "$2" > "$ORCA_SPEC_COPY.path"; '
+                        'fi; shift; done\n')
+        code, out = self.cli("review", "t3", "codex", "--model", "m1", env=env)
+        self.assertEqual(code, wf.OK, out)
+        args = self.orca_args()
+        self.assertEqual(args[:2], ["orchestration", "worker-start"])
+        opt = lambda name: args[args.index(name) + 1]  # noqa: E731
+        self.assertEqual(opt("--environment"), "local")
+        self.assertEqual(opt("--worktree"), "current")  # the caller's workspace, not a derived name
+        self.assertEqual(opt("--agent"), "codex")
+        self.assertEqual(opt("--model"), "m1")
+        self.assertNotIn("--prompt", args)
+        spec = (self.tmp / "spec.copy").read_text()
+        self.assertIn("Review task t3.", spec)
+        self.assertIn("<base> is the Base recorded", spec)  # the #33 launch note
+        self.assertEqual(opt("--spec-file"), (self.tmp / "spec.copy.path").read_text())
+        self.assertFalse(Path(opt("--spec-file")).exists())  # temp file removed
+
+    def test_review_detects_a_terminal_agent_by_its_handle(self):
+        env = {**self.env, "ORCA_TERMINAL_HANDLE": "term_1"}
+        self.assertEqual(self.cli("review", "t3", "codex", env=env)[0], wf.OK)
+        self.assertEqual(self.orca_args()[:2], ["orchestration", "worker-start"])
+
+    def test_review_dry_run_in_an_orca_session_writes_no_spec_file(self):
+        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1"}
+        with mock.patch.object(wf.tempfile, "mkstemp") as mk:
+            code, out = self.cli("review", "t3", "codex", "--dry-run", env=env)
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("orca orchestration worker-start --environment local --spec-file", out)
+        mk.assert_not_called()
+        self.assertFalse(self.log.exists())
+
+    def test_review_in_an_orca_session_keeps_an_explicit_worktree(self):
+        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1"}
+        self.assertEqual(self.cli("review", "t3", "codex", "--worktree", "branch:x", env=env)[0],
+                         wf.OK)
+        args = self.orca_args()
+        self.assertEqual(args[args.index("--worktree") + 1], "branch:x")
+
+    def test_review_refuses_when_the_spec_file_cannot_be_written(self):
+        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1"}
+        with mock.patch.object(wf.tempfile, "mkstemp", side_effect=OSError(28, "No space left")):
+            code, out = self.cli("review", "t3", "codex", env=env)
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertFalse(self.log.exists())
+
+    def test_review_uses_orca_cli_command_when_orca_is_not_on_path(self):
+        alt = self.tmp / "alt-orca"
+        shutil.copy(self.bin / "orca", alt)
+        (self.bin / "orca").rename(self.tmp / "orca-hidden")
+        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1", "ORCA_CLI_COMMAND": str(alt)}
+        self.assertEqual(self.cli("review", "t3", "codex", env=env)[0], wf.OK)
+        self.assertEqual(self.orca_args()[:2], ["orchestration", "worker-start"])
+        (self.tmp / "orca-hidden").rename(self.bin / "orca")  # orca is on PATH again
+        self.log.unlink()
+        missing = {**env, "ORCA_CLI_COMMAND": str(self.tmp / "nope")}
+        self.assertEqual(self.cli("review", "t3", "codex", env=missing)[0], wf.REFUSED)
+        self.assertFalse(self.log.exists())  # never falls back to the orca on PATH
+
+    def test_a_stale_orca_cli_command_is_ignored_outside_a_supervised_review(self):
+        env = {**self.env, "ORCA_CLI_COMMAND": str(self.tmp / "missing-wrapper")}
+        self.assertEqual(self.cli("review", "t3", "codex", env=env)[0], wf.OK)
+        self.assertEqual(self.orca_args()[:2], ["agent", "launch"])
+
+    def test_a_wrapper_that_cannot_start_is_a_refusal(self):
+        bad = self.tmp / "bad-orca"
+        bad.write_text("#!/nonexistent/interpreter\n")
+        bad.chmod(0o755)
+        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1", "ORCA_CLI_COMMAND": str(bad)}
+        made = []
+        real = tempfile.mkstemp
+        def spy(*a, **k):
+            fd, path = real(*a, **k)
+            if k.get("prefix") == "aw-review-spec-":  # the budget ledger also uses temp files
+                made.append(path)
+            return fd, path
+        with mock.patch.object(wf.tempfile, "mkstemp", spy):
+            code, out = self.cli("review", "t3", "codex", "--worktree", f"path:{self.root}",
+                                 env=env)
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertEqual(len(made), 1)
+        self.assertFalse(Path(made[0]).exists())  # the spec is removed
+
+    def test_an_unstartable_orca_outside_a_session_keeps_its_earlier_failure(self):
+        bad = self.bin / "orca"
+        bad.write_text("#!/nonexistent/interpreter\n")
+        with self.assertRaises(FileNotFoundError):  # not turned into a refusal
+            self.cli("review", "t3", "codex", "--worktree", f"path:{self.root}")
+
+    def test_a_non_ascii_spec_path_does_not_stop_a_launch_on_an_ascii_terminal(self):
+        tmpdir = self.tmp / "caf\u00e9"
+        tmpdir.mkdir()
+        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1"}
+        raw = io.BytesIO()
+        out = io.TextIOWrapper(raw, encoding="ascii", errors="strict", write_through=True)
+        with mock.patch.object(wf.tempfile, "tempdir", str(tmpdir)), \
+                contextlib.redirect_stdout(out):
+            code = wf.main(["review", "--home", str(self.home), "t3", "codex"], env=env)
+        self.assertEqual(code, wf.OK)
+        self.assertIn(b"caf\\xe9", raw.getvalue())  # escaped in the printed command
+        args = self.orca_args()  # but the real argument reached orca unchanged
+        self.assertIn("caf\u00e9", args[args.index("--spec-file") + 1])
+
+    def test_review_outside_an_orca_session_and_other_roles_are_unchanged(self):
+        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1"}
+        self.assertEqual(self.cli("review", "t3", "codex")[0], wf.OK)
+        self.assertEqual(self.orca_args()[:2], ["agent", "launch"])
+        self.assertEqual(self.cli("switch", "t3", "claude", env=env)[0], wf.OK)
+        self.assertEqual(self.orca_args()[:2], ["agent", "launch"])  # takeover is not supervised
+
     def test_start_defaults_claude_to_opusplan(self):
         self.assertEqual(self.cli("start", "t", "claude", "x", "--effort", "high")[0], wf.OK)
         args = self.orca_args()
