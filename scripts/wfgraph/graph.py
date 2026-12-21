@@ -25,7 +25,7 @@ from pathlib import Path
 
 SCHEMA_VERSION = 1
 PROVIDERS = ("claude", "codex", "antigravity", "gemini")
-ROLES = ("planner", "implementer", "reviewer", "docs")
+ROLES = ("planner", "implementer", "reviewer", "reconciler", "docs")
 STATUSES = ("pending", "running", "done", "failed", "blocked")
 INITIAL_STATUSES = tuple(x for x in STATUSES if x != "running")  # running is runtime state
 EFFORTS = ("low", "medium", "high")
