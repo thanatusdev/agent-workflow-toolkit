@@ -8,13 +8,13 @@ These rules apply to every repository. System, organization and repository instr
 - Get explicit approval before destructive, irreversible or outward-facing actions: deleting data, force-pushing, merging, publishing, changing permissions, installing dependencies.
 
 ## Context
-- Start from the user's objective, then AGENTS.md and only the docs it points to.
-- Use targeted search, narrow diffs and bounded output (`head`, `--stat`, filters). Skip whole-repo reads, old chats, generated files, lockfiles, vendored code and large logs unless the task needs them.
+- Start from the user's objective, then AGENTS.md and only the docs it points to for that task.
+- Use targeted search, narrow diffs and bounded output (`head`, `--stat`, filters). Skip whole-repo reads, old chats, generated files, lockfiles, vendored code and large logs unless needed.
 - Read the contracts, callers and invariants of code you change, not just its file.
 - Prefer deterministic tools (build, test, lint, type checker, codegen) to manual reasoning when they suffice.
 
 ## Changes
-- Make the simplest correct change, the smallest diff that meets the acceptance criteria.
+- Make the simplest correct change, the smallest diff meeting the acceptance criteria.
 - Follow existing conventions and libraries. Add an abstraction, refactor or dependency only when the task requires it, and say why.
 - Report unrelated problems instead of fixing them.
 
