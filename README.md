@@ -296,6 +296,15 @@ Without Orca, use plain `git worktree add` with the same prompts. Either way: on
 
 The toolkit calls no model, paid API or MCP. Only `start`, `switch`, `review`, `doctor` and `workflow run --apply` call Orca, when you run them. Only `install-extras --apply` and `review --after-ci` (through `gh`) touch the network. Without Orca the workflow is the same, with `git worktree add` and your terminals.
 
+### Review limits config
+Optional JSON files set how many review rounds each complexity gets and the stagnation window. Order, lowest first: built-in defaults, global `~/.config/agent-workflow/review.json` (`$XDG_CONFIG_HOME` if set), project `<repo root>/.agent-workflow/review.json`. The project wins per key; a missing file changes nothing.
+```json
+{"version": 1, "rounds": {"complex": {"initial": 1, "followups": 2}}, "stagnation": 3}
+```
+- Complexities: `simple`, `medium`, `complex`; `initial` and `followups` are non-negative integers, `stagnation` is a positive integer. Unknown keys, wrong types, invalid JSON or a file over 64 KB are refused (exit 2).
+- The files are read only when a task's review state is first created; later edits do not change an existing review. Budgets and escalation are not configurable here.
+- Claude Code, Codex, Gemini CLI and Antigravity all go through the same `aw review-gate`/`review-record`, so one file covers them. In Orca the project file travels with each worktree; the global one stays on the host.
+
 ## Tests and demo
 ```sh
 python3 -m unittest discover -s tests -v   # 84 tests, temp dirs + fake HOME, never your real config
@@ -303,6 +312,7 @@ sh examples/run_demo.sh                    # every command on throwaway fixtures
 ```
 
 ## Known limitations
+- **Review limits config is read once per task.** Editing `review.json` does not change a review that already has state; delete the state or start a new task. Per-complexity budgets and escalation are not configurable.
 - **The GitHub flow was not run against a real repository.** Tests cover detection, bootstrap, prompts and the `orca` commands; no issue was created. The `gh` flags in `issue-tracker.md` (`--parent`, `--blocked-by`, `--add-sub-issue`, `--add-blocked-by`) were checked against `gh` 2.102 help output only. A bare number (`42`, `#42`) is now always read as an issue, so it can no longer be a local task ID.
 - **Skill discovery paths:** Claude Code's `~/.claude/skills/` and Antigravity's `~/.agents/skills/` (agy 1.6.0 changelog) were checked on the authoring host. Codex reading `~/.agents/skills/` follows its docs (older Codex versions read `~/.codex/skills/`); Gemini CLI is unverified. Check with `/skills`.
 - **`install-extras` was tested against a fake `npx`.** Its flags come from the `skills` 1.7.6 docs, and the user-level paths it writes match a real install on the authoring host. The downloaded skills follow `mattpocock/skills`' default branch, so a later version can change what `--grill` does; check `aw install-extras` output and the skill before relying on it.

@@ -2020,6 +2020,13 @@ GATE_EXIT = {"review": OK, "approved": OK, "fix": CHANGES, "blocked": CHANGES,
              "gates_failed": REFUSED}
 
 
+def review_config_paths(top: Path, home: Path, env: dict) -> list[Path]:
+    """Review settings files, lowest precedence first: global, then the project's."""
+    base = Path(env["XDG_CONFIG_HOME"]).expanduser() if env.get("XDG_CONFIG_HOME") \
+        else home / ".config"
+    return [base / "agent-workflow" / "review.json", top / ".agent-workflow" / "review.json"]
+
+
 def _review_store(args, home: Path, env: dict):
     try:
         return wfreview.Store(state_dir(home, env), args.task_id)
@@ -2062,7 +2069,17 @@ def _review_state(args, home: Path, env: dict, top: Path):
         if not sha or not head:
             raise Refused(f"cannot resolve {base!r} or HEAD in {top}")
         scope = args.scope if args.scope is not None else (existing.scope if existing else "")
-        state, notes = store.load(lambda: wfreview.Review(args.complexity), sha, scope)
+        cfg = {"overrides": {}, "stagnation": None, "sources": []}
+        if not existing:  # a stored review keeps the limits it started with
+            cfg = wfreview.load_config(review_config_paths(top, home, env))
+
+        def new():
+            kw = {} if cfg["stagnation"] is None else {"stagnation": cfg["stagnation"]}
+            return wfreview.Review(args.complexity, cfg["overrides"], **kw)
+
+        state, notes = store.load(new, sha, scope)
+        if cfg["sources"]:
+            notes.append("review limits from " + ", ".join(cfg["sources"]))
     except wfreview.ReviewError as exc:
         raise Refused(str(exc))
     return store, state, notes, head
