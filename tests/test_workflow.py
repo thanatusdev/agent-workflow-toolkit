@@ -1145,6 +1145,46 @@ class OrcaShortcutTests(Base):
         self.assertEqual(args[args.index("--worktree") + 1], "branch:task/t3")
         self.assertIn("Review task t3.", args[args.index("--prompt") + 1])
 
+    def test_review_in_an_orca_session_starts_a_supervised_worker(self):
+        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1",
+               "ORCA_SPEC_COPY": str(self.tmp / "spec.copy")}
+        orca = self.bin / "orca"  # also keep a copy of the spec file, which is removed after
+        orca.write_text('#!/bin/sh\nfor a in "$@"; do printf \'%s\\n--\\n\' "$a"; done '
+                        '> "$ORCA_LOG"\nwhile [ $# -gt 0 ]; do if [ "$1" = --spec-file ]; then '
+                        '/bin/cp "$2" "$ORCA_SPEC_COPY"; printf %s "$2" > "$ORCA_SPEC_COPY.path"; '
+                        'fi; shift; done\n')
+        code, out = self.cli("review", "t3", "codex", "--model", "m1", env=env)
+        self.assertEqual(code, wf.OK, out)
+        args = self.orca_args()
+        self.assertEqual(args[:2], ["orchestration", "worker-start"])
+        opt = lambda name: args[args.index(name) + 1]  # noqa: E731
+        self.assertEqual(opt("--environment"), "local")
+        self.assertEqual(opt("--worktree"), "name:t3")
+        self.assertEqual(opt("--agent"), "codex")
+        self.assertEqual(opt("--model"), "m1")
+        self.assertNotIn("--prompt", args)
+        spec = (self.tmp / "spec.copy").read_text()
+        self.assertIn("Review task t3.", spec)
+        self.assertIn("<base> is the Base recorded", spec)  # the #33 launch note
+        self.assertEqual(opt("--spec-file"), (self.tmp / "spec.copy.path").read_text())
+        self.assertFalse(Path(opt("--spec-file")).exists())  # temp file removed
+
+    def test_review_dry_run_in_an_orca_session_writes_no_spec_file(self):
+        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1", "TMPDIR": str(self.tmp / "t")}
+        (self.tmp / "t").mkdir()
+        code, out = self.cli("review", "t3", "codex", "--dry-run", env=env)
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("orca orchestration worker-start --environment local --spec-file", out)
+        self.assertEqual(list((self.tmp / "t").iterdir()), [])
+        self.assertFalse(self.log.exists())
+
+    def test_review_outside_an_orca_session_and_other_roles_are_unchanged(self):
+        env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1"}
+        self.assertEqual(self.cli("review", "t3", "codex")[0], wf.OK)
+        self.assertEqual(self.orca_args()[:2], ["agent", "launch"])
+        self.assertEqual(self.cli("switch", "t3", "claude", env=env)[0], wf.OK)
+        self.assertEqual(self.orca_args()[:2], ["agent", "launch"])  # takeover is not supervised
+
     def test_start_defaults_claude_to_opusplan(self):
         self.assertEqual(self.cli("start", "t", "claude", "x", "--effort", "high")[0], wf.OK)
         args = self.orca_args()

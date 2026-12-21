@@ -1824,8 +1824,35 @@ def _relaunch(args, env: dict, role: str, note: str) -> int:
     root = Path(git_toplevel(Path.cwd()) or ".")
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
+    if role == "reviewer" and env.get(ORCA_SESSION_ENV):
+        return _run_worker(selector, args.agent, args.model, args.effort, prompt, env,
+                           args.dry_run)
     cmd = _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
     return _run_orca(cmd, env, args.dry_run)
+
+
+ORCA_SESSION_ENV = "ORCA_AGENT_SESSION_ID"  # set by Orca in an agent's terminal
+
+
+def _run_worker(selector: str, agent: str, model: str | None, effort: str | None, prompt: str,
+                env: dict, dry_run: bool) -> int:
+    """Inside an Orca agent session the reviewer is a supervised worker, so the caller can wait
+    for its result. The prompt goes in a spec file; a dry run prints a placeholder, writes none."""
+    cmd = ["orca", "orchestration", "worker-start", "--environment", "local", "--spec-file",
+           "<spec file>", "--worktree", selector, "--agent", agent, *_model_opts(model, effort)]
+    if dry_run:
+        return _run_orca(cmd, env, True)
+    fd, path = tempfile.mkstemp(prefix="aw-review-spec-", suffix=".md")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(prompt)
+        cmd[cmd.index("<spec file>")] = path
+        return _run_orca(cmd, env, False)
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 def cmd_switch(args, env: dict, home: Path) -> int:
