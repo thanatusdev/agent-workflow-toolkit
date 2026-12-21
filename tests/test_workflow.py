@@ -3223,6 +3223,47 @@ class ProviderAdapterTests(Base):
         self.assertIn("a: failed", out)
         self.assertIn("b: done", out)
 
+    def test_replayed_then_failed_retry_is_in_the_shared_worktree_check(self):
+        self.in_tmp()
+        lost = '{"ok": false, "error": {"message": "reply lost", "operationId": "op-7"}}'
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          'case "$*" in *--retry-launch*) ;; *) printf \'%s\' \''
+                          + lost + f"' ; exit 3;; esac\n/bin/cat \"{self.reply}\"")
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 2}),
+                                  wf_task("b", provider="codex")))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        code, out = self.resume(path, "failed\n", "--concurrency", "2", "--worktree", "name:w")
+        self.assertEqual(code, 2, out)
+
+    def test_resume_settles_running_tasks_even_when_the_budget_cannot_fit_the_rest(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 2}),
+                                  wf_task("b", ["a"], provider="codex")))
+        (self.tmp / "docs" / "agent").mkdir(parents=True)
+        (self.tmp / "docs" / "agent" / "budget.json").write_text(json.dumps({"profiles": {
+            n: {"max_launches": 2} for n in ("eco", "balanced", "deep")}}))
+        self.run_apply(path, "failed\n")  # a's retry is its second launch: the budget is spent
+        code, out = self.resume(path, "done\n")
+        self.assertIn("a: done", out)  # the answer was read, not refused up front
+
+    def test_pending_task_with_no_attempts_left_is_failed(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 2})))
+        self.run_apply(path, "")
+        self.edit_state("a", status="pending", attempts=1, launch={})
+        Path(path).write_text(json.dumps(wf_data(wf_task("a", provider="codex"))))  # now 1 attempt
+        code, out = self.resume(path, "")
+        self.assertEqual(len(self.launches()), 1, out)
+
+    def test_task_removed_from_the_graph_leaves_the_run_state(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        self.run_apply(path, "done\nfailed\n")
+        Path(path).write_text(json.dumps(wf_data(wf_task("a", provider="codex"))))
+        self.assertEqual(self.resume(path, "")[0], 0)
+        self.assertEqual(self.cli("workflow", "status", path)[0], 0)
+
     def test_resume_needs_a_stored_run_and_apply(self):
         path = self.write(wf_data(wf_task("a", provider="codex")))
         self.assertEqual(self.cli("workflow", "run", path, "--resume")[0], 2)

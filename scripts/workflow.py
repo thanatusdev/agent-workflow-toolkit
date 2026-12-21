@@ -3415,10 +3415,12 @@ def _workflow_target(data: dict, args, env: dict) -> Path | None:
 
 def _may_retry(recover: dict | None, resumed: dict | None, data: dict, launches: dict) -> set:
     """Recovered tasks that may launch again: a known launch with attempts left. One whose launch
-    is unknown, refused or out of attempts is only settled, never relaunched."""
+    is unknown, refused or out of attempts is only settled, never relaunched. A lost launch with an operation id may be replayed
+    and then answered failed, so it counts."""
     tasks = {t["id"]: t for t in data["tasks"]}
     return {tid for tid, j in (recover or {}).items()
-            if tid in launches and j.get("state") == "launched"
+            if tid in launches and j.get("state") != "refused"
+            and (j.get("state") == "launched" or (j.get("operation_id") and j.get("cmd")))
             and resumed["tasks"][tid]["attempts"] < wfgraph.graph.task_attempts(tasks[tid])}
 
 
@@ -3494,7 +3496,11 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             sim = _budget_check(ctx, scope, launches[tid]["role"], launches[tid]["agent"], tid,
                                 record=False, ledger=sim)
     except wfbudget.BudgetError as exc:
-        raise Refused(f"budget: {exc}; nothing was launched")
+        if not recover:
+            raise Refused(f"budget: {exc}; nothing was launched")
+        # a resumed run settles its running tasks first (they may fail and retry), so it cannot
+        # know what will launch: each launch is still checked when it is reached
+        print(f"note: budget: {exc}; launches that do not fit are refused when reached")
     if args.apply:
         if not shutil.which("orca", path=env.get("PATH", "")):
             raise Refused("'orca' is not on PATH; nothing was launched")

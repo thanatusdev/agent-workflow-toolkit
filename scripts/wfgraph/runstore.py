@@ -16,6 +16,8 @@ import os
 import unicodedata
 from pathlib import Path
 
+from .graph import task_attempts
+
 STATE_VERSION = 1
 # The vocabulary of a run. The scheduler uses pending, running, done, failed and blocked; the
 # rest are recorded by pause, resume, cancel and approval handling (later tickets).
@@ -225,6 +227,8 @@ def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None) -> t
             raise RunStoreError(f"task {tid} was running when this run stopped but is no longer "
                                 "in the workflow; put it back to settle it, or remove the run "
                                 "state after checking `orca agent list`")
+    for tid in [i for i in doc["tasks"] if i not in in_graph]:
+        del doc["tasks"][tid]  # a task taken out of the graph is no longer part of the run
     status: dict[str, str] = {}
     recover: dict[str, dict] = {}
     for t in data["tasks"]:
@@ -236,7 +240,8 @@ def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None) -> t
         elif st == "completed" and e.get("inputs") == now[tid]["inputs"] \
                 and e.get("outputs") == now[tid]["outputs"]:
             status[tid] = "done"
-        elif st == "failed":
+        elif st == "failed" or (e and st == "pending" and e["attempts"] >= task_attempts(t)
+                                and e["attempts"] > 0):  # no attempt left, however it was recorded
             status[tid] = "failed"
         elif st == "running":
             status[tid] = "running"
