@@ -1643,8 +1643,10 @@ ROUTES = {
     "review": [("codex", "gpt-6.2-sol", "high", "independent reviewer"),
                ("claude", "claude-opus-5-5", "high", "independent reviewer")],
 }
-EFFORT_FLAG_AGENTS = ("claude", "antigravity")  # CLIs whose --help documents --effort (checked
-# 2026-12: claude --effort, agy --effort; codex sets effort through -c config, gemini unchecked)
+# Agents whose effort is passed to `orca ... --effort`. Orca's --help documents it for agents
+# launched with a model; each CLI was checked 2026-12: claude --effort, agy --effort, codex
+# via its -c model_reasoning_effort config (orca applies it). Gemini CLI is unchecked: advisory.
+EFFORT_FLAG_AGENTS = ("claude", "antigravity", "codex")
 
 
 def resolve_route(kind: str, agent: str | None = None, model: str | None = None,
@@ -1652,23 +1654,25 @@ def resolve_route(kind: str, agent: str | None = None, model: str | None = None,
     if kind not in ROUTES:
         raise Refused(f"unknown kind '{kind}'; valid kinds: {', '.join(ROUTES)}")
     for name, value in (("agent", agent), ("model", model), ("effort", effort)):
-        if value and any(c.isspace() or not c.isprintable() for c in value):  # one key per line
-            raise Refused(f"--{name} must not contain whitespace or control characters")
+        if value is not None and (not value or any(c.isspace() or not c.isprintable()
+                                                   for c in value)):  # one key per line
+            raise Refused(f"--{name} must be non-empty and free of whitespace and "
+                          "control characters")
     tiers = ROUTES[kind]
     if escalate and len(tiers) < 2:
         raise Refused(f"'{kind}' is already at its top tier; escalate by hand "
                       "(split the task or ask the user)")
     r_agent, r_model, r_effort, mode = tiers[1 if escalate else 0]
     over = []
-    if agent and agent != r_agent:
+    if agent is not None and agent != r_agent:
         r_agent, r_model, r_effort = agent, None, None  # table model and effort fit the table's agent
         over.append("agent")
-    elif agent:
+    elif agent is not None:
         over.append("agent")
-    if model:
+    if model is not None:
         r_model = model
         over.append("model")
-    if effort:
+    if effort is not None:
         r_effort = effort
         over.append("effort")
     return {"kind": kind, "agent": r_agent, "model": r_model, "effort": r_effort, "mode": mode,
@@ -1683,7 +1687,7 @@ def cmd_route(args, env: dict, home: Path) -> int:
     print(f"model: {r['model'] or 'provider default'}")
     print(f"effort: {r['effort'] or 'provider default'}")
     print("effort_passed: " + ("yes" if flagged else
-          f"no, advisory ({r['agent']} has no checked effort flag or no model is set)"))
+          f"no, advisory ({r['agent']} has no checked effort path, or no model is set)"))
     print(f"mode: {r['mode']}")
     print(f"escalated: {'yes' if r['escalated'] else 'no'}")
     print(f"overridden: {', '.join(r['overridden']) or 'none'}")
@@ -1709,7 +1713,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
         args.request = ([args.agent] if args.agent else []) + args.request
         args.agent = args.agent_opt
     else:
-        if args.agent_opt:
+        if args.agent_opt is not None:
             raise Refused("--agent needs --kind; without it the agent is the second argument")
         if not args.agent:  # the same argparse error the command gave before --kind existed
             args.start_parser.error("the following arguments are required: agent")
