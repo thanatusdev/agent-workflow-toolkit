@@ -3418,7 +3418,7 @@ class BudgetCommandTests(Base):
             code, out = self.switch()
             self.assertEqual(code, wf.REFUSED, out)
             self.assertNotIn("reached", out)
-        self.assertIn("issue-22: 0/6 launches", self.cli("usage")[1])
+        self.assertIn("launches: none recorded", self.cli("usage")[1])
 
     def test_malformed_state_is_a_refusal_not_a_bypass(self):
         B = wf.wfbudget
@@ -3502,6 +3502,115 @@ class BudgetCommandTests(Base):
         self.assertLess(out.index("profile:"), out.index("Route fix"))
         out = self.switch("--dry-run")[1]
         self.assertLess(out.index("profile:"), out.index("Before switching"))
+
+    # ---- reviewer findings, round 3
+    def repo_with_cap(self, name, cap):
+        d = self.tmp / name
+        d.mkdir()
+        for argv in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"]):
+            subprocess.run(["git", "-C", str(d), *argv], check=True)
+        (d / "docs" / "agent").mkdir(parents=True)
+        (d / "docs" / "agent" / "budget.json").write_text(
+            '{"profiles": {"eco": {"max_launches": %d}}}' % cap)
+        subprocess.run(["git", "-C", str(d), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(d), "commit", "-qm", "x"], check=True)
+        return d
+
+    def test_a_linked_checkout_uses_the_main_checkouts_budget(self):
+        main = self.repo_with_cap("main", 1)
+        linked = self.tmp / "linked"
+        subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "-b", "x", str(linked)],
+                       check=True)
+        (linked / "docs" / "agent" / "budget.json").unlink()  # absent in the linked checkout
+        sel = f"path:{linked}"
+        self.assertEqual(self.cli("review", "22", "codex", "--worktree", sel)[0], 0)
+        code, out = self.cli("review", "22", "codex", "--worktree", sel)
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("max_launches: 1 (enforced)", out)
+
+    def test_a_workflow_aimed_at_another_repo_uses_that_repos_budget(self):
+        other = self.repo_with_cap("other", 1)
+        path = self.wf_file(wf_task("a", provider="codex"), wf_task("b", provider="codex"))
+        code, out = self.cli("workflow", "plan", path, "--worktree", f"path:{other}")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("max_launches 1", out)
+
+    def test_restore_locks_the_budget_file_it_writes(self):
+        self.switch()
+        self.cli("usage", "--reset", "22", "--apply")
+        bid = [ln.split()[0] for ln in self.cli("backups")[1].splitlines() if "usage" in ln][-1]
+        seen = []
+        real = wf._locked
+
+        def spy(path):
+            seen.append(path.name)
+            return real(path)
+
+        with mock.patch.object(wf, "_locked", spy):
+            self.assertEqual(self.cli("restore", bid, "--apply")[0], 0)
+        self.assertTrue(any(n.startswith("issue-22@") for n in seen), seen)
+
+    def run_two_step(self, hook):
+        path = self.wf_file(wf_task("a"), wf_task("b", ["a"]))
+
+        def ask(tid, *a, **k):
+            if tid == "a":
+                hook()
+            return True
+
+        with mock.patch.object(wf, "_ask_completion", side_effect=ask):
+            return self.run_wf(path)
+
+    def test_protective_mode_set_mid_run_stops_the_next_implementer(self):
+        code, out = self.run_two_step(
+            lambda: self.cli("usage", "--set-mode", "protective", "--apply"))
+        self.assertIn("b: budget refused the launch: mode protective", out)
+        self.assertEqual(self.launches(), 1)
+
+    def test_a_refreshed_route_never_picks_a_provider_the_host_lacks(self):
+        self.cli("usage", "--quota", "codex", "--limit", "10", "--used", "9", "--apply")
+        self.cli("usage", "--authorize", "claude", "--apply")
+        with mock.patch.object(wf, "_orca_installed", return_value={"claude"}):
+            code, out = self.run_two_step(
+                lambda: self.cli("usage", "--clear-quota", "codex", "--apply"))
+        self.assertEqual(code, 0, out)
+        self.assertIn("b stays on claude: codex is not installed", out)
+
+    def test_a_refunded_first_launch_leaves_no_profile_behind(self):
+        orca = (self.bin / "orca").read_text()
+        (self.bin / "orca").write_text("not a program\n")
+        self.assertEqual(self.switch()[0], wf.REFUSED)
+        (self.bin / "orca").write_text(orca)
+        code, out = self.switch("--profile", "balanced")
+        self.assertEqual(code, 0, out)  # not an escalation: nothing was ever launched
+
+    def test_a_ledger_entry_with_a_non_string_role_is_refused(self):
+        with self.assertRaises(wf.wfbudget.BudgetError):
+            wf.wfbudget.check_ledger({"launches": [{"role": []}]})
+
+    def test_usage_shows_each_ledgers_own_cap_and_names_a_foreign_repo(self):
+        other = self.repo_with_cap("other2", 1)
+        self.assertEqual(self.cli("review", "22", "codex", "--worktree", f"path:{other}")[0], 0)
+        out = self.cli("usage")[1]
+        self.assertIn("1/1 launches (enforced)", out)
+        self.assertIn(f"(repo {other.resolve()})", out)
+
+    def test_usage_files_follow_the_umask(self):
+        old = os.umask(0o077)
+        try:
+            self.cli("usage", "--set-mode", "protective", "--apply")
+        finally:
+            os.umask(old)
+        mode = (self.tmp / "state" / "budget" / "usage.json").stat().st_mode & 0o777
+        self.assertEqual(mode, 0o600)
+
+    def test_the_budget_summary_precedes_the_ci_wait_and_routing_notes(self):
+        out = self.cli("review", "22", "codex", "--after-ci", "--pr", "7", "--dry-run")[1]
+        self.assertLess(out.index("profile:"), out.index("$ gh pr view"))
+        self.cli("usage", "--quota", "codex", "--limit", "10", "--used", "9", "--apply")
+        self.cli("usage", "--authorize", "claude", "--apply")
+        out = self.cli("start", "22", "--kind", "fix", "--dry-run")[1]
+        self.assertLess(out.index("profile:"), out.index("note: advisory quota"))
 
     # ---- reviewer findings, round 1
     def test_concurrent_launches_cannot_both_take_the_last_slot(self):

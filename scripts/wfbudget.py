@@ -73,7 +73,8 @@ def check_usage(usage: dict) -> None:
 
 def check_ledger(ledger: dict) -> None:
     ls, started = ledger.get("launches", []), ledger.get("started", 0)
-    if not isinstance(ls, list) or not all(isinstance(e, dict) for e in ls) \
+    if not isinstance(ls, list) \
+            or not all(isinstance(e, dict) and isinstance(e.get("role", ""), str) for e in ls) \
             or isinstance(started, bool) or not isinstance(started, (int, float)) \
             or not math.isfinite(started) \
             or not isinstance(ledger.get("profile", ""), str):
@@ -138,11 +139,15 @@ def check_escalation(recorded: str | None, wanted: str, approved: bool) -> None:
 
 
 def record(ledger: dict, profile: str, role: str, agent: str, now: float, task: str,
-           retry: bool = False) -> dict:
+           retry: bool = False, limits: dict | None = None, repo: str | None = None) -> dict:
     """The ledger after one more launch (a new dict)."""
     out = dict(ledger)
     out["version"] = 1
     out["profile"] = profile
+    if limits is not None:
+        out["limits"] = dict(limits)  # what the launch was checked against, for `usage`
+    if repo:
+        out["repo"] = repo
     out["started"] = ledger.get("started") if ledger.get("launches") else now
     out["launches"] = list(ledger.get("launches", [])) + [
         {"role": role, "agent": agent, "task": task, "at": now, **({"retry": True} if retry else {})}]
