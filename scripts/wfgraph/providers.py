@@ -119,11 +119,16 @@ def parse_launch(stdout: str) -> dict:
     if not (isinstance(session, str) and session):
         session = _find(result, "orca_session_id")
     reference = session or _find(result, "handle")
+    if outcome.get("kind") == "terminal" and not _find(result, "handle"):
+        raise LaunchError("orca terminal launch reported no handle", ambiguous=True)
     prompt = result.get("prompt")
     state = prompt.get("outcome") if isinstance(prompt, dict) else None
+    op = _find(doc, "operationId")
     if state == "not-delivered":
         raise LaunchError("the agent started but its prompt was not delivered"
-                          + (f" (reference {reference})" if reference else ""), ambiguous=True)
+                          + (f" (reference {reference})" if reference else "")
+                          + (f" (operationId {op}; recover with --retry-launch, do not relaunch)"
+                             if op else ""), ambiguous=True)
     return {"session_id": session, "reference": reference, "kind": _kind(result),
             "prompt": state if isinstance(state, str) else None}
 
@@ -152,7 +157,11 @@ def clear_refusal(doc) -> bool:
     """True only for a reply that says nothing started: an explicit `ok: false`, with no
     operation id and no `launchOutcome: unknown` (Orca's marker for a launch it cannot vouch
     for). Everything else, including a reply with no `ok`, may hide a running agent."""
-    if not isinstance(doc, dict) or doc.get("ok") is not False or not doc.get("error"):
+    if not isinstance(doc, dict) or doc.get("ok") is not False:
+        return False
+    err = doc.get("error")  # a real refusal carries an error object with a text message
+    msg = err.get("message") if isinstance(err, dict) else None
+    if not (isinstance(msg, str) and msg.strip()):
         return False
     if _find(doc, "operationId"):
         return False

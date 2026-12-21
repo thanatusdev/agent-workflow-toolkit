@@ -3077,3 +3077,36 @@ class ProviderAdapterTests(Base):
         path = self.write(dict(wf_data(*tasks), max_launches=1600))
         code, out = self.cli("workflow", "plan", path, "--worktree", "name:s", "--concurrency", "1")
         self.assertEqual(code, 0, out[-300:])
+
+    def test_serial_chain_preflight_uses_linear_memory_and_finds_real_overlaps(self):
+        import tracemalloc
+        n = 2000
+        chain = [wf_task("t0", provider="codex")] + [
+            wf_task(f"t{i}", [f"t{i-1}"], provider="codex") for i in range(1, n)]
+        data = dict(wf_data(*chain), max_launches=n)
+        ids = {t["id"] for t in data["tasks"]}
+        tracemalloc.start()
+        self.assertEqual(wf._concurrent_pairs(data, ids, {i: "s" for i in ids}), [])
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        self.assertLess(peak, 20 * 1024 * 1024)
+        two = dict(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex"),
+                           wf_task("c", ["a"], provider="codex")))
+        got = wf._concurrent_pairs(two, {"a", "b", "c"}, {"a": "s", "b": "s", "c": "s"})
+        self.assertTrue(got)  # b can run beside a or c
+
+    def test_malformed_error_object_is_unknown(self):
+        self._slot_kept("printf '{\"ok\": false, \"error\": 1}'")
+
+    def test_not_delivered_keeps_the_operation_id(self):
+        self.reply.write_text('{"ok": true, "operationId": "op-5", "result": {"outcome": '
+                              '{"kind": "structured", "sessionId": "c-1"}, '
+                              '"prompt": {"outcome": "not-delivered"}}}')
+        out = self.run_apply(self.write(wf_data(wf_task("a", provider="codex"))), "failed\n")[1]
+        self.assertIn("operationId op-5", out)
+
+    def test_terminal_outcome_needs_a_handle(self):
+        self._slot_kept("printf '{\"ok\": true, \"result\": {\"outcome\": {\"kind\": \"terminal\"}}}'")
+
+    def test_doctor_qualifies_session_id_support(self):
+        self.assertIn("terminal launch returns a handle", self.cli("doctor")[1])

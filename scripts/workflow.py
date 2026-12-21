@@ -2448,6 +2448,9 @@ def cmd_doctor(args, env: dict, home: Path) -> int:
         caps = wfgraph.providers.capabilities(prov, ok, usable)
         print(f"{prov}: {'available (' + shown + ')' if ok else 'unavailable (' + why + ')'}")
         print("  " + ", ".join(f"{c} {caps[c]}" for c in wfgraph.providers.CAPABILITIES))
+        if caps["session_id"] == "supported":
+            print("  note: session_id is an Orca session id for chat launches; a terminal launch "
+                  "returns a handle that `orca agent show` cannot look up")
     return OK  # a missing CLI is a report, not a failure
 
 
@@ -2520,19 +2523,40 @@ def _concurrent_pairs(data: dict, launchable: set, selector: dict) -> list[tuple
     if not groups:
         return []
     deps = {t["id"]: list(t.get("depends_on", [])) for t in data["tasks"]}
-    up: dict[str, set] = {}  # ancestors, built only for the tasks that share a worktree
+    order: dict[str, int] = {}  # a topological order (Kahn), iterative
+    waiting = {i: len(set(d)) for i, d in deps.items()}
+    users: dict[str, list[str]] = {i: [] for i in deps}
+    for i, ds in deps.items():
+        for d in set(ds):
+            users[d].append(i)
+    queue = sorted(i for i, n in waiting.items() if n == 0)
+    while queue:
+        node = queue.pop()
+        order[node] = len(order)
+        for u in users[node]:
+            waiting[u] -= 1
+            if waiting[u] == 0:
+                queue.append(u)
+
+    def depends_on(b: str, a: str) -> bool:
+        seen, stack = set(), list(deps[b])
+        while stack:
+            node = stack.pop()
+            if node == a:
+                return True
+            if node not in seen and order[node] > order[a]:  # a's descendants only
+                seen.add(node)
+                stack.extend(deps[node])
+        return False
+
+    # In topological order the tasks sharing a worktree are all serial (a chain) exactly
+    # when each depends on the one before it, so only neighbours need checking: O(k) searches
+    # of O(tasks) memory, never a stored ancestor set per task.
+    out = []
     for ids in groups.values():
-        for root in ids:
-            seen: set = set()
-            stack = list(deps[root])
-            while stack:
-                node = stack.pop()
-                if node not in seen:
-                    seen.add(node)
-                    stack.extend(deps[node])
-            up[root] = seen
-    return [(a, b) for ids in groups.values() for n, a in enumerate(ids) for b in ids[n + 1:]
-            if a not in up[b] and b not in up[a]]
+        ranked = sorted(ids, key=order.__getitem__)
+        out += [(a, b) for a, b in zip(ranked, ranked[1:]) if not depends_on(b, a)]
+    return out
 
 
 def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
