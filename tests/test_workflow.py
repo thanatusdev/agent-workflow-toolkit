@@ -1048,8 +1048,10 @@ class RouteTests(Base):
     def test_effort_is_passed_only_for_clis_with_a_flag(self):
         self.assertTrue(self.kv("plan")[1]["effort_passed"].startswith("yes"))
         self.assertTrue(self.kv("fix")[1]["effort_passed"].startswith("yes"))
-        self.assertFalse(self.kv("fix", "--agent", "gemini", "--model", "m")[1]
+        self.assertFalse(self.kv("fix", "--agent", "gemini", "--model", "m", "--effort", "high")[1]
                          ["effort_passed"].startswith("yes"))
+        no_effort = self.kv("fix", "--agent", "claude", "--model", "opusplan")[1]
+        self.assertEqual(no_effort["effort_passed"], "no, no effort set")
 
     def test_route_agents_are_known_clis(self):
         for tiers in wf.ROUTES.values():
@@ -1153,7 +1155,7 @@ class OrcaShortcutTests(Base):
         self.assertEqual(args[args.index("--effort") + 1], "high")
         # an agent whose effort path is unchecked (gemini): model passed, effort advisory
         code, out = self.cli("start", "t", "--kind", "fix", "--agent", "gemini", "--model", "m",
-                             "x")
+                             "--effort", "high", "x")
         self.assertEqual(code, wf.OK, out)
         self.assertNotIn("--effort", self.orca_args())
         self.assertIn("advisory", out)

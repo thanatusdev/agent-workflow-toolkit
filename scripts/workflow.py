@@ -1679,15 +1679,25 @@ def resolve_route(kind: str, agent: str | None = None, model: str | None = None,
             "escalated": escalate, "overridden": over}
 
 
+def effort_status(r: dict) -> str:
+    """Why the effort does or doesn't reach orca: 'passed', or 'not passed, <reason>'."""
+    if not r["effort"]:
+        return "not passed, no effort set"
+    if r["agent"] not in EFFORT_FLAG_AGENTS:
+        return f"not passed, advisory ({r['agent']} has no checked effort path)"
+    if not r["model"]:
+        return "not passed, advisory (orca needs a model with --effort)"
+    return "passed"
+
+
 def cmd_route(args, env: dict, home: Path) -> int:
     r = resolve_route(args.kind, args.agent, args.model, args.effort, args.escalate)
-    flagged = r["effort"] and r["agent"] in EFFORT_FLAG_AGENTS and r["model"]
     print(f"kind: {r['kind']}")
     print(f"agent: {r['agent']}")
     print(f"model: {r['model'] or 'provider default'}")
     print(f"effort: {r['effort'] or 'provider default'}")
-    print("effort_passed: " + ("yes" if flagged else
-          f"no, advisory ({r['agent']} has no checked effort path, or no model is set)"))
+    status = effort_status(r)
+    print("effort_passed: " + ("yes" if status == "passed" else "no, " + status.split(", ", 1)[1]))
     print(f"mode: {r['mode']}")
     print(f"escalated: {'yes' if r['escalated'] else 'no'}")
     print(f"overridden: {', '.join(r['overridden']) or 'none'}")
@@ -1734,10 +1744,11 @@ def cmd_start(args, env: dict, home: Path) -> int:
     if args.kind is not None:
         r = resolve_route(args.kind, args.agent, args.model, args.effort)
         args.agent, args.model = r["agent"], r["model"]
-        args.effort = r["effort"] if r["agent"] in EFFORT_FLAG_AGENTS and r["model"] else None
+        status = effort_status(r)
+        args.effort = r["effort"] if status == "passed" else None
         print(f"Route {r['kind']}: {r['agent']}, model {r['model'] or 'default'}, "
               f"effort {r['effort'] or 'default'} "
-              f"({'passed' if args.effort else 'advisory, not passed'}); {r['mode']}; "
+              f"({status}); {r['mode']}; "
               f"overridden: {', '.join(r['overridden']) or 'none'}")
     else:
         args.model = args.model or START_MODELS.get(args.agent)
