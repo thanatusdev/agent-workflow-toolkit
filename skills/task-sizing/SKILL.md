@@ -21,22 +21,22 @@ Pick the lightest safe lane, tell the user lane and reason in one line, then act
 Do it, run the AGENTS.md checks, no record. Close a named issue from the PR (`Closes #<n>`).
 
 ## 4. Normal
-1. **Record.** GitHub: use the named issue, or draft one (Objective, Scope in/out, `- [ ]` Acceptance criteria ending in the AGENTS.md validation commands, Context to load; behavior, not paths) and publish once the user agrees; read it with `gh issue view <n> --comments` (no draft for comments on an issue assigned to them or you). Local: take the ID from the request or branch, else ask for a slug (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`); copy the `TASK.md`/`HANDOFF.md` templates into `docs/agent/tasks/<ID>/`, filling the `{{...}}` fields (`{{BASE}}` is the current HEAD).
-2. **Existing work.** If a `## Handoff` comment or `docs/agent/tasks/<ID>/` exists, use the task-handoff skill to take over.
+1. **Existing work.** If a `## Handoff` comment or `docs/agent/tasks/<ID>/` exists, use the task-handoff skill to take over instead.
+2. **Record.** GitHub: use the named issue, or draft one (Objective, Scope in/out, `- [ ]` Acceptance criteria ending in the AGENTS.md validation commands, Context to load; behavior, not paths) and publish once the user agrees; read it with `gh issue view <n> --comments` (no draft for comments on an issue assigned to them or you). Local: take the ID from the request or branch, else ask for a slug (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`); copy the `TASK.md`/`HANDOFF.md` templates into `docs/agent/tasks/<ID>/`, filling the `{{...}}` fields (`{{BASE}}` is the current HEAD).
 3. **Branch.** One branch per task (`issue/<n>` on GitHub). On the default branch, ask before creating a branch or worktree.
 4. **Claim and fill.** GitHub: `gh issue edit <n> --add-assignee @me`. Local: in `TASK.md` set Status `in progress`, Owner (agent and model), Risk, scope, criteria, validation and context; resolve each `TODO(agent-workflow)`, listing leftovers as open questions.
 5. Show the user objective, scope and criteria, then implement, ticking criteria off and updating scope.
-6. Before you stop, write the handoff (task-handoff skill).
+6. Before stopping, write the handoff (task-handoff skill).
 
 ## 5. Risky
 1. Name the risk in the record (GitHub: the spec or named issue; local: Normal 1-4).
 2. If objective or criteria need guessing, grill the user first (grilling skill, else numbered questions with recommended answers), wait, record decisions.
 3. Plan before code (approach, invariants, failure modes, how each criterion is checked); ask blocking questions.
-   - **GitHub**: a spec issue (to-spec skill if available), split into tickets (to-tickets skill if available): thin vertical slices, each verifiable alone and fitting one session, as sub-issues with blocked-by links. Show the breakdown, wait for a yes to publish, then work the frontier (open, unblocked, unassigned), one branch per ticket, claimed as in Normal.
+   - **GitHub**: a spec issue (to-spec skill if available), split into tickets (to-tickets skill if available): thin vertical slices, each verifiable alone and fitting one session, as sub-issues with blocked-by links. Show the breakdown, wait for a yes to publish, then work the frontier (open, unblocked, unassigned), each as in Normal.
    - **Local**: put the plan in the Notes of `TASK.md`.
 4. Propose a second agent; **never launch one yourself**. State the role (planner if requirements or design are unclear; reviewer after implementation, before merge), why, who (another session, ideally another provider), how: `orca agent launch --agent <claude|codex|antigravity> --worktree name:<worktree> --prompt "<prompt>"` (worktree `issue-<n>` or `<ID>`) if `orca` is on PATH, else a prompt to paste into a new session there.
    Use `docs/agent/MULTI_AGENT.md`'s prompt, else below. `<ID>` is the task ID or `#<n>`; `<TASK>` is `docs/agent/tasks/<ID>/TASK.md` or `GitHub issue #<n> (gh issue view <n> --comments)`; `<REPORT>` is `docs/agent/tasks/<ID>/HANDOFF.md` or a `## Handoff` comment on issue #<n>. Ask "Launch a <role> on <provider> for <ID>?" in its own paragraph and wait. If declined, continue alone and note in the handoff that no independent review ran.
-5. A second agent sees only committed work and published issues: commit (ask first if required), write the handoff.
+5. A second agent sees only committed work and published issues: commit on the task branch (ask first if required), write the handoff.
 
 **Planner**
 ```
