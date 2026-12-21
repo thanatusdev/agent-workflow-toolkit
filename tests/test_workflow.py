@@ -1156,6 +1156,25 @@ class OrcaShortcutTests(Base):
         self.assertEqual(code, wf.OK, out)
         self.assertIn("Task t: do it", out)
 
+    def test_start_option_between_positionals_edge_cases(self):
+        code, out = self.cli("start", "t", "codex", "--dry-run", "-42")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("Task t: -42", out)
+        code, out = self.cli("start", "t", "codex", "--dry-run", "--", "--literal")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("Task t: --literal", out)
+        with self.assertRaises(SystemExit):  # an empty agent is not promoted from the request
+            self.cli("start", "t", "", "--dry-run", "codex", "do it")
+        with self.assertRaises(SystemExit):
+            self.cli("start", "t", "codex", "--bogus", "x")
+        code, out = self.cli("start", "t", "codex", "--dry-run", "--", "--")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("Task t: --", out)
+        code, out = self.cli("start", "t", "codex", "--dry-run", "--", "--", "x")
+        self.assertIn("Task t: -- x", out)
+        with self.assertRaises(SystemExit):  # an option before the command is never dropped
+            wf.main(["--dry-run", "start", "t", "codex", "do it"])
+
     def test_start_kind_reports_overrides(self):
         code, out = self.cli("start", "t", "--kind", "plan", "--agent", "claude", "--model",
                              "custom", "--effort", "low", "x", "--dry-run")
