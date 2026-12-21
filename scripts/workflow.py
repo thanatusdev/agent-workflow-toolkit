@@ -2304,7 +2304,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None, env: dict | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    ap = build_parser()
+    args, extra = ap.parse_known_args(argv)
+    if extra:
+        # Python before 3.12 fills the optional positionals with nothing before an option, so
+        # words after it arrive here; `start` takes them as the rest of agent and request
+        if args.cmd != "start" or any(w.startswith("-") for w in extra):
+            ap.error("unrecognized arguments: " + " ".join(extra))
+        words = ([args.agent] if args.agent else []) + args.request + extra
+        args.agent, args.request = (words[0], words[1:]) if args.kind is None and words \
+            else (None, words)
     env = dict(os.environ) if env is None else env
     home = Path(args.home).expanduser() if args.home else Path(env.get("HOME") or Path.home())
     if args.cmd == "plan-global":
