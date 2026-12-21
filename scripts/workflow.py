@@ -3414,7 +3414,7 @@ def _workflow_target(data: dict, args, env: dict) -> Path | None:
 
 
 def _may_retry(recover: dict | None, resumed: dict | None, data: dict, launches: dict,
-               env: dict) -> set:
+               env: dict, changed: set | None = None) -> set:
     """Recovered tasks that may launch again: a known launch with attempts left. One whose launch
     is unknown, refused or out of attempts is only settled, never relaunched. A lost launch with an operation id may be replayed
     and then answered failed, so it counts."""
@@ -3424,7 +3424,8 @@ def _may_retry(recover: dict | None, resumed: dict | None, data: dict, launches:
             and (j.get("state") == "launched"
                  or (j.get("operation_id") and j.get("cmd") and j.get("cwd") == str(Path.cwd())
                      and j.get("host") == _host_key(env)))  # replay only works from where it began
-            and resumed["tasks"][tid]["attempts"] < wfgraph.graph.task_attempts(tasks[tid])}
+            and resumed["tasks"][tid]["attempts"] < wfgraph.graph.task_attempts(tasks[tid])
+            or tid in (changed or ())}  # answered done, it reruns: its inputs moved since launch
 
 
 def _task_bases(data: dict, args, env: dict, stored: dict | None = None) -> dict:
@@ -3481,8 +3482,13 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         raise Refused("a launch argument contains a NUL byte or an unpaired surrogate, which "
                       "no process can receive: "
                       + ", ".join(bad) + "; nothing was launched")
+    changed = set()
+    if recover:
+        now_fp = wfgraph.runstore.fingerprints(data, Path.cwd(), bases or {})
+        changed = {i for i, j in recover.items()
+                   if i in launches and j.get("inputs") and j["inputs"] != now_fp[i]["inputs"]}
     shared = [_visible(f"{a} and {b} ({selector[a]})")
-              for a, b in (_concurrent_pairs(data, launchable | _may_retry(recover, resumed, data, launches, env), selector)
+              for a, b in (_concurrent_pairs(data, launchable | _may_retry(recover, resumed, data, launches, env, changed), selector)
                            if args.concurrency > 1 else [])]
     if shared:
         raise Refused("tasks that can run at the same time would share one worktree: "
@@ -3598,7 +3604,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 print("end of input: stopping; launched tasks are left running")
                 return True
             now_inputs = wfgraph.runstore.fingerprints(data, base, bases)[tid]["inputs"]
-            if ok and j.get("inputs") and j["inputs"] != now_inputs:
+            if ok and tid in launches and j.get("inputs") and j["inputs"] != now_inputs:
                 # the agent worked from an older definition: its work stands as that, but this
                 # task, as it is defined now, has not run
                 print(f"{tid}: its definition or inputs changed after it was launched; "
@@ -3812,7 +3818,8 @@ def cmd_status(args, env: dict, home: Path) -> int:
         t = doc["tasks"][tid]
         print(f"{_plain(tid)}: {t['status']} (attempts {t['attempts']})")
     print("run: " + ", ".join(f"{n} {k}" for k, n in R.summary(doc).items()))
-    return OK if all(t["status"] == "completed" for t in doc["tasks"].values()) else CHANGES
+    return OK if all(t["status"] == "completed" for t in doc["tasks"].values()
+                     if not t.get("removed")) else CHANGES
 
 
 def cmd_workflow(args, env: dict, home: Path) -> int:

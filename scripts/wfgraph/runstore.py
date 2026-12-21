@@ -174,7 +174,8 @@ def refuse_unfinished(doc: dict | None, path: Path) -> None:
 def summary(doc: dict) -> dict[str, int]:
     out: dict[str, int] = {}
     for t in doc["tasks"].values():
-        out[t["status"]] = out.get(t["status"], 0) + 1
+        if not t.get("removed"):
+            out[t["status"]] = out.get(t["status"], 0) + 1
     return out
 
 
@@ -232,11 +233,15 @@ def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None) -> t
         # it: that journal stays, so putting the task back never launches it a second time
         if (doc["tasks"][tid].get("launch") or {}).get("state") not in ("launching", "unknown"):
             del doc["tasks"][tid]
+        else:
+            doc["tasks"][tid]["removed"] = True  # kept as a guard only: status ignores it
     status: dict[str, str] = {}
     recover: dict[str, dict] = {}
     for t in data["tasks"]:
         tid = t["id"]
         e = doc["tasks"].get(tid)
+        if e:
+            e.pop("removed", None)
         st = e["status"] if e else "pending"
         if t.get("status") == "done":  # marked done in the graph file itself: nothing to rerun
             status[tid] = "done"

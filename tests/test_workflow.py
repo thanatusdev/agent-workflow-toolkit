@@ -3299,6 +3299,42 @@ class ProviderAdapterTests(Base):
                                 "--worktree", "name:w")
         self.assertNotEqual(code, 2, out)
 
+    def test_edited_running_task_answered_done_does_not_share_a_worktree_with_a_sibling(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        Path(path).write_text(json.dumps(wf_data(
+            wf_task("a", provider="codex", objective="edited"), wf_task("b", provider="codex"))))
+        code, out = self.resume(path, "done\ndone\ndone\n", "--concurrency", "2",
+                                "--worktree", "name:w")
+        self.assertEqual(code, 2, out)  # a may run again beside b: refused before settling
+        self.assertEqual(len(self.launches()), 1)
+
+    def test_edited_running_task_that_cannot_be_routed_is_settled_not_crashed(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "")
+        Path(path).write_text(json.dumps(wf_data(
+            wf_task("a", provider="codex", objective="edited", model="two words"))))
+        code, out = self.resume(path, "done\ndone\n")
+        self.assertNotIn("Traceback", out)
+        self.assertNotIn("KeyError", out)
+        self.assertEqual(json.loads(self.state_file().read_text())["tasks"]["a"]["status"],
+                         "completed")
+
+    def test_status_agrees_with_resume_after_a_failed_unknown_task_leaves_the_graph(self):
+        self.in_tmp()
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'case "$*" in *"task b"*) /bin/cat "{self.reply}"; exit 0;; esac\n'
+                          "printf 'connection reset'; exit 3")
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        self.run_apply(path, "")
+        self.resume(path, "failed\ndone\n")
+        Path(path).write_text(json.dumps(wf_data(wf_task("b", provider="codex"))))
+        self.assertEqual(self.resume(path, "")[0], 0)
+        self.assertEqual(self.cli("workflow", "status", path)[0], 0)
+
     def test_resume_needs_a_stored_run_and_apply(self):
         path = self.write(wf_data(wf_task("a", provider="codex")))
         self.assertEqual(self.cli("workflow", "run", path, "--resume")[0], 2)
