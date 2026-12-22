@@ -195,6 +195,13 @@ def quota_state(q: dict, now: float) -> str:
     return "ok"
 
 
+def quota_exhausted(q: dict, now: float) -> bool:
+    """The entered quota is fully used and its reset time has not passed."""
+    limit, used = q.get("limit"), q.get("used")
+    return (quota_state(q, now) != "reset" and isinstance(limit, int) and isinstance(used, int)
+            and limit > 0 and used >= limit)
+
+
 def prefer_provider(agent: str, quotas: dict, now: float, providers) -> str:
     """The agent for the next task: `agent`, unless its advisory quota is near, then the first
     other authorized provider (quotas["authorized"]) that is not near. Never touches a running

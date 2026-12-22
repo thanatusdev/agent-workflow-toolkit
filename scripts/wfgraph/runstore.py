@@ -31,6 +31,14 @@ class RunStoreError(Exception):
     """The run state cannot be read, is of another version, or the run is locked."""
 
 
+class RunLocked(RunStoreError):
+    """Another runner holds the run lock."""
+
+
+CONTROLS = ("paused", "cancelled")  # run-level control states, kept under state["control"]
+_CANCELLABLE = ("pending", "ready", "awaiting approval", "blocked")
+
+
 def run_id(workflow_path: Path) -> str:
     """A stable id for a workflow file: its stem plus a hash of its resolved path."""
     resolved = str(Path(workflow_path).expanduser().resolve())
@@ -78,7 +86,7 @@ def _exclusive(lock_path: Path):
             try:
                 fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
-                raise RunStoreError(f"run is locked by another runner ({lock_path})")
+                raise RunLocked(f"run is locked by another runner ({lock_path})")
             try:
                 yield
             finally:
@@ -87,8 +95,8 @@ def _exclusive(lock_path: Path):
     try:
         os.close(os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
     except FileExistsError:
-        raise RunStoreError(f"run is locked by another runner ({lock_path}); remove it if no "
-                            "run is active")
+        raise RunLocked(f"run is locked by another runner ({lock_path}); remove it if no "
+                        "run is active")
     except OSError as exc:
         raise RunStoreError(f"cannot create the run lock {lock_path}: {exc}")
     try:
@@ -104,6 +112,7 @@ class RunStore:
         self.dir = Path(root) / rid
         self.path = self.dir / "state.json"
         self.lock_path = self.dir / "run.lock"
+        self.control_path = self.dir / "control.json"
         self._write = write
 
     @contextlib.contextmanager
@@ -150,6 +159,53 @@ class RunStore:
         except OSError as exc:
             raise RunStoreError(f"cannot write run state {self.path}: {exc}")
 
+    def request(self, kind: str, reason: str = "") -> None:
+        """Ask a live run to pause or cancel: one small atomic file, written without the run
+        lock. The live run folds it into the state at its next check (see take_request)."""
+        if kind not in ("pause", "cancel"):
+            raise RunStoreError(f"unknown control request {kind!r}")
+        try:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            cur = self.peek_request()
+            if cur and cur["request"] == "cancel":
+                return  # a cancel is never downgraded to a pause
+            self._write(self.control_path, (json.dumps({"request": kind, "reason": reason})
+                                            + "\n").encode("utf-8"), 0o600)
+        except OSError as exc:
+            raise RunStoreError(f"cannot write {self.control_path}: {exc}")
+
+    def peek_request(self) -> dict | None:
+        """The pending request, or None. An unreadable or odd file counts as a cancel: a
+        control file nobody can read must never be mistaken for 'carry on'."""
+        try:
+            doc = json.loads(self.control_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            return {"request": "cancel", "reason": "unreadable control file"}
+        if not isinstance(doc, dict) or doc.get("request") not in ("pause", "cancel"):
+            return {"request": "cancel", "reason": "unreadable control file"}
+        return {"request": doc["request"], "reason": str(doc.get("reason") or "")}
+
+    def take_request(self, doc: dict) -> str | None:
+        """Fold a pending request into `doc` and save it, then delete the file. Returns
+        "pause" or "cancel" when the state now says so, else None (also when the request is
+        moot, e.g. a pause after a cancel). The file goes only after the state is saved, so a
+        crash in between replays the request, which is idempotent."""
+        req = self.peek_request()
+        if not req:
+            return None
+        kind = req["request"]
+        try:
+            apply_control(doc, kind, req["reason"])
+        except RunStoreError:
+            kind = None
+        else:
+            self.save(doc)
+        with contextlib.suppress(OSError):
+            self.control_path.unlink()
+        return kind
+
     def new(self, data: dict) -> dict:
         return {"version": STATE_VERSION, "digest": workflow_digest(data),
                 "tasks": {t["id"]: {"status": "pending", "attempts": 0} for t in data["tasks"]}}
@@ -157,10 +213,61 @@ class RunStore:
     def record(self, doc: dict, status: dict, attempts: dict) -> None:
         """Copy the scheduler's statuses and attempts into the state and write it; the launch
         journal, inputs and outputs a task already has are kept."""
+        cancelled = (doc.get("control") or {}).get("state") == "cancelled"
         for tid, st in status.items():
+            if cancelled and doc["tasks"].get(tid, {}).get("status") == "cancelled":
+                continue  # the scheduler still says pending; the cancel stands
             doc["tasks"].setdefault(tid, {}).update(
                 status=_SCHEDULER_TO_RUN.get(st, st), attempts=attempts.get(tid, 0))
         self.save(doc)
+
+
+def control_of(doc: dict | None) -> dict:
+    c = (doc or {}).get("control")
+    return c if isinstance(c, dict) and c.get("state") in CONTROLS else {}
+
+
+def apply_control(doc: dict, kind: str, reason: str = "") -> bool:
+    """Pause or cancel a stored run. Returns True when the state changed, False when it
+    already said so (idempotent). A cancelled run cannot be paused, and a run with nothing
+    left to do has nothing to pause or cancel. Cancel marks every task that has not started
+    `cancelled`; a task still `running` stays so, because an agent may be behind it: this
+    toolkit cannot stop an agent, so check `orca agent list`."""
+    cur = control_of(doc).get("state")
+    live = [t for t in doc["tasks"].values() if not t.get("removed")]
+    if kind == "pause":
+        if cur == "cancelled":
+            raise RunStoreError("the run is cancelled; there is nothing to pause")
+        if cur == "paused":
+            return False
+        if live and all(t["status"] in ("completed", "failed", "blocked", "cancelled")
+                        for t in live):
+            raise RunStoreError("the run has nothing left to run; there is nothing to pause")
+        doc["control"] = {"state": "paused", "reason": reason}
+        return True
+    if kind == "cancel":
+        if cur == "cancelled":
+            return False
+        if live and all(t["status"] == "completed" for t in live):
+            raise RunStoreError("the run is completed; there is nothing to cancel")
+        for t in live:
+            if t["status"] in _CANCELLABLE:
+                t["status"] = "cancelled"
+        doc["control"] = {"state": "cancelled", "reason": reason}
+        return True
+    raise RunStoreError(f"unknown control {kind!r}")
+
+
+def clear_pause(doc: dict) -> bool:
+    """Lift a pause; False when the run was not paused. A cancelled run cannot be resumed."""
+    cur = control_of(doc).get("state")
+    if cur == "cancelled":
+        raise RunStoreError("the run is cancelled and cannot be resumed; start a new run "
+                            "(check `orca agent list` for tasks it left running)")
+    if cur == "paused":
+        del doc["control"]
+        return True
+    return False
 
 
 def refuse_unfinished(doc: dict | None, path: Path) -> None:
@@ -215,12 +322,14 @@ def fingerprints(data: dict, base: Path, bases: dict | None = None) -> dict[str,
     return out
 
 
-def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None) -> tuple[dict, dict]:
+def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None,
+              lost: frozenset | set = frozenset()) -> tuple[dict, dict]:
     """Decide what a resumed run does with each task. Returns (status, recover): `status` maps
     each task to the scheduler status to start from (done, failed, running or pending), and
     `recover` maps each task that was running to its stored launch journal. A completed task is
     kept only if its inputs digest and output hashes still equal the recorded ones; anything
-    changed goes back to pending. A failed task stays failed. A blocked one starts over."""
+    changed goes back to pending, and so does one in `lost` (its checkpoint commit is no longer
+    in its checkout). A failed task stays failed. A blocked one starts over."""
     now = fingerprints(data, base, bases)
     in_graph = {t["id"] for t in data["tasks"]}
     for tid, e in sorted(doc["tasks"].items()):
@@ -245,7 +354,7 @@ def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None) -> t
         st = e["status"] if e else "pending"
         if t.get("status") == "done":  # marked done in the graph file itself: nothing to rerun
             status[tid] = "done"
-        elif st == "completed" and e.get("inputs") == now[tid]["inputs"] \
+        elif st == "completed" and tid not in lost and e.get("inputs") == now[tid]["inputs"] \
                 and e.get("outputs") == now[tid]["outputs"]:
             status[tid] = "done"
         elif st == "failed" or (e and st == "pending" and e["attempts"] >= task_attempts(t)

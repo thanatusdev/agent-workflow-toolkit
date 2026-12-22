@@ -3337,12 +3337,65 @@ def _concurrent_pairs(data: dict, launchable: set, selector: dict) -> list[tuple
     return out
 
 
+class AnswerTimeout(Exception):
+    """No completion signal arrived within the task's `budget.max_minutes`."""
+
+
+class _Lines:
+    """Lines of one input stream read by a daemon thread, so a wait can time out without losing
+    a line the thread already took. Started only for a task with a time limit; from then on
+    every read of that stream goes through it."""
+
+    def __init__(self, stream):
+        import queue
+        import threading
+        self.stream, self.q = stream, queue.Queue()
+        threading.Thread(target=self._pump, daemon=True).start()
+
+    def _pump(self) -> None:
+        try:
+            for line in iter(self.stream.readline, ""):
+                self.q.put(line)
+        except (OSError, ValueError):
+            pass
+        self.q.put("")
+
+    def get(self, timeout: float | None) -> str:
+        import queue
+        try:
+            line = self.q.get(timeout=timeout)
+        except queue.Empty:
+            raise AnswerTimeout()
+        if not line:
+            self.q.put("")  # end of input stays end of input
+        return line
+
+
+_READER: _Lines | None = None
+
+
+def _read_line(timeout: float | None = None) -> str:
+    """One line of stdin ('' at end of input); AnswerTimeout after `timeout` seconds."""
+    global _READER
+    if _READER is not None and _READER.stream is not sys.stdin:
+        _READER = None  # another stream (a test, a new process image)
+    if _READER is None and timeout is None:
+        return sys.stdin.readline()
+    if _READER is None:
+        _READER = _Lines(sys.stdin)
+    return _READER.get(timeout)
+
+
+MAX_BAD_ANSWERS = 5  # unrecognised answers at one prompt before the task counts as failed
+
+
 def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
-                    session: bool = True) -> bool | None:
+                    session: bool = True, limit: float | None = None) -> bool | None:
     """The manual completion signal: a line 'done' or 'failed' on stdin. None at end of input.
     After an unknown launch only 'failed' is accepted: nothing proves an agent exists, so it
     can never count as success. If it did run and finish, mark the task done in the graph
-    file and rerun."""
+    file and rerun. `limit` (seconds) bounds the wait: AnswerTimeout. Five answers that are
+    neither word end the prompt as 'failed' (invalid agent output is a failure, not a loop)."""
     ref = _visible(ref) if ref else ref
     if not ref:
         where = ""
@@ -3352,17 +3405,20 @@ def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
         where = f" (terminal handle {ref})"
     what = "may have started" if unsure else "launched"
     words = ("failed",) if unsure else ("done", "failed")
-    while True:
+    for _ in range(MAX_BAD_ANSWERS):
         print(f"{tid} {what}{where}. " + (
             "Check `orca agent list`, then type 'failed' to stop it blocking others (if the "
             "agent finished, mark the task done in the graph file and rerun):" if unsure else
             "Type 'done' (or 'done <commit>' for a task that commits) or 'failed' when it finishes:"), flush=True)
-        line = sys.stdin.readline()
+        line = _read_line(limit)
         if not line:
             return None
         word, _, rest = line.strip().lower().partition(" ")
         if word in words:  # 'done <sha>' also reports the commit the worker made
             return (rest.strip() or True) if word == "done" else False
+    print(f"{tid}: {MAX_BAD_ANSWERS} answers that were neither 'done' nor 'failed': counted as "
+          "failed")
+    return False
 
 
 def _head_of(selector: str, env: dict) -> str | None:
@@ -3385,7 +3441,7 @@ def _ask_review(tid: str, selector: str, agent: str, head: str | None,
             f"aw review {tid} <agent> --worktree {_visible(selector)}"  # a gated review refuses --worktree
         print(f"{tid} is high risk: run an independent review ({where}), then type 'approved <reviewer> <commit>' or "
               "'rejected':", flush=True)
-        line = sys.stdin.readline()
+        line = _read_line()
         if not line:
             return None
         word, *rest = line.strip().split()[:3] or [""]
@@ -3695,6 +3751,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     sched = wfgraph.Scheduler(data, args.concurrency)
     tasks = {t["id"]: t for t in data["tasks"]}
     stopped = False
+    timedout: set = set()  # answered by the clock: never retried
     _read_budget_json(_verified_file(home, env, scope), "evidence log")  # refuse an unreadable log before launching
     state = (resumed or store.new(data)) if store else None
     if resumed:
@@ -3716,8 +3773,12 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         if store:
             store.record(state, sched.status, sched.attempts)
 
+    why: dict = {}  # tid -> why the last failed attempt failed (verification, timeout, ...)
+    commits: dict = {}  # tid -> the commit a verified claim covered
+
     def finish_task(tid: str, ok: bool, retry: bool = True, inputs: str | None = None) -> str:
-        """Record an outcome; a completed task keeps the fingerprint a resume checks. `inputs`
+        """Record an outcome; a completed task keeps the fingerprint a resume checks, and its
+        checkpoint: the verified commit, recorded only now that the claim has passed. `inputs`
         is the digest the task was launched with, for one finished after a resume: its inputs
         may have been edited since, and the agent never saw those edits."""
         res = sched.finish(tid, ok, retry)
@@ -3725,8 +3786,42 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             fp = wfgraph.runstore.fingerprints(data, base, bases)[tid]
             launched = (state["tasks"][tid].get("launch") or {}).get("inputs")
             state["tasks"][tid].update(fp, inputs=inputs or launched or fp["inputs"])
+            state["tasks"][tid]["checkpoint"] = {"commit": commits.get(tid)}
+            state["tasks"][tid].pop("failure", None)
+        elif store and not ok:
+            state["tasks"][tid]["failure"] = why.get(tid) or "the agent reported failed"
         persist()
         return res
+
+    def control() -> str | None:
+        """'paused' or 'cancelled' once a pause or cancel was asked for (also by another process,
+        through the control file); None otherwise."""
+        if not store:
+            return None
+        store.take_request(state)
+        return wfgraph.runstore.control_of(state).get("state")
+
+    def pause_run(reason: str) -> None:
+        if store:
+            with contextlib.suppress(wfgraph.runstore.RunStoreError):
+                wfgraph.runstore.apply_control(state, "pause", reason)
+            store.save(state)
+
+    def ask(tid: str, ref, unsure_t: bool, session: bool = True):
+        """_ask_completion with the task's own time limit. A task that outlives it fails without
+        a retry: this toolkit cannot stop an agent, so it may still be editing the checkout."""
+        mins = (tasks[tid].get("budget") or {}).get("max_minutes")
+        try:
+            return _ask_completion(tid, ref, unsure_t, session, limit=mins * 60 if mins else None)
+        except AnswerTimeout:
+            print(f"{tid}: no answer within {mins} minute(s) (budget.max_minutes): counted as "
+                  "failed and not retried; its agent may still be running, so its worktree "
+                  "stays locked (check `orca agent list`)")
+            why[tid] = f"timed out after {mins} minute(s)"
+            timedout.add(tid)
+            held[spot(selector[tid])] = tid
+            sched.held.add(tid)
+            return False
 
     def journal(tid: str, **fields) -> None:
         if store:
@@ -3748,14 +3843,18 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                             peers[pid] = (pt, pcwd)
             evidence = _verify_done(tasks[tid], commit, selector[tid], env, peers)
             ok = evidence["ok"]
+            if not ok:
+                why[tid] = "verification failed: " + "; ".join(evidence.get("reasons") or ["a check failed"])
         if ok:  # the evidence names the commit it covers
             evidence["commit"] = evidence.get("commit") or _head_of(selector[tid], env)
+            commits[tid] = evidence["commit"]
         if ok and wfgraph.verify.review_required(tasks[tid]):
             head0 = evidence.get("commit")  # read before the reviewer is asked
             if not head0:
                 print(f"{tid}: not verified: cannot read the branch head, so a review "
                       "cannot name the commit it covers")
                 evidence["ok"] = ok = False
+                why[tid] = "cannot read the branch head to review"
                 rev = False
             else:
                 rev = _ask_review(tid, selector[tid], launches[tid]["agent"], head0, tasks[tid])
@@ -3766,8 +3865,11 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 print("end of input: stopping; launched tasks are left running")
                 return None
             ok = bool(rev)
+            if not ok:
+                why[tid] = "the review rejected it"
             if ok and head0 and _head_of(selector[tid], env) != head0:
                 print(f"{tid}: not verified: the branch moved during the review")
+                why[tid] = "the branch moved during the review"
                 ok = False
             if ok:
                 evidence["review"] = rev
@@ -3808,7 +3910,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 if j.get("selector"):
                     held[spot(j["selector"])] = tid  # an agent may still be editing this checkout
                 sched.held.add(tid)
-            ok = _ask_completion(tid, ref, unsure_t, session)
+            ok = ask(tid, ref, unsure_t, session)
             if ok is None:
                 print("end of input: stopping; launched tasks are left running")
                 return True
@@ -3836,13 +3938,18 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 state["tasks"][tid].pop("launch", None)
                 persist()
                 continue
-            print(f"{tid}: {finish_task(tid, ok, retry=not unsure_t and tid in launches, inputs=j.get('inputs'))}")
+            print(f"{tid}: {finish_task(tid, ok, retry=not unsure_t and tid in launches and tid not in timedout, inputs=j.get('inputs'))}")
+            if control():
+                print(f"run {control()}: the tasks not yet settled are left running")
+                return True
         return False
 
     persist()
     if recover:
         stopped = recover_launches()
     while not stopped:
+        if control():
+            break
         if args.apply:  # a lowered concurrency limit applies to the next batch, not only the next task
             ctx = _budget_ctx(args, env, home, target)
             sched.cap = min(args.concurrency, ctx["eff"]["concurrency"])
@@ -3855,6 +3962,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         isession = {}
         dry = []
         for tid in batch:
+            if control():  # asked while this batch was starting: nothing more launches
+                break
             sched.start(tid, skip)
             if store:
                 state["tasks"][tid].pop("launch", None)  # a new attempt never inherits the last one's
@@ -3883,13 +3992,22 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                         print(f"note: {tid} now goes to {fresh['agent']} (advisory quota "
                               f"changed since {ln['agent']} was chosen)")
                         ln = launches[tid] = fresh
+            quota = ctx["usage"].get("providers", {}).get(ln["agent"])
+            if store and args.apply and quota and wfbudget.quota_exhausted(quota, time.time()):
+                reason = f"quota exhausted for {ln['agent']} ({quota.get('used')}/{quota.get('limit')} used)"
+                print(f"{tid}: {reason}: pausing the run; raise the quota with `aw usage`, then "
+                      "`aw workflow resume` (or cancel)")
+                sched.defer(tid)
+                pause_run(reason)
+                break
             try:  # a retry (second attempt on) counts against the retry limit, keeps its role
                 ledger = _budget_check(ctx, scope, ln["role"], ln["agent"], tid,
                                        record=args.apply, ledger=ledger,
                                        retry=sched.attempts[tid] > 1)
             except wfbudget.BudgetError as exc:
                 print(f"{tid}: budget refused the launch: {exc}")
-                print(f"{tid}: {sched.finish(tid, False, retry=False)}")
+                why[tid] = f"budget refused the launch: {exc}"
+                print(f"{tid}: {finish_task(tid, False, retry=False)}")
                 persist()
                 continue
             print("$ " + _visible(" ".join(shlex.quote(c) for c in ln["cmd"])))
@@ -3931,12 +4049,12 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                     print(f"{tid}: launch failed: {_visible(exc)}")
                     if getattr(exc, "not_started", False):  # orca never ran: give the slot back
                         ledger = _release_slot(ctx, scope, ledger)
-                    print(f"{tid}: {sched.finish(tid, False, retry=False)}")
-                    persist()
+                    why[tid] = f"launch refused: {_visible(exc)}"
+                    print(f"{tid}: {finish_task(tid, False, retry=False)}")
         for tid in dry:
             sched.finish(tid, True)
         for tid in sorted(sessions):
-            ok = _ask_completion(tid, sessions[tid], tid in unsure, isession.get(tid, True))
+            ok = ask(tid, sessions[tid], tid in unsure, isession.get(tid, True))
             if ok is None:
                 print("end of input: stopping; launched tasks are left running")
                 stopped = True
@@ -3945,7 +4063,13 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             if ok is None:
                 stopped = True
                 break
-            print(f"{tid}: {finish_task(tid, ok, retry=tid not in unsure)}")
+            print(f"{tid}: {finish_task(tid, ok, retry=tid not in unsure and tid not in timedout)}")
+            if control():  # the tasks not yet asked about stay `running`; a resume settles them
+                left = [t for t in sorted(sessions) if t > tid]
+                if left:
+                    print(f"run {control()}: left running, not asked about: " + ", ".join(left))
+                stopped = True
+                break
             # `failed` stops the task blocking others, but an unknown launch may still be
             # running: its worktree stays locked and its slot counted for the rest of the run
     sched.propagate_blocked()
@@ -3973,6 +4097,19 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         print(f"plan: {planned} launches in dependency order, {len(blocked)} blocked")
         return OK
     print("run: " + ", ".join(f"{n} {k}" for k, n in counts.items() if n))
+    ctl = wfgraph.runstore.control_of(state)
+    if ctl.get("state") == "paused":
+        print("run paused" + (f" ({_visible(ctl['reason'])})" if ctl.get("reason") else "")
+              + f": `aw workflow resume {_plain(args.file)} --apply` continues; tasks left "
+              "running are settled first")
+        return CHANGES
+    if ctl.get("state") == "cancelled":
+        gone = sum(t["status"] == "cancelled" for t in state["tasks"].values())
+        left = sorted(i for i, t in state["tasks"].items() if t["status"] == "running")
+        print(f"run cancelled: {gone} task(s) cancelled"
+              + (f"; still running (an agent may be behind them; check `orca agent list`): "
+                 + ", ".join(map(_plain, left)) if left else ""))
+        return CHANGES
     return OK if all(v == "done" for v in status.values()) else CHANGES
 
 
@@ -4008,13 +4145,35 @@ def cmd_run(args, env: dict, home: Path) -> int:
         try:
             with store.lock():
                 stored = store.load()
+                R = wfgraph.runstore
+                if stored is not None:
+                    store.take_request(stored)  # a request a crashed live run never applied
+                    if getattr(args, "clear_pause", False) and R.clear_pause(stored):
+                        store.save(stored)
+                        print("run: pause lifted")
+                ctl = R.control_of(stored).get("state")
+                if ctl == "paused":
+                    raise Refused(f"the run is paused; `aw workflow resume {_plain(args.file)} "
+                                  "--apply` lifts the pause and continues")
                 if not args.resume:
-                    wfgraph.runstore.refuse_unfinished(stored, store.path)
+                    R.refuse_unfinished(stored, store.path)  # a cancelled run may start over
                     return _run_real(data, args, env, home, store)
                 if stored is None:
                     raise Refused(f"nothing to resume: no run state for {_plain(args.file)}")
+                if ctl == "cancelled":
+                    raise Refused("the run was cancelled and cannot be resumed; run without "
+                                  "--resume to start a new one (check `orca agent list` for "
+                                  "tasks it left running)")
                 bases = _task_bases(data, args, env, stored)
-                status, recover = wfgraph.runstore.reconcile(stored, data, Path.cwd(), bases)
+                lost = {tid for tid, e in stored["tasks"].items()
+                        if e.get("status") == "completed"
+                        and (e.get("checkpoint") or {}).get("commit")
+                        and not _commit_in(e["checkpoint"]["commit"], bases.get(tid) or Path.cwd())}
+                for tid in sorted(lost):
+                    print(f"{_plain(tid)}: its checkpoint commit "
+                          f"{stored['tasks'][tid]['checkpoint']['commit'][:12]} is not in its "
+                          "checkout any more: it runs again")
+                status, recover = R.reconcile(stored, data, Path.cwd(), bases, lost)
                 seeded = dict(data, tasks=[dict(t, status=status[t["id"]]) for t in data["tasks"]])
                 return _run_real(seeded, args, env, home, store, stored, recover, bases)
         except wfgraph.runstore.RunStoreError as exc:
@@ -4039,6 +4198,98 @@ def cmd_run(args, env: dict, home: Path) -> int:
     return OK if all(v == "done" for v in status.values()) else CHANGES
 
 
+def _commit_in(commit: str, cwd: Path) -> bool:
+    """True when `commit` is an ancestor of (or equal to) HEAD in `cwd`; an unreadable answer
+    counts as no, because a checkpoint nobody can verify proves nothing."""
+    try:
+        done = subprocess.run(["git", "-C", str(cwd), "merge-base", "--is-ancestor", commit,
+                               "HEAD"], capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def _control_store(args, home: Path, env: dict):
+    R = wfgraph.runstore
+    return R.RunStore(state_dir(home, env) / "runs", R.run_id(Path(args.file)), atomic_write)
+
+
+def cmd_control(args, env: dict, home: Path, kind: str) -> int:
+    """pause or cancel a workflow's stored run (dry run without --apply). With no live runner
+    the state is edited under the run lock; with one, a control request is written for it to
+    apply at its next check (between tasks and before each launch). Either way, repeating the
+    command changes nothing."""
+    R = wfgraph.runstore
+    store = _control_store(args, home, env)
+    done = {"pause": "paused", "cancel": "cancelled"}[kind]
+    reason = args.reason or ""
+    try:
+        try:
+            with store.lock():
+                doc = store.load()
+                if doc is None:
+                    raise Refused(f"no run state for {_plain(args.file)}")
+                store.take_request(doc)
+                try:
+                    changed = R.apply_control(doc, kind, reason)
+                except R.RunStoreError as exc:
+                    raise Refused(str(exc))
+                if not changed:
+                    print(f"run already {done}")
+                    return OK
+                if not args.apply:
+                    print(f"Dry run: would mark the run {done}"
+                          + (f" and cancel {sum(t['status'] == 'cancelled' for t in doc['tasks'].values())} task(s)"
+                             if kind == "cancel" else "") + ". Add --apply.")
+                    return CHANGES
+                store.save(doc)
+        except R.RunLocked:
+            doc = store.load()  # state is written atomically, so a read is safe
+            if doc is None:
+                raise Refused(f"no run state for {_plain(args.file)}")
+            try:
+                R.apply_control(doc, kind, reason)  # only to refuse what could not apply
+            except R.RunStoreError as exc:
+                raise Refused(str(exc))
+            if not args.apply:
+                print(f"Dry run: a runner is live; would ask it to {kind}. Add --apply.")
+                return CHANGES
+            store.request(kind, reason)
+            print(f"a runner is live: {kind} requested; it applies at the runner's next check "
+                  "(after the task it is waiting on is answered)")
+            return OK
+    except R.RunStoreError as exc:
+        raise Refused(str(exc))
+    if kind == "cancel":
+        left = sorted(i for i, t in doc["tasks"].items() if t["status"] == "running")
+        print("run cancelled" + (f"; still running (an agent may be behind them; check "
+                                 f"`orca agent list`): {', '.join(map(_plain, left))}"
+                                 if left else ""))
+    else:
+        print("run paused: `aw workflow resume FILE --apply` continues it")
+    return OK
+
+
+def cmd_resume(args, env: dict, home: Path) -> int:
+    """Lift a pause and continue the stored run: `run --apply --resume` after clearing it."""
+    args.mock, args.fail, args.resume, args.clear_pause = False, [], True, True
+    if not args.apply:
+        store = _control_store(args, home, env)
+        try:
+            doc = store.load()
+        except wfgraph.runstore.RunStoreError as exc:
+            raise Refused(str(exc))
+        if doc is None:
+            raise Refused(f"nothing to resume: no run state for {_plain(args.file)}")
+        state = wfgraph.runstore.control_of(doc).get("state")
+        if state == "cancelled":
+            raise Refused("the run was cancelled and cannot be resumed")
+        print("Dry run: would " + ("lift the pause and " if state == "paused" else "")
+              + "continue the stored run. Add --apply.")
+        return CHANGES
+    return cmd_run(args, env, home)
+
+
 def cmd_status(args, env: dict, home: Path) -> int:
     """Print the stored state of a workflow's last applied run; writes nothing."""
     R = wfgraph.runstore
@@ -4053,8 +4304,20 @@ def cmd_status(args, env: dict, home: Path) -> int:
     for tid in sorted(doc["tasks"]):
         t = doc["tasks"][tid]
         print(f"{_plain(tid)}: {t['status']} (attempts {t['attempts']}"
-              + (", removed from the workflow)" if t.get("removed") else ")"))
+              + (", removed from the workflow)" if t.get("removed") else ")")
+              + (f"; last failure: {_visible(t['failure'])}"
+                 if t.get("failure") and t["status"] != "completed" else "")
+              + (f"; checkpoint {t['checkpoint']['commit'][:12]}"
+                 if isinstance(t.get("checkpoint"), dict) and t["checkpoint"].get("commit")
+                 else ""))
     print("run: " + ", ".join(f"{n} {k}" for k, n in R.summary(doc).items()))
+    ctl = R.control_of(doc)
+    if ctl:
+        print(f"run is {ctl['state']}" + (f": {_visible(ctl['reason'])}" if ctl.get("reason")
+                                          else ""))
+    pending = store.peek_request()
+    if pending:
+        print(f"a {pending['request']} request is waiting for the runner")
     return OK if all(t["status"] == "completed" for t in doc["tasks"].values()
                      if not t.get("removed")) else CHANGES
 
@@ -4065,7 +4328,9 @@ def cmd_workflow(args, env: dict, home: Path) -> int:
         # the caller set no policy of its own
         sys.stdout.reconfigure(errors="backslashreplace")
     return {"validate": cmd_validate, "run": cmd_run, "plan": cmd_plan,
-            "status": cmd_status}[args.wf_cmd](args, env, home)
+            "status": cmd_status, "resume": cmd_resume,
+            "pause": lambda a, e, h: cmd_control(a, e, h, "pause"),
+            "cancel": lambda a, e, h: cmd_control(a, e, h, "cancel")}[args.wf_cmd](args, env, home)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -4290,6 +4555,24 @@ def build_parser() -> argparse.ArgumentParser:
                                       "name:<worktree name of the task ID>)")
     p.add_argument("--fail", action="append", default=[], help=argparse.SUPPRESS)
     p.add_argument("--changed", action="append", default=[], metavar="ID", help=argparse.SUPPRESS)
+    for name, hlp in (("pause", "stop launching after the tasks in flight: tasks left running "
+                                "are settled by `resume`"),
+                      ("cancel", "cancel the stored run: nothing that has not started will "
+                                 "launch; a running agent is not stopped")):
+        p = common(wfsub.add_parser(name, help=hlp + " (dry run without --apply)"), targets=False)
+        p.add_argument("file", help="workflow JSON file")
+        p.add_argument("--reason", help="why, kept in the run state")
+        p.add_argument("--apply", action="store_true", help="write the change (default: dry run)")
+    p = common(wfsub.add_parser("resume", help="lift a pause and continue the stored run, like "
+                                "`run --apply --resume`"), targets=False)
+    p.add_argument("file", help="workflow JSON file")
+    p.add_argument("--apply", action="store_true", help="really continue (default: dry run)")
+    p.add_argument("--worktree", help="orca worktree selector for every task")
+    p.add_argument("--concurrency", type=int, metavar="N", help="tasks running at once")
+    p.add_argument("--max-launches", type=int, metavar="N", help="cap on planned launches")
+    budget_args(p)
+    p.add_argument("--changed", action="append", default=[], metavar="ID",
+                   help="this task's commit changed: re-run only its dependents (repeatable)")
     p = common(wfsub.add_parser("run", help="execute a workflow in dependency order through "
                                             "orca (dry run without --apply)"), targets=False)
     p.add_argument("file", help="workflow JSON file")
