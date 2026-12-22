@@ -67,6 +67,16 @@ sed -n '/^## Workflow/,$p' "$T/gh-repo/AGENTS.md"
 run new-task "$T/gh-repo" T-2 --home "$H"   # refused: this repo uses issues
 (cd "$T/gh-repo" && run start 42 codex --dry-run)
 run route fix
+run route --role reviewer --preset deep --home "$H"
+run route --risk high --components 3 --home "$H"
+run profiles --home "$H"
+run profiles --home "$H" --use eco
+run profiles --home "$H" --use eco --apply
+echo; echo "--- A project routing.json sets who writes and who reviews ---"
+mkdir -p "$T/gh-repo/.agent-workflow"
+echo '{"version": 1, "roles": {"implementer": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "medium"}, "reviewer": {"provider": "claude", "model": "claude-opus-5-5", "effort": "high"}}}' > "$T/gh-repo/.agent-workflow/routing.json"
+(cd "$T/gh-repo" && run review 42 --home "$H" --dry-run)
+rm -r "$T/gh-repo/.agent-workflow"
 (cd "$T/gh-repo" && run start 42 --kind plan --dry-run)
 (cd "$T/gh-repo" && run prompt takeover 42)
 

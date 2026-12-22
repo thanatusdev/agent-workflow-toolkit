@@ -20,6 +20,7 @@ from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import wfroles  # noqa: E402
 import workflow as wf  # noqa: E402
 
 RULES = wf.RULES_FILE.read_text(encoding="utf-8")
@@ -1082,6 +1083,683 @@ class RouteTests(Base):
         for tiers in wf.ROUTES.values():
             for agent, *_ in tiers:
                 self.assertIn(agent, wf.CLIS)
+
+
+@unittest.skipUnless(shutil.which("git"), "git is required")
+class RoutingBase(Base):
+    """A temp git repo as cwd, so no real project routing.json is read."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.tmp / "proj"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        cwd = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, cwd)
+        self.gfile = self.home / ".config" / "agent-workflow" / "routing.json"
+        self.pfile = self.repo / ".agent-workflow" / "routing.json"
+
+    def put(self, path, doc):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(doc if isinstance(doc, str) else json.dumps(doc), "utf-8")
+
+    def kv(self, *argv):
+        code, out = self.cli("route", *argv)
+        return code, dict(line.split(": ", 1) for line in out.splitlines() if ": " in line)
+
+
+class RoleResolutionTests(RoutingBase):
+    def test_every_role_resolves_under_each_preset(self):
+        for preset in wfroles.PRESETS:
+            for role in wfroles.ROLES:
+                code, kv = self.kv("--role", role, "--preset", preset)
+                want = wfroles.BUILTIN[preset][role]
+                self.assertEqual(code, wf.OK, (preset, role))
+                self.assertEqual((kv["agent"], kv["model"], kv["effort"]), want)
+
+    def test_documented_example(self):
+        code, kv = self.kv("--role", "reviewer", "--preset", "deep")
+        self.assertEqual((kv["agent"], kv["model"], kv["effort"]),
+                         ("claude", "claude-opus-5-5", "high"))
+        self.assertEqual(kv["sources"], "agent=preset, model=preset, effort=preset")
+        self.assertEqual(kv["preset_source"], "flag")
+
+    def test_precedence_flag_project_global_preset(self):
+        self.put(self.gfile, {"presets": {"balanced": {"reviewer": {"effort": "low"}}}})
+        code, kv = self.kv("--role", "reviewer")
+        self.assertEqual((kv["effort"], kv["sources"]), (
+            "low", "agent=preset, model=preset, effort=global"))
+        self.assertIn(str(self.gfile), kv["config"])
+        self.put(self.pfile, {"presets": {"balanced": {"reviewer": {"effort": "medium"}}}})
+        code, kv = self.kv("--role", "reviewer")
+        self.assertEqual((kv["effort"], kv["sources"]), (
+            "medium", "agent=preset, model=preset, effort=project"))
+        self.assertEqual(kv["config"], f"{self.gfile}, {self.pfile}")
+        code, kv = self.kv("--role", "reviewer", "--effort", "max")
+        self.assertEqual((kv["effort"], kv["sources"], kv["overridden"]), (
+            "max", "agent=preset, model=preset, effort=flag", "effort"))
+
+    def test_preset_selected_by_project_then_global_then_default(self):
+        self.assertEqual(self.kv("--role", "smol")[1]["preset_source"], "default")
+        self.put(self.gfile, {"preset": "eco"})
+        kv = self.kv("--role", "smol")[1]
+        self.assertEqual((kv["preset"], kv["preset_source"]), ("eco", "global"))
+        self.put(self.pfile, {"preset": "deep"})
+        kv = self.kv("--role", "smol")[1]
+        self.assertEqual((kv["preset"], kv["preset_source"]), ("deep", "project"))
+        kv = self.kv("--role", "smol", "--preset", "eco")[1]
+        self.assertEqual((kv["preset"], kv["preset_source"]), ("eco", "flag"))
+
+    def test_provider_change_resets_model_and_effort_and_null_is_default(self):
+        self.put(self.gfile, {"presets": {"custom": {"implementer": {"provider": "claude"}}}})
+        kv = self.kv("--role", "implementer", "--preset", "custom")[1]
+        self.assertEqual((kv["agent"], kv["model"], kv["effort"]),
+                         ("claude", "provider default", "provider default"))
+        self.put(self.pfile, {"presets": {"custom": {"implementer": {"model": "m1"}}}})
+        kv = self.kv("--role", "implementer", "--preset", "custom")[1]
+        self.assertEqual((kv["agent"], kv["model"]), ("claude", "m1"))
+        self.put(self.gfile, {"presets": {"custom": {"implementer": {"model": None}}}})
+        self.pfile.unlink()
+        kv = self.kv("--role", "implementer", "--preset", "custom")[1]
+        self.assertEqual((kv["model"], kv["effort"]), ("provider default", "medium"))
+        kv = self.kv("--role", "implementer", "--agent", "claude")[1]
+        self.assertEqual((kv["model"], kv["effort"]), ("provider default",) * 2)
+
+    def test_project_layer_is_the_git_toplevel_of_a_subdirectory(self):
+        self.put(self.pfile, {"preset": "eco"})
+        sub = self.repo / "a" / "b"
+        sub.mkdir(parents=True)
+        os.chdir(sub)
+        self.assertEqual(self.kv("--role", "smol")[1]["preset"], "eco")
+
+    def test_xdg_config_home_is_honoured(self):
+        xdg = self.tmp / "xdg"
+        self.put(xdg / "agent-workflow" / "routing.json", {"preset": "eco"})
+        self.env["XDG_CONFIG_HOME"] = str(xdg)
+        self.assertEqual(self.kv("--role", "smol")[1]["preset"], "eco")
+
+    def test_no_git_repo_means_no_project_layer(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        os.chdir(outside)
+        self.assertEqual(self.kv("--role", "smol")[0], wf.OK)
+
+
+class RoleRouteTests(RoutingBase):
+    def test_no_arguments_is_role_default(self):
+        code, kv = self.kv()
+        self.assertEqual((code, kv["role"], kv["preset"], kv["escalated"]),
+                         (wf.OK, "default", "balanced", "no"))
+
+    def test_escalate_moves_one_preset_up(self):
+        kv = self.kv("--role", "reviewer", "--preset", "eco", "--escalate")[1]
+        self.assertEqual((kv["preset"], kv["escalated"], kv["effort"]), ("balanced", "yes", "high"))
+        kv = self.kv("--role", "reviewer", "--escalate")[1]
+        self.assertEqual(kv["preset"], "deep")
+        for argv, text in ((("--role", "smol", "--preset", "deep", "--escalate"), "already deep"),
+                           (("--role", "smol", "--preset", "custom", "--escalate"), "--preset")):
+            code, out = self.cli("route", *argv)
+            self.assertEqual(code, wf.REFUSED)
+            self.assertIn(text, out)
+
+    def test_effort_advisory_for_an_agent_without_an_effort_path(self):
+        code, kv = self.kv("--role", "reviewer", "--agent", "gemini", "--model", "m",
+                           "--effort", "high")
+        self.assertEqual(code, wf.OK)
+        self.assertTrue(kv["effort_passed"].startswith("no, advisory"), kv)
+        self.assertEqual(kv["overridden"], "agent, model, effort")
+
+    def test_override_tokens_are_checked(self):
+        for flag in ("--agent", "--model", "--effort"):
+            self.assertEqual(self.cli("route", "--role", "smol", flag, "a b")[0], wf.REFUSED)
+            self.assertEqual(self.cli("route", "--role", "smol", flag, "")[0], wf.REFUSED)
+
+    def test_classifier_output_and_tiers(self):
+        code, kv = self.kv()
+        self.assertNotIn("tier", kv)
+        code, kv = self.kv("--failures", "0")
+        self.assertEqual((kv["tier"], kv["score"], kv["role"]), ("small", "0", "smol"))
+        code, kv = self.kv("--ambiguity", "medium", "--components", "2", "--failures", "1")
+        self.assertEqual((kv["tier"], kv["score"], kv["role"]), ("normal", "4", "default"))
+        self.assertEqual(kv["signals"], "ambiguity=medium(+1), components=2(+1), "
+                         "dependencies=low(+0), risk=low(+0), public_interface=no(+0), "
+                         "failures=1(+2)")
+        self.assertIn("score 4 is 1..4, so normal", kv["why"])
+        code, kv = self.kv("--risk", "high", "--components", "3")
+        self.assertEqual((kv["tier"], kv["score"], kv["role"]), ("risky", "6", "deep"))
+        self.assertIn(">= 5", kv["why"])
+
+    def test_each_single_risky_trigger(self):
+        for argv in (("--risk", "high"), ("--public-interface",), ("--ambiguity", "high"),
+                     ("--failures", "2")):
+            kv = self.kv(*argv)[1]
+            self.assertEqual((kv["tier"], kv["role"]), ("risky", "deep"), argv)
+
+    def test_classifier_uses_the_active_preset(self):
+        kv = self.kv("--failures", "0", "--preset", "eco")[1]
+        self.assertEqual((kv["agent"], kv["model"]), ("antigravity", "gemini-4-hydrogen"))
+
+    def test_mode_refusals(self):
+        for argv, text in ((("fix", "--role", "smol"), "fixed ROUTES table"),
+                           (("fix", "--preset", "eco"), "fixed ROUTES table"),
+                           (("fix", "--risk", "low"), "fixed ROUTES table"),
+                           (("fix", "--failures", "0"), "fixed ROUTES table"),
+                           (("--role", "smol", "--risk", "low"), "drop --role"),
+                           (("--risk", "low", "--escalate"), "--failures N"),
+                           (("--components", "0"), "components"),
+                           (("--failures", "-1"), "failures")):
+            code, out = self.cli("route", *argv)
+            self.assertEqual(code, wf.REFUSED, argv)
+            self.assertIn(text, out, argv)
+
+    def test_unknown_role_or_preset_is_an_argparse_error(self):
+        for argv in (("--role", "boss"), ("--preset", "fast"), ("--risk", "huge")):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as c:
+                self.cli("route", *argv)
+            self.assertEqual(c.exception.code, 2)
+
+    def test_invalid_configs_are_refused_with_file_and_key_path(self):
+        cases = {
+            "{": "cannot read as JSON",
+            '{"preset": "a", "preset": "b"}': "duplicate",
+            '{"preset": NaN}': "cannot read as JSON",
+            "[]": "JSON object",
+            '{"colour": 1}': "unknown key",
+            '{"version": true}': "version",
+            '{"preset": "fast"}': "preset must be",
+            '{"presets": {"fast": {}}}': "presets.fast",
+            '{"presets": {"eco": {"boss": {"effort": "low"}}}}': "presets.eco.boss",
+            '{"presets": {"eco": {"smol": {}}}}': "presets.eco.smol",
+            '{"presets": {"eco": {"smol": {"speed": 1}}}}': "presets.eco.smol",
+            '{"presets": {"eco": {"smol": {"provider": "gpt"}}}}': "presets.eco.smol.provider",
+            '{"presets": {"eco": {"smol": {"model": "a b"}}}}': "presets.eco.smol.model",
+            '{"presets": {"eco": {"smol": {"effort": 3}}}}': "presets.eco.smol.effort",
+            "x" * (wf.ROUTING_MAX_BYTES + 1): "larger than",
+        }
+        for where in (self.gfile, self.pfile):
+            for text, want in cases.items():
+                self.put(where, text)
+                code, out = self.cli("route", "--role", "smol")
+                self.assertEqual(code, wf.REFUSED, text[:40])
+                self.assertIn(str(where), out)
+                self.assertIn(want, out)
+            where.unlink()
+
+    def test_config_that_is_not_a_regular_file_is_refused(self):
+        self.gfile.parent.mkdir(parents=True)
+        self.gfile.mkdir()
+        code, out = self.cli("route", "--role", "smol")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn(str(self.gfile), out)
+
+    def test_kind_path_ignores_routing_config_and_is_identical(self):
+        before = {k: self.cli("route", k) for k in wf.ROUTES}
+        self.put(self.gfile, "not json")
+        self.put(self.pfile, '{"preset": "nope"}')
+        for kind in wf.ROUTES:
+            self.assertEqual(self.cli("route", kind), before[kind], kind)
+            self.assertEqual(before[kind][0], wf.OK)
+            self.assertEqual(self.cli("route", kind, "--escalate")[0],
+                             wf.OK if len(wf.ROUTES[kind]) > 1 else wf.REFUSED)
+
+
+class RoleStartTests(RoutingBase):
+    def setUp(self):
+        super().setUp()
+        self.log = self.tmp / "orca.log"
+        orca = self.bin / "orca"
+        orca.write_text('#!/bin/sh\n' + SHOW_OK + '\nfor a in "$@"; do printf \'%s\\n--\\n\' "$a"; '
+                        'done > "$ORCA_LOG"\nexit 0\n')
+        orca.chmod(0o755)
+        self.env["ORCA_LOG"] = str(self.log)
+
+    def orca_args(self):
+        return self.log.read_text().split("\n--\n")[:-1]
+
+    def test_start_role_launches_the_routed_agent(self):
+        code, out = self.cli("start", "t", "--role", "reviewer", "--preset", "deep", "x")
+        self.assertEqual(code, wf.OK, out)
+        args = self.orca_args()
+        self.assertEqual(args[args.index("--agent") + 1], "claude")
+        self.assertEqual(args[args.index("--model") + 1], "claude-opus-5-5")
+        self.assertEqual(args[args.index("--effort") + 1], "high")
+        self.assertIn("Task t: x", args[args.index("--prompt") + 1])
+        self.assertIn("Route role reviewer (preset deep, flag): claude, model claude-opus-5-5, "
+                      "effort high (passed); overridden: none", out)
+
+    def test_start_role_uses_the_project_layer_of_repo(self):
+        self.put(self.pfile, {"presets": {"balanced": {"implementer": {"effort": "high"}}}})
+        os.chdir(self.tmp)
+        code, out = self.cli("start", "t", "--role", "implementer", "--repo", str(self.repo), "x")
+        self.assertEqual(code, wf.OK, out)
+        args = self.orca_args()
+        self.assertEqual(args[args.index("--effort") + 1], "high")
+        self.assertIn("(preset balanced, default)", out)
+
+    def test_start_role_agent_override_and_advisory_effort(self):
+        code, out = self.cli("start", "t", "--role", "reviewer", "--agent", "gemini", "--model",
+                             "m", "--effort", "high", "x")
+        self.assertEqual(code, wf.OK, out)
+        args = self.orca_args()
+        self.assertEqual(args[args.index("--agent") + 1], "gemini")
+        self.assertNotIn("--effort", args)
+        self.assertIn("advisory", out)
+        self.assertIn("overridden: agent, model, effort", out)
+
+    def test_start_role_refusals(self):
+        for argv, text in ((("t", "--role", "smol", "--kind", "fix", "x"), "give one"),
+                           (("t", "codex", "--preset", "eco", "x"), "--preset needs --role"),
+                           (("t", "--role", "smol", "--effort", "a b", "x"), "--effort")):
+            code, out = self.cli("start", *argv)
+            self.assertEqual(code, wf.REFUSED, argv)
+            self.assertIn(text, out)
+        self.assertFalse(self.log.exists())
+
+    def test_start_role_intermixed_options(self):
+        code, out = self.cli("start", "t", "--role", "smol", "--dry-run", "do it")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("Task t: do it", out)
+
+    def test_start_role_budget_role(self):
+        self.assertEqual(wf.ROLE_BUDGET["planner"], "planner")
+        self.assertEqual(wf.ROLE_BUDGET.get("verifier", "implementer"), "implementer")
+
+    def test_start_kind_ignores_routing_config(self):
+        self.put(self.gfile, "not json")
+        self.put(self.pfile, "{")
+        code, out = self.cli("start", "t", "--kind", "plan", "x", "--dry-run")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("Route plan: claude", out)
+
+    def test_review_fixes_old_abbreviations_stay_unambiguous(self):
+        for argv in (("route", "fix", "--a", "codex"),
+                     ("start", "t", "--kind", "plan", "x", "--dry-run", "--pr", "eco")):
+            code, out = self.cli(*argv)
+            self.assertEqual(code, wf.OK, (argv, out))
+        self.assertIn("agent: codex", self.cli("route", "fix", "--a", "codex")[1])
+        self.assertIn("Route role smol", self.cli("start", "t", "--role", "smol", "x",
+                                                 "--dry-run")[1])
+
+    def test_review_fixes_a_surrogate_key_is_refused_not_a_crash(self):
+        for text, want in (('{"presets": {"\\ud800": {}}}', "presets.\\ud800"),
+                           ('{"presets": {"eco": {"\\ud800": {"effort": "low"}}}}',
+                            "presets.eco.\\ud800")):
+            self.put(self.gfile, text)
+            code, out = self.cli("route", "--role", "smol")
+            self.assertEqual(code, wf.REFUSED)
+            self.assertIn(str(self.gfile), out)
+            self.assertIn(want, out)
+
+
+class ConfiguredRoleTests(RoleStartTests):
+    """#57 addendum: review, switch and plain start default to the configured roles."""
+    ROLES = {"roles": {
+        "implementer": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "medium"},
+        "reviewer": {"provider": "claude", "model": "claude-opus-5-5", "effort": "high"}}}
+
+    def dry(self, *argv):
+        code, out = self.cli(*argv, "--dry-run")
+        return code, out
+
+    def opts(self, out):
+        line = [l for l in out.splitlines() if l.startswith("$ orca")][-1]
+        return {k: v for k, v in re.findall(r"--(agent|model|effort) (\S+)", line)}
+
+    def test_unconfigured_commands_are_unchanged(self):
+        want = {c: self.dry(*c) for c in (("review", "57", "codex"), ("switch", "57", "codex"),
+                                          ("start", "57", "codex", "x"),
+                                          ("start", "57", "claude", "x"))}
+        self.put(self.gfile, {"preset": "deep"})
+        for c, res in want.items():
+            self.assertEqual(self.dry(*c), res, c)
+            self.assertEqual(res[0], wf.OK)
+            self.assertNotIn("Role ", res[1])
+        self.assertEqual(self.opts(want[("start", "57", "claude", "x")][1])["model"], "opusplan")
+
+    def test_configured_roles_fill_missing_agent(self):
+        self.put(self.gfile, self.ROLES)
+        code, out = self.dry("review", "57")
+        self.assertEqual((code, self.opts(out)), (wf.OK, {
+            "agent": "claude", "model": "claude-opus-5-5", "effort": "high"}), out)
+        self.assertIn("Role reviewer (preset balanced, default): claude", out)
+        for argv in (("switch", "57"), ("start", "57")):
+            code, out = self.dry(*argv)
+            self.assertEqual((code, self.opts(out)), (wf.OK, {
+                "agent": "codex", "model": "gpt-6.2-sol", "effort": "medium"}), out)
+
+    def test_reverse_direction(self):
+        self.put(self.gfile, {"roles": {"implementer": {"provider": "claude", "model": "m1"},
+                                        "reviewer": {"provider": "codex", "model": "m2"}}})
+        self.assertEqual(self.opts(self.dry("review", "57")[1])["agent"], "codex")
+        self.assertEqual(self.opts(self.dry("switch", "57")[1])["agent"], "claude")
+
+    def test_cli_wins(self):
+        self.put(self.gfile, self.ROLES)
+        out = self.dry("review", "57", "codex")[1]
+        self.assertEqual(self.opts(out), {"agent": "codex"})
+        out = self.dry("review", "57", "claude", "--effort", "low")[1]
+        self.assertEqual(self.opts(out), {"agent": "claude", "model": "claude-opus-5-5",
+                                          "effort": "low"})
+        out = self.dry("start", "57", "claude", "x")[1]  # not the implementer's provider
+        self.assertEqual(self.opts(out)["model"], "opusplan")
+
+    def test_agent_after_an_option_still_parses(self):
+        for cmd in ("review", "switch"):
+            code, out = self.cli(cmd, "57", "--dry-run", "codex")
+            self.assertEqual((code, self.opts(out)["agent"]), (wf.OK, "codex"), out)
+
+    def test_project_layers_override_global(self):
+        self.put(self.gfile, self.ROLES)
+        self.put(self.pfile, {"roles": {"reviewer": {"model": "p-roles"}},
+                              "presets": {"balanced": {"reviewer": {"model": "p-preset"}}}})
+        self.assertEqual(self.opts(self.dry("review", "57")[1])["model"], "p-preset")
+        self.put(self.pfile, {"roles": {"reviewer": {"model": "p-roles"}}})
+        self.assertEqual(self.opts(self.dry("review", "57")[1])["model"], "p-roles")
+
+    def test_roles_survive_a_preset(self):
+        self.put(self.gfile, {**self.ROLES, "preset": "deep"})
+        self.assertEqual(self.opts(self.dry("switch", "57")[1])["agent"], "codex")
+
+    def test_missing_agent_and_nothing_configured(self):
+        for cmd in ("review", "switch"):
+            code, out = self.dry(cmd, "57")
+            self.assertEqual(code, wf.REFUSED)
+            self.assertIn("name the agent", out)
+        self.put(self.gfile, {"preset": "deep"})
+        self.assertEqual(self.dry("review", "57")[0], wf.REFUSED)
+        with self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.dry("start", "57")
+
+    def test_invalid_config_refuses_before_launch(self):
+        for path in (self.gfile, self.pfile):
+            self.put(path, '{"roles": {"nope": {"model": "x"}}}')
+            for argv in (("review", "57", "codex"), ("switch", "57", "codex"),
+                         ("start", "57", "codex", "x"), ("start", "57")):
+                code, out = self.dry(*argv)
+                self.assertEqual(code, wf.REFUSED, argv)
+                self.assertIn(str(path), out)
+            if self.log.exists():  # only `worktree show` lookups, never a launch
+                self.assertNotIn("--prompt", self.log.read_text())
+            plan = self.tmp / "plan.json"
+            plan.write_text(json.dumps(wf_data(wf_task("a", role="reviewer"))))
+            self.assertEqual(self.cli("route", "fix")[0], wf.OK)
+            self.assertEqual(self.dry("start", "57", "--kind", "fix")[0], wf.OK)
+            self.assertEqual(self.cli("workflow", "plan", str(plan))[0], wf.OK)
+            path.unlink()
+
+    def test_second_review_supervised_review_uses_the_current_checkouts_config(self):
+        other = self.tmp / "other"
+        other.mkdir()
+        git(other, "init", "-q", "-b", "main")
+        self.put(other / ".agent-workflow" / "routing.json",
+                 {"roles": {"reviewer": {"provider": "codex", "model": "other-model"}}})
+        self.put(self.pfile, '{"roles": {"nope": {}}}')  # invalid: the current checkout
+        orca = self.bin / "orca"
+        orca.write_text('#!/bin/sh\n[ "$2" = show ] && { printf \'{"result": {"worktree": '
+                        '{"path": "%s"}}}\' "' + str(other) + '"; exit 0; }\nexit 0\n')
+        orca.chmod(0o755)
+        env = {**self.env, "ORCA_TERMINAL_HANDLE": "term_1"}
+        code, out = self.cli("review", "57", "--dry-run", env=env)
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn(str(self.pfile), out)
+
+    def test_second_review_matching_claude_role_without_model_adds_no_legacy_model(self):
+        self.put(self.gfile, {"roles": {"implementer": {"provider": "claude", "model": None}}})
+        out = self.dry("start", "57", "claude", "x")[1]
+        self.assertEqual(self.opts(out), {"agent": "claude"}, out)
+        self.put(self.gfile, {"preset": "deep"})  # not configured: legacy default stays
+        self.assertEqual(self.opts(self.dry("start", "57", "claude", "x")[1])["model"],
+                         "opusplan")
+
+    def test_second_review_advisory_effort_is_dropped_after_merging_cli(self):
+        self.put(self.gfile, {"roles": {"reviewer": {"provider": "claude", "model": None},
+                                        "implementer": {"provider": "claude", "model": None}}})
+        for cmd in ("review", "switch"):
+            code, out = self.dry(cmd, "57", "--effort", "high")
+            self.assertEqual(code, wf.OK, out)
+            self.assertEqual(self.opts(out), {"agent": "claude"}, out)
+            self.assertIn("not passed", out)
+
+    def test_second_review_dangling_routing_symlink_is_refused(self):
+        for path in (self.gfile, self.pfile):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(self.tmp / "nowhere.json")
+            for argv in (("review", "57", "codex"), ("switch", "57", "codex"),
+                         ("start", "57", "codex", "x")):
+                code, out = self.dry(*argv)
+                self.assertEqual(code, wf.REFUSED, argv)
+                self.assertIn("symlink to a missing file", out)
+            path.unlink()
+
+    def test_second_review_profiles_marks_configured_roles(self):
+        self.put(self.gfile, self.ROLES)
+        out = self.cli("profiles")[1]
+        rows = {l.split()[0]: l.split()[-1] for l in out.splitlines()
+                if l.split() and l.split()[0] in wfroles.ROLES}
+        self.assertEqual((rows["reviewer"], rows["implementer"], rows["planner"]),
+                         ("yes", "yes", "no"))
+
+    def test_supervised_review_passes_the_configured_model(self):
+        self.put(self.gfile, self.ROLES)
+        env = {**self.env, "ORCA_TERMINAL_HANDLE": "term_1"}
+        code, out = self.cli("review", "57", "--dry-run", env=env)
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("worker-start", out)
+        self.assertIn("--agent claude --model claude-opus-5-5 --effort high", out)
+
+    def test_route_reports_configured(self):
+        self.assertEqual(self.kv("--role", "reviewer")[1]["configured"], "no")
+        self.put(self.gfile, {"preset": "deep"})
+        self.assertEqual(self.kv("--role", "reviewer")[1]["configured"], "no")
+        self.put(self.gfile, self.ROLES)
+        self.assertEqual(self.kv("--role", "reviewer")[1]["configured"], "yes")
+        self.assertEqual(self.kv("--role", "planner")[1]["configured"], "no")
+
+
+class ProfilesTests(RoutingBase):
+    def test_lists_presets_and_the_effective_table(self):
+        code, out = self.cli("profiles")
+        self.assertEqual(code, wf.OK)
+        self.assertIn("presets: eco, balanced, deep, custom", out)
+        self.assertIn("active preset: balanced (default)", out)
+        self.assertIn("config: none", out)
+        rows = {ln.split()[0]: ln.split() for ln in out.splitlines()
+                if ln.split() and ln.split()[0] in wfroles.ROLES}
+        self.assertEqual(set(rows), set(wfroles.ROLES))
+        for role, row in rows.items():
+            want = wfroles.BUILTIN["balanced"][role]
+            self.assertEqual((row[1], row[2], row[3], row[4]), (*want, "preset"), role)
+
+    def test_shows_layered_values_and_their_origin(self):
+        self.put(self.gfile, {"preset": "deep"})
+        self.put(self.pfile, {"presets": {"deep": {"reviewer": {"effort": "low"}}}})
+        out = self.cli("profiles")[1]
+        self.assertIn("active preset: deep (global)", out)
+        row = [ln.split() for ln in out.splitlines() if ln.startswith("reviewer")][0]
+        self.assertEqual((row[3], row[4]), ("low", "project"))
+        out = self.cli("profiles", "--preset", "eco")[1]
+        self.assertIn("showing: eco", out)
+
+    def test_use_is_a_dry_run_without_apply(self):
+        code, out = self.cli("profiles", "--use", "deep")
+        self.assertEqual(code, wf.CHANGES)
+        self.assertIn("would set: preset -> deep", out)
+        self.assertIn("Dry run: nothing written", out)
+        self.assertFalse(self.gfile.exists())
+        self.assertFalse(self.gfile.parent.exists())
+
+    def test_apply_writes_backs_up_and_restore_removes_file_and_directory(self):
+        code, out = self.cli("profiles", "--use", "deep", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(json.loads(self.gfile.read_text()), {"version": 1, "preset": "deep"})
+        bid = re.search(r"backup: (\S+) \(undo with: restore", out).group(1)
+        self.assertIn(bid, self.cli("backups")[1])
+        self.assertEqual(self.kv("--role", "smol")[1]["preset"], "deep")
+        code, out = self.cli("restore", bid, "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertFalse(self.gfile.exists())
+        self.assertFalse(self.gfile.parent.exists())
+
+    def test_apply_keeps_key_order_other_keys_and_mode_and_restores_the_old_file(self):
+        old = '{"presets": {"eco": {"smol": {"effort": "low"}}}, "version": 1}'
+        self.put(self.gfile, old)
+        self.gfile.chmod(0o600)
+        code, out = self.cli("profiles", "--use", "eco", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        doc = json.loads(self.gfile.read_text())
+        self.assertEqual(list(doc), ["presets", "version", "preset"])
+        self.assertEqual(stat.S_IMODE(self.gfile.stat().st_mode), 0o600)
+        bid = re.search(r"backup: (\S+)", out).group(1)
+        self.assertEqual(self.cli("restore", bid, "--apply")[0], wf.OK)
+        self.assertEqual(self.gfile.read_text(), old)
+        self.assertTrue(self.gfile.parent.is_dir())
+
+    def test_an_existing_empty_directory_is_never_pruned(self):
+        self.gfile.parent.mkdir(parents=True)
+        out = self.cli("profiles", "--use", "eco", "--apply")[1]
+        bid = re.search(r"backup: (\S+)", out).group(1)
+        self.cli("restore", bid, "--apply")
+        self.assertFalse(self.gfile.exists())
+        self.assertTrue(self.gfile.parent.is_dir())
+
+    def test_unchanged_preset_writes_nothing(self):
+        self.put(self.gfile, {"version": 1, "preset": "deep"})
+        code, out = self.cli("profiles", "--use", "deep", "--apply")
+        self.assertEqual(code, wf.OK)
+        self.assertIn("preset already deep", out)
+        self.assertNotIn("backup:", out)
+
+    def test_project_flag_writes_the_repo_file(self):
+        code, out = self.cli("profiles", "--use", "eco", "--project", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(json.loads(self.pfile.read_text()), {"version": 1, "preset": "eco"})
+        self.assertFalse(self.gfile.exists())
+        os.chdir(self.tmp)
+        code, out = self.cli("profiles", "--use", "eco", "--project")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("git repository", out)
+        code, out = self.cli("profiles", "--use", "eco", "--project", "--repo", str(self.repo))
+        self.assertEqual(code, wf.OK)  # already eco
+
+    def test_refusals_write_nothing(self):
+        self.put(self.gfile, "{")
+        code, out = self.cli("profiles", "--use", "deep", "--apply")
+        self.assertEqual((code, self.gfile.read_text()), (wf.REFUSED, "{"))
+        self.assertIn(str(self.gfile), out)
+        self.gfile.unlink()
+        target = self.tmp / "real.json"
+        target.write_text("{}")
+        self.gfile.symlink_to(target)
+        code, out = self.cli("profiles", "--use", "deep", "--apply")
+        self.assertEqual((code, target.read_text()), (wf.REFUSED, "{}"))
+        self.assertIn("symlink", out)
+        self.gfile.unlink()
+        os.link(target, self.gfile)
+        code, out = self.cli("profiles", "--use", "deep", "--apply")
+        self.assertEqual((code, target.read_text()), (wf.REFUSED, "{}"))
+        self.assertIn("hard link", out)
+        self.assertEqual(self.cli("profiles", "--project")[0], wf.REFUSED)
+        self.assertEqual(self.cli("profiles", "--use", "eco", "--preset", "deep")[0], wf.REFUSED)
+
+    def test_review_fixes_manifest_is_absolute_so_restore_ignores_its_cwd(self):
+        a, b = self.tmp / "a", self.tmp / "b"
+        for d in (a, b):
+            (d / "h" / ".config" / "agent-workflow").mkdir(parents=True)
+            (d / "h" / ".config" / "agent-workflow" / "routing.json").write_text("{}")
+        os.chdir(a)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(wf.main(["profiles", "--home", "h", "--use", "deep", "--apply"],
+                                     env=self.env), wf.OK)
+        bid = re.search(r"backup: (\S+)", buf.getvalue()).group(1)
+        os.chdir(b)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(wf.main(["restore", bid, "--home", "h", "--apply"], env=self.env),
+                             wf.OK)
+        self.assertEqual((a / "h/.config/agent-workflow/routing.json").read_text(), "{}")
+        self.assertEqual((b / "h/.config/agent-workflow/routing.json").read_text(), "{}")
+
+    def test_second_review_symlink_then_dotdot_uses_one_physical_identity(self):
+        actual = self.tmp / "actual"
+        (actual / "child").mkdir(parents=True)
+        (self.tmp / "link").symlink_to(actual / "child")
+        phys = actual / "config" / "agent-workflow" / "routing.json"
+        lexical = self.tmp / "config" / "agent-workflow" / "routing.json"
+        for f in (phys, lexical):  # byte-identical decoys
+            self.put(f, '{"preset": "eco"}')
+        env = {**self.env, "XDG_CONFIG_HOME": f"{self.tmp}/link/../config"}
+        code, out = self.cli("profiles", "--use", "deep", "--apply", env=env)
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(json.loads(phys.read_text())["preset"], "deep")
+        self.assertEqual(lexical.read_text(), '{"preset": "eco"}')
+        bid = re.search(r"backup: (\S+)", out).group(1)
+        manifest = json.loads((wf.state_dir(self.home, self.env) / "backups" / bid /
+                               "manifest.json").read_text())
+        self.assertEqual([e["path"] for e in manifest["entries"]],
+                         [str(Path(os.path.realpath(phys)))])
+        code, out = self.cli("restore", bid, env=env)  # dry run names the physical file
+        self.assertIn(str(Path(os.path.realpath(phys))), out)
+        self.assertNotIn(str(lexical), out)
+        self.assertEqual(self.cli("restore", bid, "--apply", env=env)[0], wf.OK)
+        self.assertEqual(phys.read_text(), '{"preset": "eco"}')
+        self.assertEqual(lexical.read_text(), '{"preset": "eco"}')
+
+    def test_second_review_created_file_restore_deletes_only_the_physical_one(self):
+        actual = self.tmp / "actual"
+        (actual / "child").mkdir(parents=True)
+        (self.tmp / "link").symlink_to(actual / "child")
+        lexical = self.tmp / "config" / "agent-workflow" / "routing.json"
+        self.put(lexical, "{}")
+        env = {**self.env, "XDG_CONFIG_HOME": f"{self.tmp}/link/../config"}
+        code, out = self.cli("profiles", "--use", "deep", "--apply", env=env)
+        self.assertEqual(code, wf.OK, out)
+        bid = re.search(r"backup: (\S+)", out).group(1)
+        self.assertEqual(self.cli("restore", bid, "--apply", env=env)[0], wf.OK)
+        self.assertEqual(lexical.read_text(), "{}")
+        self.assertFalse((actual / "config" / "agent-workflow" / "routing.json").exists())
+
+    def test_second_review_an_unresolvable_dotdot_is_refused(self):
+        env = {**self.env, "XDG_CONFIG_HOME": f"{self.tmp}/missing/../config"}
+        code, out = self.cli("profiles", "--use", "deep", "--apply", env=env)
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("cannot determine", out)
+        self.assertFalse((self.tmp / "config").exists())
+
+    def test_review_fixes_manifest_write_failure_changes_nothing(self):
+        self.put(self.gfile, {"preset": "eco"})
+        real = Path.write_text
+
+        def failing(self_, *a, **k):
+            if self_.name == "manifest.json":
+                raise OSError(28, "No space left on device")
+            return real(self_, *a, **k)
+        with mock.patch.object(Path, "write_text", failing):
+            code, out = self.cli("profiles", "--use", "deep", "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("manifest", out)
+        self.assertEqual(json.loads(self.gfile.read_text()), {"preset": "eco"})
+        self.assertNotIn("profiles --use", self.cli("backups")[1])
+
+    def test_review_fixes_apply_refuses_a_result_over_the_size_limit(self):
+        probe = {"presets": {"custom": {"reviewer": {"model": ""}}}, "preset": "deep"}
+        n = wf.ROUTING_MAX_BYTES + 1 - len(json.dumps(probe, indent=2) + "\n")
+        doc = {"presets": {"custom": {"reviewer": {"model": "m" * n}}}}
+        text = json.dumps(doc)
+        self.assertLessEqual(len(text), wf.ROUTING_MAX_BYTES)
+        self.put(self.gfile, text)
+        code, out = self.cli("profiles", "--use", "deep", "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("byte limit", out)
+        self.assertEqual(self.gfile.read_text(), text)
+        self.assertEqual(self.cli("route", "--role", "smol")[0], wf.OK)
+
+    def test_review_fixes_preview_keeps_the_configured_active_preset(self):
+        self.put(self.gfile, {"preset": "deep"})
+        out = self.cli("profiles", "--preset", "eco")[1]
+        self.assertIn("active preset: deep (global)", out)
+        self.assertIn("showing: eco", out)
 
 
 class OrcaShortcutTests(Base):
