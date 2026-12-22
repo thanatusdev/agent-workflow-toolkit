@@ -159,6 +159,25 @@ class RunStore:
         except OSError as exc:
             raise RunStoreError(f"cannot write run state {self.path}: {exc}")
 
+    @contextlib.contextmanager
+    def _mailbox(self):
+        """A short blocking lock around the control file, so a request written while the
+        runner folds one in is never read, saved and then deleted unseen (best effort
+        without fcntl)."""
+        try:
+            import fcntl
+            self.dir.mkdir(parents=True, exist_ok=True)
+            fh = open(self.dir / "control.lock", "a")
+        except (ImportError, OSError):
+            yield
+            return
+        with fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+
     def request(self, kind: str, reason: str = "") -> None:
         """Ask a live run to pause or cancel: one small atomic file, written without the run
         lock. The live run folds it into the state at its next check (see take_request)."""
@@ -166,11 +185,12 @@ class RunStore:
             raise RunStoreError(f"unknown control request {kind!r}")
         try:
             self.dir.mkdir(parents=True, exist_ok=True)
-            cur = self.peek_request()
-            if cur and cur["request"] == "cancel":
-                return  # a cancel is never downgraded to a pause
-            self._write(self.control_path, (json.dumps({"request": kind, "reason": reason})
-                                            + "\n").encode("utf-8"), 0o600)
+            with self._mailbox():
+                cur = self.peek_request()
+                if cur and cur["request"] == "cancel":
+                    return  # a cancel is never downgraded to a pause
+                self._write(self.control_path, (json.dumps({"request": kind, "reason": reason})
+                                                + "\n").encode("utf-8"), 0o600)
         except OSError as exc:
             raise RunStoreError(f"cannot write {self.control_path}: {exc}")
 
@@ -192,19 +212,20 @@ class RunStore:
         "pause" or "cancel" when the state now says so, else None (also when the request is
         moot, e.g. a pause after a cancel). The file goes only after the state is saved, so a
         crash in between replays the request, which is idempotent."""
-        req = self.peek_request()
-        if not req:
-            return None
-        kind = req["request"]
-        try:
-            apply_control(doc, kind, req["reason"])
-        except RunStoreError:
-            kind = None
-        else:
-            self.save(doc)
-        with contextlib.suppress(OSError):
-            self.control_path.unlink()
-        return kind
+        with self._mailbox():
+            req = self.peek_request()
+            if not req:
+                return None
+            kind = req["request"]
+            try:
+                apply_control(doc, kind, req["reason"])
+            except RunStoreError:
+                kind = None
+            else:
+                self.save(doc)
+            with contextlib.suppress(OSError):
+                self.control_path.unlink()
+            return kind
 
     def new(self, data: dict) -> dict:
         return {"version": STATE_VERSION, "digest": workflow_digest(data),

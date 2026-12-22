@@ -5298,6 +5298,94 @@ class RunControlTests(ProviderAdapterTests):
         self.assertIn("5 answers that were neither", out)
         self.assertEqual(self.doc()["tasks"]["a"]["status"], "failed")
 
+    # ---- round-1 review of #50
+    def test_a_dry_run_pause_leaves_a_queued_cancel_alone(self):
+        self.in_tmp()
+        path = self.two()
+        self.run_apply(path, "done\n")  # a done; input ends while b runs
+        store = wf._control_store(types.SimpleNamespace(file=path), Path(self.env["HOME"]), self.env)
+        store.request("cancel", "stop")
+        code, out = self.go(["pause", path])
+        self.assertNotEqual(self.doc().get("control", {}).get("state"), "cancelled", out)
+        self.assertTrue(store.control_path.exists())
+
+    def test_a_request_waits_for_the_mailbox_lock(self):
+        self.in_tmp()
+        path = self.two()
+        self.run_apply(path, "done\n")
+        store = wf._control_store(types.SimpleNamespace(file=path), Path(self.env["HOME"]), self.env)
+        with store._mailbox():
+            t = threading.Thread(target=store.request, args=("cancel", ""))
+            t.start()
+            t.join(0.3)
+            self.assertTrue(t.is_alive())  # blocked while the runner folds a request in
+            self.assertFalse(store.control_path.exists())
+        t.join(5)
+        self.assertEqual(store.peek_request()["request"], "cancel")
+
+    def test_resume_verifies_a_recovered_agent_in_the_checkout_it_was_launched_in(self):
+        self.in_tmp()
+        a, _ = self.git_repo("ckA")
+        b, _ = self.git_repo("ckB")
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.env["AW_PROFILE"] = "deep"
+        self.run_apply(path, "", None, "--worktree", f"path:{a}")
+        seen = []
+        def fake(task, commit, selector, env, peers=None):
+            seen.append(selector)
+            return {"ok": True, "commit": None, "checks": [], "reasons": []}
+        with mock.patch.object(wf, "_verify_done", side_effect=fake):
+            self.resume(path, "done\n", "--worktree", f"path:{b}")
+        self.assertEqual(seen, [f"path:{a}"])
+
+    def test_a_vanished_worktree_fails_verification_even_without_checks(self):
+        res = wf._verify_done({"id": "a"}, None, f"path:{self.tmp}/gone", self.env)
+        self.assertFalse(res["ok"])
+        self.assertIn("not found", res["reasons"][0])
+
+    def test_a_timed_out_task_stops_the_run_and_a_late_reply_settles_no_other_task(self):
+        path = self.write(wf_data(wf_task("a", provider="codex", budget={"max_minutes": 1}),
+                                  wf_task("b", provider="codex")))
+        self.env["AW_PROFILE"] = "deep"
+        with mock.patch.object(wf, "_ask_completion", side_effect=[wf.AnswerTimeout(), True]):
+            code, out = self.run_apply(path, "", None, "--concurrency", "2")
+        self.assertIn("late", out)
+        doc = self.doc()
+        self.assertEqual((doc["tasks"]["a"]["status"], doc["tasks"]["b"]["status"]), ("failed", "running"))
+
+    def test_resume_keeps_the_worktree_of_a_timed_out_task_held(self):
+        self.in_tmp()
+        d, _ = self.git_repo("shared")
+        path = self.write(wf_data(wf_task("a", provider="codex", budget={"max_minutes": 1}),
+                                  wf_task("b", provider="codex")))
+        self.env["AW_PROFILE"] = "deep"
+        with mock.patch.object(wf, "_ask_completion", side_effect=wf.AnswerTimeout()):
+            self.run_apply(path, "", None, "--worktree", f"path:{d}", "--concurrency", "1")
+        self.assertEqual(len(self.launches()), 1)
+        code, out = self.resume(path, "", "--worktree", f"path:{d}", "--concurrency", "1")
+        self.assertEqual(len(self.launches()), 1, out)  # b never shares a's possibly busy checkout
+
+    def test_unrecognised_answers_never_start_a_duplicate_agent(self):
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 2})))
+        self.env["AW_PROFILE"] = "deep"
+        code, out = self.run_apply(path, "maybe\n" * 5)
+        self.assertEqual(len(self.launches()), 1, out)
+        self.assertEqual(self.doc()["tasks"]["a"]["failure"], "no valid answer")
+
+    def test_an_interrupt_right_after_the_quota_pause_leaves_no_phantom_launch(self):
+        self.in_tmp()
+        path = self.two()
+        self.cli("usage", "--quota", "codex", "--limit", "10", "--used", "10", "--apply")
+        real = wf.wfgraph.runstore.RunStore.save
+        def save(store, doc):
+            real(store, doc)
+            if doc.get("control", {}).get("state") == "paused":
+                raise KeyboardInterrupt()
+        with mock.patch.object(wf.wfgraph.runstore.RunStore, "save", save):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_apply(path, "")
+        self.assertEqual(self.doc()["tasks"]["a"], {"status": "pending", "attempts": 0})
+
     def test_exhausted_quota_pauses_the_run_before_launching(self):
         self.in_tmp()
         path = self.two()

@@ -3337,6 +3337,10 @@ def _concurrent_pairs(data: dict, launchable: set, selector: dict) -> list[tuple
     return out
 
 
+class BadAnswers(Exception):
+    """Repeated replies that were neither 'done' nor 'failed'."""
+
+
 class AnswerTimeout(Exception):
     """No completion signal arrived within the task's `budget.max_minutes`."""
 
@@ -3416,9 +3420,7 @@ def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
         word, _, rest = line.strip().lower().partition(" ")
         if word in words:  # 'done <sha>' also reports the commit the worker made
             return (rest.strip() or True) if word == "done" else False
-    print(f"{tid}: {MAX_BAD_ANSWERS} answers that were neither 'done' nor 'failed': counted as "
-          "failed")
-    return False
+    raise BadAnswers()
 
 
 def _head_of(selector: str, env: dict) -> str | None:
@@ -3525,13 +3527,16 @@ def _verify_done(task: dict, commit: str | None, selector: str, env: dict,
     commands for real, compare the reported commit with HEAD (read before and after), and read an
     auditor's findings. Prints what was checked. Returns the evidence to record: {"ok", "commit",
     "checks" (real exit codes, also when they failed), "reasons"}."""
-    if not (commit or task.get("validation") or task.get("files") or task.get("outputs")):
-        return {"ok": True, "commit": None, "checks": [], "reasons": []}
     tid = task["id"]
 
     def fail(why, head=None, checks=()):
         print(f"{tid}: not verified: {_visible(why)}")
         return {"ok": False, "commit": head, "checks": list(checks), "reasons": [why]}
+
+    if not (commit or task.get("validation") or task.get("files") or task.get("outputs")):
+        if _selector_repo(selector, env) is None:  # a vanished checkout vouches for nothing
+            return fail(f"cannot verify: worktree {selector} not found")
+        return {"ok": True, "commit": None, "checks": [], "reasons": []}
 
     cwd = _selector_repo(selector, env)
     head = git(cwd, "rev-parse", "HEAD") if cwd else None
@@ -3752,6 +3757,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     tasks = {t["id"]: t for t in data["tasks"]}
     stopped = False
     timedout: set = set()  # answered by the clock: never retried
+    tainted: list = []  # timed out: input is untagged, so a late reply could settle another task
     _read_budget_json(_verified_file(home, env, scope), "evidence log")  # refuse an unreadable log before launching
     state = (resumed or store.new(data)) if store else None
     if resumed:
@@ -3764,7 +3770,10 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     if resumed:  # an unknown launch may still be editing its checkout, however it was settled
         for tid, e in state["tasks"].items():
             lj = e.get("launch") or {}
-            if tid not in (recover or {}) and lj.get("state") in ("launching", "unknown") \
+            unstopped = e["status"] == "failed" and lj.get("state") == "launched" \
+                and str(e.get("failure") or "").startswith(("timed out", "no valid answer"))
+            if tid not in (recover or {}) and (lj.get("state") in ("launching", "unknown")
+                                               or unstopped) \
                     and lj.get("selector") and e["status"] != "completed":
                 held[spot(lj["selector"])] = tid
                 sched.held.add(tid)
@@ -3821,6 +3830,16 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             timedout.add(tid)
             held[spot(selector[tid])] = tid
             sched.held.add(tid)
+            tainted.append(tid)  # a late reply to it may still arrive and be misread
+            return False
+        except BadAnswers:
+            print(f"{tid}: {MAX_BAD_ANSWERS} answers that were neither 'done' nor 'failed': "
+                  "counted as failed and not retried; its agent may still be running, so its "
+                  "worktree stays locked (check `orca agent list`)")
+            why[tid] = "no valid answer"
+            timedout.add(tid)
+            held[spot(selector[tid])] = tid
+            sched.held.add(tid)
             return False
 
     def journal(tid: str, **fields) -> None:
@@ -3828,7 +3847,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             state["tasks"][tid].setdefault("launch", {}).update(fields)
             persist()
 
-    def verify_claim(tid: str, ok) -> bool | None:
+    def verify_claim(tid: str, ok, sel: str | None = None) -> bool | None:
         """A worker's `done` is a claim: check it (clean tree, validation, auditor findings,
         review of a high-risk task) and log the evidence. None when input ended at a review."""
         commit = ok if isinstance(ok, str) else None  # 'done <sha>' reports a commit
@@ -3841,12 +3860,12 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                         pcwd = _selector_repo(args.worktree or f"name:{worktree_name(pid)}", env)
                         if pcwd:
                             peers[pid] = (pt, pcwd)
-            evidence = _verify_done(tasks[tid], commit, selector[tid], env, peers)
+            evidence = _verify_done(tasks[tid], commit, sel or selector[tid], env, peers)
             ok = evidence["ok"]
             if not ok:
                 why[tid] = "verification failed: " + "; ".join(evidence.get("reasons") or ["a check failed"])
         if ok:  # the evidence names the commit it covers
-            evidence["commit"] = evidence.get("commit") or _head_of(selector[tid], env)
+            evidence["commit"] = evidence.get("commit") or _head_of(sel or selector[tid], env)
             commits[tid] = evidence["commit"]
         if ok and wfgraph.verify.review_required(tasks[tid]):
             head0 = evidence.get("commit")  # read before the reviewer is asked
@@ -3857,7 +3876,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 why[tid] = "cannot read the branch head to review"
                 rev = False
             else:
-                rev = _ask_review(tid, selector[tid], launches[tid]["agent"], head0, tasks[tid])
+                rev = _ask_review(tid, sel or selector[tid], launches[tid]["agent"], head0, tasks[tid])
             if rev is None:
                 if args.apply:  # the passed checks are real results: keep them
                     _log_evidence(_verified_file(home, env, scope), tid,
@@ -3867,7 +3886,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             ok = bool(rev)
             if not ok:
                 why[tid] = "the review rejected it"
-            if ok and head0 and _head_of(selector[tid], env) != head0:
+            if ok and head0 and _head_of(sel or selector[tid], env) != head0:
                 print(f"{tid}: not verified: the branch moved during the review")
                 why[tid] = "the branch moved during the review"
                 ok = False
@@ -3915,7 +3934,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 print("end of input: stopping; launched tasks are left running")
                 return True
             if ok and tid in launches:
-                ok = verify_claim(tid, ok)
+                ok = verify_claim(tid, ok, j.get("selector"))  # the checkout it was launched in
                 if ok is None:
                     return True
             now_inputs = wfgraph.runstore.fingerprints(data, base, bases)[tid]["inputs"]
@@ -3939,6 +3958,10 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 persist()
                 continue
             print(f"{tid}: {finish_task(tid, ok, retry=not unsure_t and tid in launches and tid not in timedout, inputs=j.get('inputs'))}")
+            if tainted:
+                print("a task timed out, so a late reply could be taken for another task's: "
+                      "stopping; `aw workflow resume` settles the rest")
+                return True
             if control():
                 print(f"run {control()}: the tasks not yet settled are left running")
                 return True
@@ -3998,6 +4021,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 print(f"{tid}: {reason}: pausing the run; raise the quota with `aw usage`, then "
                       "`aw workflow resume` (or cancel)")
                 sched.defer(tid)
+                persist()  # the deferred start is saved with the pause: no phantom launch
                 pause_run(reason)
                 break
             try:  # a retry (second attempt on) counts against the retry limit, keeps its role
@@ -4064,6 +4088,13 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 stopped = True
                 break
             print(f"{tid}: {finish_task(tid, ok, retry=tid not in unsure and tid not in timedout)}")
+            if tainted:  # a late reply to the timed-out task must not settle another one
+                left = [t for t in sorted(sessions) if t > tid]
+                print("a task timed out, so a late 'done' could be taken for another task's: "
+                      "stopping" + (f"; left running, not asked about: {', '.join(left)}" if left else "")
+                      + ". `aw workflow resume` settles them")
+                stopped = True
+                break
             if control():  # the tasks not yet asked about stay `running`; a resume settles them
                 left = [t for t in sorted(sessions) if t > tid]
                 if left:
@@ -4168,7 +4199,8 @@ def cmd_run(args, env: dict, home: Path) -> int:
                 lost = {tid for tid, e in stored["tasks"].items()
                         if e.get("status") == "completed"
                         and (e.get("checkpoint") or {}).get("commit")
-                        and not _commit_in(e["checkpoint"]["commit"], bases.get(tid) or Path.cwd())}
+                        and not (tid in bases
+                                 and _commit_in(e["checkpoint"]["commit"], bases[tid]))}
                 for tid in sorted(lost):
                     print(f"{_plain(tid)}: its checkpoint commit "
                           f"{stored['tasks'][tid]['checkpoint']['commit'][:12]} is not in its "
@@ -4229,7 +4261,8 @@ def cmd_control(args, env: dict, home: Path, kind: str) -> int:
                 doc = store.load()
                 if doc is None:
                     raise Refused(f"no run state for {_plain(args.file)}")
-                store.take_request(doc)
+                if args.apply:
+                    store.take_request(doc)  # a dry run must not consume a queued request
                 try:
                     changed = R.apply_control(doc, kind, reason)
                 except R.RunStoreError as exc:
