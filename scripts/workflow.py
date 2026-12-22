@@ -3377,7 +3377,7 @@ def _ask_review(tid: str, selector: str, agent: str, head: str | None) -> dict |
             return {"reviewer": reviewer, "commit": sha or None}
 
 
-def _audit_problems(task: dict, cwd: Path) -> list[str]:
+def _audit_problems(task: dict, cwd: Path, peers: dict | None = None) -> list[str]:
     """An auditor's first output is its findings file ({"findings": [...]}), its optional second a
     verifier's verdicts ({finding id: {verifier: confirmed|refuted}}). Equivalent findings are
     merged; a P0/P1 finding that no independent verifier refuted fails the task."""
@@ -3392,7 +3392,15 @@ def _audit_problems(task: dict, cwd: Path) -> list[str]:
         if not isinstance(found, list):
             raise ValueError(f"{task['outputs'][0]}: needs a \"findings\" list (empty if none)")
         verdicts = load(task["outputs"][1]) if len(task["outputs"]) > 1 else {}
-        merged = wfgraph.verify.merge_findings({"auditor": found})
+        reports = {task["id"]: found}
+        for pid, (ptask, pcwd) in sorted((peers or {}).items()):
+            try:
+                pdoc = json.loads((pcwd / ptask["outputs"][0]).read_text(encoding="utf-8"))
+            except (OSError, ValueError, IndexError, KeyError):
+                continue  # an unreadable peer report was that task's own failure
+            if isinstance(pdoc, dict) and isinstance(pdoc.get("findings"), list):
+                reports[pid] = pdoc["findings"]
+        merged = wfgraph.verify.merge_findings(reports)
     except ValueError as exc:
         return [f"audit report unusable: {exc}"]
     problems = []
@@ -3410,7 +3418,8 @@ def _audit_problems(task: dict, cwd: Path) -> list[str]:
     return problems
 
 
-def _verify_done(task: dict, commit: str | None, selector: str, env: dict) -> dict:
+def _verify_done(task: dict, commit: str | None, selector: str, env: dict,
+                 peers: dict | None = None) -> dict:
     """A worker's 'done' is a claim: check the worktree is clean, run the task's validation
     commands for real, compare the reported commit with HEAD (read before and after), and read an
     auditor's findings. Prints what was checked. Returns the evidence to record: {"ok", "commit",
@@ -3441,7 +3450,7 @@ def _verify_done(task: dict, commit: str | None, selector: str, env: dict) -> di
             print("    " + _visible(r["output"][-500:]).replace("\n", "\n    "))
     reasons = list(res["reasons"])
     if not reasons and task.get("role") == "auditor":
-        reasons += _audit_problems(task, cwd)
+        reasons += _audit_problems(task, cwd, peers)
     if not reasons:
         after = git(cwd, "status", "--porcelain", "--untracked-files=all")
         if git(cwd, "rev-parse", "HEAD") != head or after is None or after:
@@ -3459,14 +3468,27 @@ def _read_verified(home: Path, env: dict, scope: str) -> dict:
     return _read_budget_json(_verified_file(home, env, scope), "verification record")
 
 
-def _record_state(data: dict, args, env: dict, record: dict) -> tuple[list[str], list[str]]:
+def _spec_hash(task: dict) -> str:
+    """What a verification vouches for: the fields that decide how a task is checked and ordered."""
+    spec = {k: task.get(k) for k in ("validation", "risk", "files", "outputs", "role", "depends_on")}
+    return hashlib.sha256(json.dumps(spec, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def _record_state(data: dict, args, env: dict, record: dict) -> tuple[list[str], list[str], list[str]]:
     """Compare the verification record with the branches. Returns (restored, stale): a task the
     graph lists as pending with a passed record is done again (an earlier run finished it);
-    a task whose branch moved since its record is stale and its dependents must re-run. The moved task's record advances to the new commit, so the
-    same move never triggers a second re-run."""
-    restored, stale = [], []
+    a task whose branch moved since its record is stale and its dependents must re-run; a task whose spec
+    changed since its record loses it (and runs again, with its dependents). Records change in
+    memory only: the caller writes them once the run is going to launch."""
+    restored, stale, respec = [], [], []
     for t in data["tasks"]:
         rec = record.get(t["id"])
+        if rec is not None and not (isinstance(rec, dict) and rec.get("spec") == _spec_hash(t)):
+            record.pop(t["id"], None)  # edited since: the old evidence does not vouch for it
+            if t.get("status", "pending") == "done":
+                t["status"] = "pending"
+            respec.append(t["id"])
+            continue
         if not (isinstance(rec, dict) and rec.get("ok") and rec.get("commit")):
             continue  # a task with no verified commit has nothing to compare: it runs again
         head = _head_of(args.worktree or f"name:{worktree_name(t['id'])}", env)
@@ -3477,7 +3499,7 @@ def _record_state(data: dict, args, env: dict, record: dict) -> tuple[list[str],
         if head != rec["commit"]:
             stale.append(t["id"])
             rec["commit"] = head
-    return restored, stale
+    return restored, stale, respec
 
 
 def _release_slot(ctx: dict, scope: str, ledger: dict) -> dict:
@@ -3537,24 +3559,30 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
     unknown = sorted(set(args.changed) - {t["id"] for t in data["tasks"]})
     if unknown:
         raise Refused("--changed names unknown task(s): " + ", ".join(map(repr, unknown)))
-    restored, stale = _record_state(data, args, env, record)
+    restored, stale, respec = _record_state(data, args, env, record)
     for t in data["tasks"]:
         if t["id"] in restored:  # finished and verified by an earlier run
             t["status"] = "done"
     if restored:
         print("already verified at their branch's commit: " + ", ".join(sorted(restored)))
-    changed = sorted(set(args.changed) | set(stale))
-    if changed:  # an upstream commit changed: only its dependents run again
-        reset = wfgraph.Scheduler(data, 1).invalidate(changed)
+    changed = sorted(set(args.changed) | set(stale) | set(respec))
+    dirty_record = bool(respec or stale)
+    if changed:  # an upstream commit changed: its dependents run again, each changed task's own too
+        reset = set()
+        for c in changed:  # one at a time: a stale task's dependents reset even if also stale
+            reset |= set(wfgraph.Scheduler(data, 1).invalidate([c]))
+        reset |= set(respec)
         for t in data["tasks"]:
             if t["id"] in reset:
                 t["status"] = "pending"
                 record.pop(t["id"], None)
+                dirty_record = True
         if stale:
             print("branch moved since verification: " + ", ".join(stale))
-            if args.apply:  # advance the baseline so one move re-runs its dependents once
-                _write_budget_json(_verified_file(home, env, scope), record)
-        print("re-running dependents of " + ", ".join(changed) + ": " + (", ".join(reset) or "none"))
+        if respec:
+            print("task definition changed since verification: " + ", ".join(respec))
+        print("re-running dependents of " + ", ".join(changed) + ": "
+              + (", ".join(sorted(reset - set(respec))) or "none"))
     target = _workflow_target(data, args, env)  # a workflow aimed at another repo uses its budget
     ctx = _budget_ctx(args, env, home, target)
     limit = ctx["eff"]["concurrency"]
@@ -3618,6 +3646,8 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
     sched = wfgraph.Scheduler(data, args.concurrency)
     tasks = {t["id"]: t for t in data["tasks"]}
     stopped = False
+    if args.apply and dirty_record:  # preflight passed: now the refreshed baseline may persist
+        _write_budget_json(_verified_file(home, env, scope), record)
     while not stopped:
         if args.apply:  # a lowered concurrency limit applies to the next batch, not only the next task
             ctx = _budget_ctx(args, env, home, target)
@@ -3700,23 +3730,32 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
             commit = ok if isinstance(ok, str) else None  # 'done <sha>' reports a commit
             ok, evidence = bool(ok), None
             if ok:
-                evidence = _verify_done(tasks[tid], commit, selector[tid], env)
+                peers = {}
+                if tasks[tid].get("role") == "auditor":  # reports of auditors that already passed
+                    for pid, pt in tasks.items():
+                        if pid != tid and pt.get("role") == "auditor" and sched.status[pid] == "done":
+                            pcwd = _selector_repo(args.worktree or f"name:{worktree_name(pid)}", env)
+                            if pcwd:
+                                peers[pid] = (pt, pcwd)
+                evidence = _verify_done(tasks[tid], commit, selector[tid], env, peers)
                 ok = evidence["ok"]
+            if ok:  # every finished task records the commit it was verified at, to resume on
+                evidence["commit"] = evidence.get("commit") or _head_of(selector[tid], env)
             if ok and wfgraph.verify.review_required(tasks[tid]):
-                rev = _ask_review(tid, selector[tid], launches[tid]["agent"],
-                                  evidence.get("commit") or _head_of(selector[tid], env))
+                head0 = evidence.get("commit")  # read before the reviewer is asked
+                rev = _ask_review(tid, selector[tid], launches[tid]["agent"], head0)
                 if rev is None:
                     print("end of input: stopping; launched tasks are left running")
                     stopped = True
                     break
                 ok = bool(rev)
-                if ok and evidence.get("commit") and _head_of(selector[tid], env) != evidence["commit"]:
+                if ok and head0 and _head_of(selector[tid], env) != head0:
                     print(f"{tid}: not verified: the branch moved during the review")
                     ok = False
                 if ok:
                     evidence["review"] = rev
             if args.apply and evidence is not None:  # durable evidence, failed checks included
-                record[tid] = dict(evidence, ok=ok)
+                record[tid] = dict(evidence, ok=ok, spec=_spec_hash(tasks[tid]))
                 _write_budget_json(_verified_file(home, env, scope), record)
             elif args.apply:
                 record.pop(tid, None)
