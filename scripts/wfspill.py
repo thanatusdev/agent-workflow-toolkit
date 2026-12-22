@@ -1,6 +1,6 @@
-"""Output spilling for `exec` and `inspect`: presets, sanitizing, bounded excerpts, artifact
-names and line selection. Pure: no subprocess and no file access (the caller runs the command,
-writes the artifact and opens it for inspect).
+"""Output spilling for `exec` and `inspect`: presets, sanitizing, the capture decisions, bounded
+excerpts, artifact names and line selection. Pure: no subprocess and no file access (the caller
+runs the command, writes the artifact and opens it for inspect).
 
 Sanitizing strips ANSI/OSC sequences and control characters and repairs UTF-8. It does not
 redact secrets: artifacts are private files (0600 in a 0700 directory), nothing more.
@@ -22,7 +22,7 @@ INSPECT_MAX_LINES = 500
 INSPECT_DEFAULT_MATCHES, INSPECT_MAX_MATCHES = 50, 500
 INSPECT_MAX_BYTES = 64 * 1024
 INSPECT_LINE = 2000
-READ_CHUNK = 65536
+READ_CHUNK = 65536  # exec reads the child's output in pieces of this size
 
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]?")
 _CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -38,11 +38,14 @@ PRESETS = {
 }
 PRESETS["generic"] = "|".join(f"(?:{v})" for k, v in PRESETS.items()
                               if k not in ("search", "diff"))
-_SEARCH_LINENO = re.compile(r"^([^:\n]+?):\d+:")  # path:line:text; the path may hold spaces
-_SEARCH_FILE = re.compile(r"^([^\s:][^\s:]*):")  # path:text, no whitespace in the path
 _DIFF_FILE = re.compile(r"^diff --git a/(.*?) b/")
 MAX_FILES_SHOWN = 400
-MAX_PHYSICAL_LINE = 65536
+MAX_FILES_COUNTED = 1000  # search: files with their own count; the rest are summed
+MAX_PHYSICAL_LINE = 65536  # inspect reads a line in pieces of this size
+LINE_KEEP = 65536  # bytes of one output line the excerpt examines
+ROW_MAX = EXCERPT_LINE + 80  # an excerpt row never exceeds this many characters
+MAX_ROWS = HEAD + TAIL + max(DIAG_DIFF, 2 * DIAG) + 8  # nor an excerpt this many rows
+MAX_PATH, PROBE_CACHE = 1024, 4096  # search: longest path probed, probe results remembered
 _BASE_MODES = {"rg": "search", "grep": "search", "egrep": "search", "ag": "search",
                "pytest": "test", "jest": "test", "vitest": "test", "make": "build",
                "tsc": "build", "gcc": "build", "g++": "build", "clang": "build",
@@ -84,21 +87,31 @@ def sanitize(raw: bytes) -> str:
 
 
 def read_line(fh, limit: int = MAX_PHYSICAL_LINE) -> bytes:
-    """One physical line from a binary stream, at most `limit` bytes kept (memory is bounded by
-    it); the rest of a longer line is read and replaced by a marker. A line without a final
-    newline stays so."""
+    """One physical line from a binary stream (inspect), at most `limit` bytes kept; the rest
+    of a longer line is read and replaced by a marker counting the dropped bytes. A line
+    without a final newline stays so."""
     limit = max(limit, 1)
     first = fh.readline(limit)
     if not first or first.endswith(b"\n") or len(first) < limit:
         return first
-    dropped, last = 0, first
+    dropped, last = 0, b""
     while not last.endswith(b"\n"):
         last = fh.readline(MAX_PHYSICAL_LINE)
         if not last:
             break
-        dropped += len(last)
+        dropped += len(last) - last.endswith(b"\n")
     nl = b"\n" if last.endswith(b"\n") else b""
-    return first + f"…[+{dropped} bytes]".encode() + nl
+    return first + (f"…[+{dropped} bytes]".encode() if dropped else b"") + nl
+
+
+def sanitize_block(data: bytes) -> str:
+    """Whole output as clean text, line by line as sanitize does; an unterminated last line
+    stays unterminated. UTF-8 never puts a newline byte inside a character, so splitting the
+    bytes first is exact."""
+    rows = data.split(b"\n")
+    last = rows.pop()
+    text = "".join(sanitize(r) for r in rows)
+    return text + (sanitize(last)[:-1] if last else "")
 
 
 def cut(line: str, width: int, marker: str = "…[+{} chars]") -> str:
@@ -107,16 +120,6 @@ def cut(line: str, width: int, marker: str = "…[+{} chars]") -> str:
     if len(line) <= width:
         return line
     return line[:width] + marker.format(len(line) - width)
-
-
-def cut_around(line: str, rx, width: int = EXCERPT_LINE) -> str:
-    """Like cut, but a match past the cut stays visible."""
-    line = line.rstrip("\n")
-    m = rx.search(line)
-    if len(line) <= width or m is None or m.start() < width - 20:
-        return cut(line, width)
-    lo = max(0, m.start() - 20)
-    return "…" + cut(line[lo:], width - 1)
 
 
 def artifact_name(stamp: str, argv0: str, rand: str) -> str:
@@ -131,13 +134,18 @@ def bare_artifact_name(arg: str) -> str | None:
 
 
 class Excerpt:
-    """Bounded-memory digest of a stream: first lines, last lines, diagnostic lines with their
-    numbers (and a count of those not kept). Line numbers are those of the artifact file, whose
+    """Bounded-memory digest of an output byte stream: first lines, last lines, diagnostic
+    lines with their numbers (and a count of those not kept), plus per-mode summaries.
+
+    Bounds, independent of every exec option: at most LINE_KEEP bytes of a line are examined
+    (a diagnostic past them is not seen), every rendered row is at most ROW_MAX characters and
+    a render has at most MAX_ROWS rows. Line numbers are those of the artifact file, whose
     first line is a header, so output line k is shown as k + 1."""
 
-    def __init__(self, mode: str, roots: tuple = ()):
+    def __init__(self, mode: str, is_file=None):
         self.mode = mode
-        self.roots = tuple(r for r in roots if r)  # existing paths named on the command line
+        self.is_file = is_file or (lambda path: False)  # search: only real files are counted
+        self._probed: dict[str, bool] = {}
         self.unattributed = 0
         self.rx = re.compile(PRESETS[mode])
         self.diag_cap = DIAG_DIFF if mode == "diff" else DIAG
@@ -145,56 +153,110 @@ class Excerpt:
         self.tail: collections.deque = collections.deque(maxlen=TAIL)
         self.diag: list[tuple[int, str]] = []
         self.diag_total = 0
-        self.total = 0
+        self.total = 0  # complete lines seen
+        self.nbytes = 0  # raw bytes seen
+        self._cur = bytearray()  # the open line, at most LINE_KEEP bytes of it
+        self._cur_len = 0  # the open line's full length
         self.hunks = 0
         self.changed = 0
         self.changed_files: list[str] = []
         self.files: dict[str, int] = {}
         self.more_files = 0
 
-    def add(self, line: str) -> None:
+    @property
+    def nlines(self) -> int:
+        """Lines so far, counting an open (unterminated) line."""
+        return self.total + (1 if self._cur_len else 0)
+
+    def over(self, max_lines: int, max_bytes: int) -> bool:
+        """True once the output no longer fits inline. Monotonic: it never turns false."""
+        return self.nbytes > max_bytes or self.nlines > max_lines
+
+    def feed(self, chunk: bytes) -> None:
+        self.nbytes += len(chunk)
+        start = 0
+        while start < len(chunk):
+            i = chunk.find(b"\n", start)
+            end = len(chunk) if i < 0 else i + 1
+            self._cur_len += end - start
+            room = LINE_KEEP - len(self._cur)
+            if room > 0:
+                self._cur += chunk[start:min(end, start + room)]
+            if i < 0:
+                break
+            self._close(terminated=True)
+            start = end
+
+    def finish(self) -> None:
+        """End of stream: an unterminated last line counts as a line."""
+        if self._cur_len:
+            self._close(terminated=False)
+
+    def _close(self, terminated: bool) -> None:
+        raw_len = self._cur_len - terminated
+        truncated = len(self._cur) < self._cur_len
+        text = sanitize(bytes(self._cur))[:-1]
+        self._cur, self._cur_len = bytearray(), 0
+        self.add(text, raw_len, truncated)
+
+    def _show(self, text: str, raw_len: int, truncated: bool, m) -> str:
+        """The row text: cut at EXCERPT_LINE, around a match that lies past the cut."""
+        if len(text) <= EXCERPT_LINE and not truncated:
+            return text
+        lo = m.start() - 20 if m is not None and m.start() >= EXCERPT_LINE - 20 else 0
+        return ("…" if lo else "") + text[lo:lo + EXCERPT_LINE] + f"…[line is {raw_len} bytes]"
+
+    def add(self, text: str, raw_len: int | None = None, truncated: bool = False) -> None:
+        """One complete output line, sanitized, without its newline."""
         self.total += 1
         n = self.total + 1
-        text = cut_around(line, self.rx)  # a diagnostic past the cut stays visible
+        m = self.rx.search(text)
+        row = self._show(text, len(text.encode("utf-8")) if raw_len is None else raw_len,
+                         truncated, m)
         if len(self.head) < HEAD:
-            self.head.append((n, text))
+            self.head.append((n, row))
         else:
-            self.tail.append((n, text))
-            if self.rx.search(line):
+            self.tail.append((n, row))
+            if m is not None:
                 self.diag_total += 1
                 if len(self.diag) < self.diag_cap:
-                    self.diag.append((n, cut_around(line, self.rx)))
-        if self.mode == "diff" and line.startswith("@@"):
+                    self.diag.append((n, row))
+        if self.mode == "diff" and text.startswith("@@"):
             self.hunks += 1
-        elif self.mode == "diff" and line.startswith("diff --git"):
+        elif self.mode == "diff" and text.startswith("diff --git"):
             self.changed += 1
             if len(self.changed_files) < MAX_FILES_SHOWN:
-                m = _DIFF_FILE.match(line)
-                self.changed_files.append(cut(m.group(1) if m else line, EXCERPT_LINE))
+                fm = _DIFF_FILE.match(text)
+                self.changed_files.append(cut(fm.group(1) if fm else text, EXCERPT_LINE))
         elif self.mode == "search":
-            name = self._search_file(line)
+            name = self._search_file(text)
             if name is None:
                 self.unattributed += 1
-            elif name in self.files or len(self.files) < 1000:
+            elif name in self.files or len(self.files) < MAX_FILES_COUNTED:
                 self.files[name] = self.files.get(name, 0) + 1
             else:
                 self.more_files += 1
 
-    def _search_file(self, line: str) -> str | None:
-        for r in self.roots:
-            base = r.rstrip("/") or "/"
-            if line.startswith(r + ":"):
-                return r
-            if line.startswith(base.rstrip("/") + "/"):
-                end = line.find(":", len(base))
-                if end > 0:
-                    return line[:end]
-        m = _SEARCH_LINENO.match(line) or _SEARCH_FILE.match(line)
-        return m.group(1) if m else None
+    def _search_file(self, text: str) -> str | None:
+        """The file a match line names (`path:text` or `path:line:text`), or None. A search
+        over one file prints bare lines, which can start with `word:` too, so the prefix
+        counts only if it names an existing file."""
+        i = text.find(":")
+        return text[:i] if i > 0 and self._probe(text[:i]) else None
+
+    def _probe(self, path: str) -> bool:
+        if len(path) > MAX_PATH:
+            return False
+        hit = self._probed.get(path)
+        if hit is None:
+            hit = bool(self.is_file(path))
+            if len(self._probed) < PROBE_CACHE:
+                self._probed[path] = hit
+        return hit
 
     def render(self, artifact_id: str | None) -> list[str]:
         out = [f"{n}: {t}" for n, t in self.head]
-        tail = [(n, t) for n, t in self.tail]
+        tail = list(self.tail)
         shown_tail = {n for n, _ in tail}
         omitted = self.total - len(self.head) - len(tail)
         if omitted > 0:
@@ -211,12 +273,12 @@ class Excerpt:
         elif diag or self.files or self.unattributed:
             out.append(f"--- {self.mode} summary ---")
         if self.mode == "search":
-            for name, c in sorted(self.files.items(), key=lambda kv: (-kv[1], kv[0]))[:DIAG]:
-                out.append(f"{c:6d} {name}")
-            if len(self.files) > DIAG or self.more_files:
-                out.append(f"… {len(self.files) - DIAG if len(self.files) > DIAG else 0}"
-                           f"{' + ' + str(self.more_files) if self.more_files else ''}"
-                           " more files not shown")
+            ranked = sorted(self.files.items(), key=lambda kv: (-kv[1], kv[0]))
+            out += [f"{c:6d} {name}" for name, c in ranked[:DIAG]]
+            rest = sum(c for _, c in ranked[DIAG:]) + self.more_files
+            if rest:
+                out.append(f"{rest:6d} lines in {max(len(ranked) - DIAG, 0)}"
+                           f"{'+' if self.more_files else ''} more files not shown")
             if self.unattributed:
                 out.append(f"{self.unattributed:6d} lines not attributed to a file")
         out += [f"{n}: {t}" for n, t in diag]
@@ -227,7 +289,46 @@ class Excerpt:
         if tail and (diag or omitted > 0):
             out.append("--- tail ---")
         out += [f"{n}: {t}" for n, t in tail]
-        return out
+        return [r if len(r) <= ROW_MAX else r[:ROW_MAX - 1] + "…" for r in out]
+
+
+class Capture:
+    """The exec capture decisions, over raw output bytes and free of I/O.
+
+    Three independent bounds: the inline threshold (max_lines, max_bytes) decides between
+    printing the output and spilling it; the artifact cap bounds the payload saved, which is
+    always exactly the first min(output, cap) bytes, cut mid-line if need be; the excerpt has
+    its own fixed bounds (Excerpt)."""
+
+    def __init__(self, max_lines: int, max_bytes: int, artifact_cap: int, excerpt: Excerpt):
+        self.max_lines, self.max_bytes, self.cap = max_lines, max_bytes, artifact_cap
+        self.excerpt = excerpt
+        self.inline: bytearray | None = bytearray()  # None once spilled
+        self.saved = 0
+        self.capped = False
+
+    @property
+    def spilled(self) -> bool:
+        return self.inline is None
+
+    def feed(self, chunk: bytes) -> bytes:
+        """The bytes to append to the artifact for this chunk: nothing while the output still
+        fits inline, the whole buffered output on the chunk that crosses the threshold, then
+        each chunk, all cut at the artifact cap."""
+        self.excerpt.feed(chunk)
+        if self.inline is not None:
+            self.inline += chunk
+            if not self.excerpt.over(self.max_lines, self.max_bytes):
+                return b""
+            chunk, self.inline = bytes(self.inline), None
+        room = max(self.cap - self.saved, 0)
+        part = chunk[:room]
+        self.capped = self.capped or len(chunk) > room
+        self.saved += len(part)
+        return part
+
+    def finish(self) -> None:
+        self.excerpt.finish()
 
 
 def parse_span(spec: str) -> tuple[int, int | None]:

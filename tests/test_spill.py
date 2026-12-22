@@ -43,6 +43,16 @@ class SpillBase(unittest.TestCase):
     def logs(self):
         return sorted(self.art.glob("*.log")) if self.art.is_dir() else []
 
+    def in_dir(self, *files):
+        """chdir into a fresh directory holding the named (empty) files."""
+        d = Path(tempfile.mkdtemp(dir=self.tmp))
+        for f in files:
+            (d / f).write_text("")
+        cwd = os.getcwd()
+        os.chdir(d)
+        self.addCleanup(os.chdir, cwd)
+        return d
+
 
 class SmallOutput(SpillBase):
     def test_verbatim_no_artifact(self):
@@ -121,6 +131,7 @@ class Oversized(SpillBase):
         self.assertEqual(wfspill.detect_mode(["git", "diff"]), "diff")
 
     def test_search_counts(self):
+        self.in_dir("a.py", "b.py")
         out, _ = self.check(0, mode="search", body="for i in range(2000):\n"
                             "    print('a.py:%d:x' % i if i % 2 else 'b.py:%d:x' % i)\n")
         self.assertRegex(out, r"1000 a\.py")
@@ -314,6 +325,7 @@ class ReviewRegressions(SpillBase):
         self.assertIn("error: missed", out)
 
     def test_plain_search_counts(self):
+        self.in_dir("a.txt", "b.txt")
         body = "for i in range(300): print('a.txt:match'); print('b.txt:match')\n"
         _, out = self.exec(body, mode="search")
         self.assertRegex(out, r"300 a\.txt")
@@ -444,6 +456,214 @@ class SecondReview(SpillBase):
                     "for i in range(500): print(i)")
         (log,) = self.logs()
         self.assertEqual(self.run_aw("inspect", log.stem, "--lines", "1:2")[0], 0)
+
+
+def rows_of(out):
+    """The excerpt rows of exec output: everything before the final `[aw exec] exit` line."""
+    rows = out.splitlines()
+    return rows[:-1] if rows and rows[-1].startswith("[aw exec] exit") else rows
+
+
+class ThirdReview(SpillBase):
+    def test_unprefixed_search_lines_are_not_attributed_and_stay_bounded(self):
+        # a search over one file prints bare lines: `word:` prefixes are not file names, and a
+        # huge line must not become a huge "file name" row
+        body = ("for i in range(300): print('key%d:12:value' % i)\n"
+                "print('y' * 800000 + ':1:x')\nprint('z:1:' + 'w' * 800000)\n")
+        code, out = self.exec(body + "raise SystemExit(4)", mode="search")
+        self.assertEqual(code, 4)
+        self.assertIn("302 lines not attributed to a file", out)
+        self.assertNotRegex(out, r"^\s+\d+ key", )
+        rows = rows_of(out)
+        self.assertLessEqual(len(rows), wfspill.MAX_ROWS)
+        self.assertTrue(all(len(r) <= wfspill.ROW_MAX for r in rows), max(map(len, rows)))
+        self.assertLess(len(out.encode()), wfspill.MAX_ROWS * wfspill.ROW_MAX)
+
+    def test_first_row_longer_than_the_cap_saves_the_cap(self):
+        code, out = self.exec("print('x' * 20000)\nraise SystemExit(6)", "--max-bytes", "100",
+                              "--artifact-cap", "10000")
+        self.assertEqual(code, 6)
+        (log,) = self.logs()
+        rows = log.read_text().splitlines()
+        self.assertEqual(rows[1], "x" * 10000)
+        self.assertIn("ARTIFACT CAPPED at 10000 of 20001 bytes", rows[-1])
+        self.assertEqual(len(rows), 3)
+
+    def test_artifact_cap_does_not_touch_inline_output(self):
+        code, out = self.exec("print('a' * 50)\nprint('b' * 50)", "--artifact-cap", "10")
+        self.assertEqual((code, out), (0, "a" * 50 + "\n" + "b" * 50 + "\n"))
+        self.assertEqual(self.logs(), [])
+
+    def test_exact_length_unterminated_line_has_no_marker(self):
+        self.assertEqual(wfspill.read_line(io.BytesIO(b"abc"), 3), b"abc")
+        self.assertEqual(wfspill.read_line(io.BytesIO(b"abc\n"), 3), b"abc\n")
+        self.assertEqual(wfspill.read_line(io.BytesIO(b"abcde\n"), 3), b"abc\xe2\x80\xa6[+2 bytes]\n")
+        self.exec("import sys;sys.stdout.write('x' * 100)", "--max-bytes", "10",
+                  "--artifact-cap", "100")
+        (log,) = self.logs()
+        text = log.read_text()
+        self.assertEqual(text.splitlines()[1], "x" * 100)
+        self.assertNotIn("CAPPED", text)
+        self.assertNotIn("…", text)
+        self.art.joinpath("n-1.log").write_text("abc")
+        self.assertEqual(self.run_aw("inspect", "n-1")[1], "1: abc\n")
+
+    @unittest.skipIf(os.name != "posix", "POSIX signals")
+    def test_interrupt_mid_line_keeps_the_bytes_read(self):
+        import signal
+        import threading
+        import time
+        ready = self.tmp / "ready"
+        body = ("import signal,sys,time\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                "sys.stdout.write('AAAA');sys.stdout.flush()\n"
+                f"open({str(ready)!r},'w').close()\ntime.sleep(0.6)\n"
+                "print('BBBB')\nfor i in range(300): print(i)\nsys.exit(5)")
+
+        def poke():
+            for _ in range(600):
+                if ready.exists():
+                    time.sleep(0.2)
+                    os.kill(os.getpid(), signal.SIGINT)
+                    return
+                time.sleep(0.02)
+        t = threading.Thread(target=poke, daemon=True)
+        t.start()
+        code, out = self.exec(body)
+        t.join()
+        self.assertEqual(code, 5)
+        self.assertIn("exit 5 (interrupted)", out)
+        (log,) = self.logs()
+        self.assertEqual(log.read_text().splitlines()[1:3], ["AAAABBBB", "0"])
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+
+    def test_huge_numeric_limits_keep_the_child_code(self):
+        huge = str(10 ** 30)
+        code, out = self.exec("print('a')\nraise SystemExit(7)", "--max-lines", huge,
+                              "--max-bytes", huge, "--artifact-cap", huge)
+        self.assertEqual((code, out), (7, "a\n"))
+        code, out = self.exec("for i in range(100): print(i)\nraise SystemExit(7)",
+                              "--max-lines", "5", "--artifact-cap", huge)
+        self.assertEqual(code, 7)
+        (log,) = self.logs()
+        self.assertEqual(log.read_text().splitlines()[1:101], [str(i) for i in range(100)])
+
+    @unittest.skipIf(os.name != "posix", "POSIX argv bytes")
+    def test_undecodable_argv_keeps_the_child_code(self):
+        odd = os.fsdecode(b"\xffodd")
+        code, out = self.run_aw("exec", "--max-lines", "2", "--", PY, "-c",
+                                "import sys\nfor i in range(5): print(i)\nsys.exit(7)", odd)
+        self.assertEqual(code, 7)
+        (log,) = self.logs()
+        self.assertIn("\\udcffodd", log.read_text().splitlines()[0])
+        code, out = self.run_aw("exec", "--", os.fsdecode(b"aw-no-such-\xff"))
+        self.assertEqual(code, 127)
+
+    def test_relative_state_dir_prints_an_absolute_path(self):
+        d = self.in_dir()
+        self.env["AGENT_WORKFLOW_STATE_DIR"] = "rel-state"
+        _, out = self.exec("for i in range(500): print(i)")
+        path = Path(re.search(r"full output: (\S+)", out).group(1))
+        self.assertTrue(path.is_absolute())
+        self.assertEqual(path.parent, d.resolve() / "rel-state" / "artifacts")
+        self.assertTrue(path.is_file())
+
+    def test_internal_error_keeps_the_child_code(self):
+        with mock.patch.object(wfspill.Excerpt, "feed", side_effect=RuntimeError("boom")):
+            code, out = self.exec("for i in range(500): print(i)\nraise SystemExit(9)")
+        self.assertEqual(code, 9)
+        self.assertIn("NOT saved (internal error: RuntimeError('boom'))", out)
+        self.assertEqual(self.logs(), [])
+        self.assertEqual(list(self.art.glob(".*")) if self.art.is_dir() else [], [])
+
+
+class Invariants(SpillBase):
+    """Property-style checks over random outputs, chunkings and limits."""
+
+    @staticmethod
+    def random_output(rnd):
+        parts = []
+        for _ in range(rnd.randrange(0, 60)):
+            kind = rnd.random()
+            if kind < 0.05:
+                parts.append(b"x" * rnd.randrange(1, 200000))  # a long run, maybe mid-line
+            elif kind < 0.15:
+                parts.append(b"\n" * rnd.randrange(1, 300))
+            else:
+                word = rnd.choice([b"ok", b"error: bad", b"FAIL: t", b"diff --git a/f b/f",
+                                   b"@@ -1 +1 @@", b"src/a.c:3: x", b"k:1:v"])
+                parts.append(word * rnd.randrange(1, 50) + b"\n")
+        if rnd.random() < 0.5 and parts:
+            parts[-1] = parts[-1].rstrip(b"\n") or b"tail"
+        return b"".join(parts)
+
+    @staticmethod
+    def chunks(rnd, data):
+        i = 0
+        while i < len(data):
+            n = rnd.choice([1, 7, 4096, 65536, 200000])
+            yield data[i:i + n]
+            i += n
+
+    def test_capture_and_excerpt(self):
+        rnd = __import__("random").Random(56)
+        for trial in range(300):
+            data = self.random_output(rnd)
+            max_lines = rnd.choice([1, 5, 200, 10 ** 30])
+            max_bytes = rnd.choice([1, 100, 16384, 10 ** 30])
+            cap_bytes = rnd.choice([1, 10, 1000, 100000, 10 ** 30])
+            mode = rnd.choice(wfspill.MODES[1:])
+            ex = wfspill.Excerpt(mode, is_file=lambda p: rnd.random() < 0.5)
+            cap = wfspill.Capture(max_lines, max_bytes, cap_bytes, ex)
+            payload = b"".join(cap.feed(c) for c in self.chunks(rnd, data))
+            cap.finish()
+            lines = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+            ctx = (trial, len(data), max_lines, max_bytes, cap_bytes, mode)
+            self.assertEqual((ex.nbytes, ex.nlines, ex.total), (len(data), lines, lines), ctx)
+            fits = len(data) <= max_bytes and lines <= max_lines
+            self.assertEqual(cap.spilled, not fits, ctx)
+            if fits:  # inline output is the output, untouched by the artifact cap
+                self.assertEqual(bytes(cap.inline), data, ctx)
+                self.assertEqual(wfspill.sanitize_block(bytes(cap.inline)), data.decode(), ctx)
+                self.assertEqual(payload, b"", ctx)
+            else:  # the payload saved is exactly the first min(output, cap) bytes
+                self.assertEqual(payload, data[:cap_bytes], ctx)
+                self.assertEqual((cap.saved, cap.capped), (min(len(data), cap_bytes),
+                                                           len(data) > cap_bytes), ctx)
+            for aid in (None, "T-x-abc123"):
+                rows = ex.render(aid)
+                self.assertLessEqual(len(rows), wfspill.MAX_ROWS, ctx)
+                self.assertTrue(all(len(r) <= wfspill.ROW_MAX for r in rows), ctx)
+
+    def test_adversarial_excerpts_stay_bounded(self):
+        long = "p" * 5000
+        cases = {
+            "search": [f"{long}{i}:1:x" for i in range(3000)] + ["rg: " + long] * 100,
+            "diff": [f"diff --git a/{long}{i} b/x" for i in range(1000)],
+            "build": [f"{long} error: {long}" for i in range(1000)],
+            "generic": ["FAIL " + long] * 1000,
+        }
+        for mode, lines in cases.items():
+            ex = wfspill.Excerpt(mode, is_file=lambda p: True)
+            for ln in lines:
+                ex.feed(ln.encode() + b"\n")
+            rows = ex.render("T-x-abc123")
+            self.assertLessEqual(len(rows), wfspill.MAX_ROWS, mode)
+            self.assertTrue(all(len(r) <= wfspill.ROW_MAX for r in rows), mode)
+
+    def test_exit_code_is_always_the_childs(self):
+        scripts = {"inline": "print('a')", "spilled": "for i in range(500): print(i)",
+                   "unterminated": "import sys;sys.stdout.write('q' * 30000)"}
+        variants = {"plain": (), "capped": ("--artifact-cap", "10"),
+                    "tiny": ("--max-lines", "1", "--max-bytes", "1")}
+        for rc in (0, 1, 2, 3, 125, 127):
+            for sname, script in scripts.items():
+                for vname, opts in variants.items():
+                    code, _ = self.exec(f"{script}\nraise SystemExit({rc})", *opts)
+                    self.assertEqual(code, rc, (rc, sname, vname))
+        self.state.mkdir(exist_ok=True)
+        shutil.rmtree(self.art, ignore_errors=True)
+        self.art.write_text("x")  # capture failure
+        self.assertEqual(self.exec("for i in range(500): print(i)\nraise SystemExit(3)")[0], 3)
 
 
 class Pure(unittest.TestCase):

@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -2122,9 +2123,28 @@ def _open_spool(adir: Path, name: str):
     return os.open(tmp, flags, 0o600), tmp
 
 
+def _printable(text: str) -> str:
+    """Text that always prints: undecodable argv or path bytes (surrogates) are escaped."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        n = os.write(fd, view)
+        if n <= 0:
+            raise OSError(errno.EIO, "short write")
+        view = view[n:]
+
+
 def cmd_exec(args, env: dict, home: Path) -> int:
     """Run a command with its argv untouched; print small output verbatim, else an excerpt and
-    the path of the full output. Returns the child's exit code (125: exec's own refusal)."""
+    the path of the full output. Returns the child's exit code (125: exec's own refusal).
+
+    The child's raw output bytes go through wfspill.Capture, which decides inline vs spilled
+    and what the artifact gets; this function only does the I/O. Anything that can fail on odd
+    input (argv, cwd, paths) is prepared before the launch: after it, nothing may replace the
+    child's exit code."""
     argv = list(args.command)
     try:
         if not argv:
@@ -2136,33 +2156,38 @@ def cmd_exec(args, env: dict, home: Path) -> int:
         print(f"Refused: {exc}")
         return EXEC_REFUSED
     mode = wfspill.detect_mode(argv) if args.mode == "auto" else args.mode
-    try:
-        proc = subprocess.Popen(argv, shell=False, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    except FileNotFoundError:
-        hint = "; split the words: aw exec -- " + argv[0] if " " in argv[0] else ""
-        print(f"[aw exec] command not found: {argv[0]!r}{hint}")
-        return 127
-    except PermissionError:
-        print(f"[aw exec] permission denied: {argv[0]!r}")
-        return 126
-    except OSError as exc:
-        print(f"[aw exec] cannot run {argv[0]!r}: {exc}")
-        return 126
     started = dt.datetime.now(dt.timezone.utc)
     name = wfspill.artifact_name(started.strftime("%Y%m%dT%H%M%SZ"), argv[0],
                                  os.urandom(3).hex())
-    adir = _artifacts_dir(home, env)
-    exc_excerpt = wfspill.Excerpt(mode, tuple(a for a in argv[1:] if not a.startswith("-")
-                                              and os.path.exists(a)))
-    buf: list[str] | None = []
-    buf_bytes = total_bytes = written = 0
-    fd, tmp, capped, failure = None, None, False, None
+    adir = Path(os.path.abspath(_artifacts_dir(home, env)))
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = "?"
+    header = wfspill.sanitize(_printable(
+        f"[aw exec] {shlex.join(argv)}; cwd {cwd}; started "
+        f"{started.strftime('%Y-%m-%dT%H:%M:%SZ')}").replace("\n", "\\n").encode("utf-8"))
+    shown = _printable(repr(argv[0]))
+    try:
+        proc = subprocess.Popen(argv, shell=False, stdin=subprocess.DEVNULL, bufsize=0,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except FileNotFoundError:
+        hint = "; split the words: aw exec -- " + _printable(argv[0]) if " " in argv[0] else ""
+        print(f"[aw exec] command not found: {shown}{hint}")
+        return 127
+    except PermissionError:
+        print(f"[aw exec] permission denied: {shown}")
+        return 126
+    except (OSError, ValueError) as exc:
+        print(f"[aw exec] cannot run {shown}: {_printable(str(exc))}")
+        return 126
+    cap = wfspill.Capture(args.max_lines, args.max_bytes, args.artifact_cap,
+                          wfspill.Excerpt(mode, is_file=os.path.isfile))
+    fd, tmp, failure, last, interrupts = None, None, None, b"", 0
 
     def fail(reason):
-        nonlocal fd, tmp, failure, buf
+        nonlocal fd, tmp, failure
         failure = failure or str(reason)
-        buf = None
         if fd is not None:
             with contextlib.suppress(OSError):
                 os.close(fd)
@@ -2172,106 +2197,90 @@ def cmd_exec(args, env: dict, home: Path) -> int:
                 tmp.unlink()
             tmp = None
 
-    def write_all(data: bytes) -> None:
-        view = memoryview(data)
-        while view:
-            n = os.write(fd, view)
-            if n <= 0:
-                raise OSError(errno.EIO, "short write")
-            view = view[n:]
-
-    def write(text: str) -> None:
-        nonlocal written, capped
-        if fd is None or capped:
-            return
-        data = (text if text.endswith("\n") else text + "\n").encode("utf-8")
-        if written + len(data) > args.artifact_cap:
-            capped = True
-            return
-        try:
-            write_all(data)
-            written += len(data)
-        except OSError as exc:
-            fail(exc)
-
-    header = wfspill.sanitize((f"[aw exec] {shlex.join(argv)}; cwd {os.getcwd()}; started "
-                               f"{started.strftime('%Y-%m-%dT%H:%M:%SZ')}").replace(
-                                   "\n", "\\n").encode("utf-8"))  # exactly one line
-    n_lines = 0
-    interrupted = False
-    done = False
-    while not done:
-        try:
-            for raw in iter(lambda: wfspill.read_line(proc.stdout, args.artifact_cap), b""):
-                line = wfspill.sanitize(raw)
-                if not raw.endswith(b"\n"):  # an unterminated last line stays so, inline
-                    line = line[:-1]
-                n_lines += 1
-                total_bytes += len(line.encode("utf-8"))
-                exc_excerpt.add(line)
-                if buf is not None:
-                    buf.append(line)
-                    buf_bytes += len(line.encode("utf-8"))
-                    if n_lines > args.max_lines or buf_bytes > args.max_bytes:
-                        try:
-                            fd, tmp = _open_spool(adir, name)
-                            write_all(header.encode("utf-8"))
-                        except OSError as exc:
-                            fail(exc)
-                        else:
-                            for b in buf:
-                                write(b)
-                            buf = None
-                else:
-                    write(line)
-            done = True
-        except KeyboardInterrupt:  # keep draining so the child cannot block on a full pipe
-            if interrupted:
-                proc.terminate()  # a second interrupt asks the child to stop
-            interrupted = True
-    while True:
-        try:
-            code = proc.wait()
-            break
-        except KeyboardInterrupt:  # the child decides the exit code, not the wrapper
-            if interrupted:
+    def on_sigint(signum, frame):  # never raises, so a read in progress keeps its bytes
+        nonlocal interrupts
+        interrupts += 1
+        if interrupts > 1:  # a second interrupt asks the child to stop
+            with contextlib.suppress(OSError):
                 proc.terminate()
-            interrupted = True
-    if proc.stdout:
+
+    try:
+        old_sigint = signal.signal(signal.SIGINT, on_sigint)
+        hooked = True
+    except ValueError:  # not the main thread, which alone receives signals
+        hooked = False
+    try:
+        out = proc.stdout.fileno()
+        try:
+            while True:
+                chunk = os.read(out, wfspill.READ_CHUNK)
+                if not chunk:
+                    break
+                data = cap.feed(chunk)
+                if cap.spilled and fd is None and failure is None:
+                    try:
+                        fd, tmp = _open_spool(adir, name)
+                        _write_all(fd, header.encode("utf-8"))
+                    except OSError as exc:
+                        fail(exc)
+                if data and fd is not None:
+                    try:
+                        _write_all(fd, data)
+                        last = data[-1:]
+                    except OSError as exc:
+                        fail(exc)
+            cap.finish()
+        except Exception as exc:  # a wrapper bug: report it, keep draining, keep the code
+            fail(f"internal error: {exc!r}")
+            with contextlib.suppress(OSError):
+                while os.read(out, wfspill.READ_CHUNK):
+                    pass
+        code = proc.wait()
+    finally:
+        if hooked:
+            signal.signal(signal.SIGINT, signal.SIG_DFL if old_sigint is None else old_sigint)
         proc.stdout.close()
     note = ""
     if code < 0:
         note = f" (killed by signal {-code})"
         code = 128 + (-code)
-    elif interrupted:
+    elif interrupts:
         note = " (interrupted)"
-    if buf is not None:  # small: nothing was spooled, nothing is saved
-        sys.stdout.write("".join(buf))
-        if note:
+    try:
+        if not cap.spilled and failure is None:  # small: nothing was spooled, nothing is saved
+            text = wfspill.sanitize_block(bytes(cap.inline))
+            sys.stdout.write(text)
+            if note:
+                print(("" if text.endswith("\n") or not text else "\n")
+                      + f"[aw exec] exit {code}{note}")
+            return code
+        total = cap.excerpt.nbytes
+        cap_note = f"; ARTIFACT CAPPED at {cap.saved} of {total} bytes" if cap.capped else ""
+        trailer = f"[aw exec] exit {code}; {cap.excerpt.nlines} lines, {total} bytes{cap_note}\n"
+        path = None
+        if fd is not None:
+            try:  # an unterminated payload gets a newline so the trailer is its own line
+                _write_all(fd, (b"\n" if last != b"\n" else b"") + trailer.encode("utf-8"))
+                os.fsync(fd)
+                os.close(fd)
+                fd = None
+                path = adir / f"{name}.log"
+                os.replace(tmp, path)
+                tmp = None
+            except OSError as exc:
+                fail(exc)
+                path = None
+        print("\n".join(cap.excerpt.render(name if path else None)))
+        if path is None:
+            print(f"[aw exec] WARNING: full output was NOT saved ({_printable(failure)}); "
+                  "excerpt only")
             print(f"[aw exec] exit {code}{note}")
-        return code
-    trailer = f"[aw exec] exit {code}; {n_lines} lines, {total_bytes} bytes"
-    cap_note = f"; ARTIFACT CAPPED at {written} of {total_bytes} bytes" if capped else ""
-    path = None
-    if fd is not None:
-        try:
-            write_all((trailer + cap_note + "\n").encode("utf-8"))
-            os.fsync(fd)
-            os.close(fd)
-            fd = None
-            path = adir / f"{name}.log"
-            os.replace(tmp, path)
-            tmp = None
-        except OSError as exc:
-            fail(exc)
-            path = None
-    out = exc_excerpt.render(name if path else None)
-    print("\n".join(out))
-    if path is None:
-        print(f"[aw exec] WARNING: full output was NOT saved ({failure}); excerpt only")
+        else:
+            print(f"[aw exec] exit {code}{note}; full output: {_printable(str(path))}{cap_note}")
+    except Exception as exc:  # the same rule: the report may fail, the exit code may not
+        fail(exc)
+        print(f"[aw exec] internal error while reporting: {_printable(repr(exc))}")
         print(f"[aw exec] exit {code}{note}")
-    else:
-        print(f"[aw exec] exit {code}{note}; full output: {path}{cap_note}")
     return code
 
 
