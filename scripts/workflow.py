@@ -35,6 +35,7 @@ _dwb = sys.dont_write_bytecode
 sys.dont_write_bytecode = True  # importing the package must not write __pycache__ beside it
 try:
     import wfbudget  # noqa: E402
+    import wfcontext  # noqa: E402
     import wfreport  # noqa: E402
     import wfspill  # noqa: E402
     import wfgraph  # noqa: E402
@@ -1666,16 +1667,17 @@ def cmd_prompt(args, env: dict, home: Path) -> int:
 
 START_PROMPT = """Task {id}: {request}
 Use the task-sizing skill to choose the lane before changing code; a Normal or Risky task uses the task ID {id}. Without that skill, follow docs/agent/MULTI_AGENT.md if the repo has it.
-Follow AGENTS.md. You are on branch {branch}. Don't push or merge."""
+Follow AGENTS.md. You are on branch {branch}. Don't push or merge. Use this session for this task only: start a fresh one for unrelated work, and pass state between workers through the task record or handoff, not shared chat."""
 
 ISSUE_START_PROMPT = """Task: GitHub issue #{n}. Before anything else, read it with `gh issue view {n} --comments`: the body, its sub-issues and blockers, and the latest `## Handoff` comment.{request}
 Use the task-sizing skill to choose the lane before changing code; the issue is the task record. Without that skill, follow docs/agents/issue-tracker.md.
-Follow AGENTS.md. You are on branch {branch}. Don't push or merge, and show me any issue edit or comment before you post it unless I asked for it."""
+Follow AGENTS.md. You are on branch {branch}. Don't push or merge, and show me any issue edit or comment before you post it unless I asked for it. Use this session for this task only: start a fresh one for unrelated work, and pass state between workers through the task record or handoff, not shared chat."""
 
 GRILL_NOTE = """
 Before sizing or changing code, grill me until we agree on what to build: use the grilling skill if you have it; otherwise interview me in rounds, numbering each question and giving your recommended answer, and wait for my answers before the next round. Then record the decisions in the task record (objective, scope, acceptance criteria; anything still open under Notes): TASK.md, or the issue body for a GitHub task, or chat if the task turns out small."""
 
-SWITCH_NOTE = "\nUse the task-handoff skill (Taking over) if you have it."
+SWITCH_NOTE = ("\nUse the task-handoff skill (Taking over) if you have it."
+               " Use this session for this task only: start a fresh one for unrelated work, and pass state between workers through the task record or handoff, not shared chat.")
 REVIEW_NOTE = ("\n<base> is the Base recorded in TASK.md or the latest handoff; otherwise use "
                "`git merge-base HEAD <the branch it started from>`.")
 
@@ -1789,13 +1791,15 @@ def effort_status(r: dict) -> str:
 ROUTING_MAX_BYTES = 64 * 1024
 
 
-def routing_config_paths(top: Path | None, home: Path, env: dict) -> list[Path]:
-    """routing.json files, lowest precedence first: global, then the project's (if any)."""
+def routing_config_paths(top: Path | None, home: Path, env: dict,
+                         name: str = "routing.json") -> list[Path]:
+    """routing.json (or another config `name`) files, lowest precedence first: global, then the
+    project's (if any)."""
     base = Path(env["XDG_CONFIG_HOME"]).expanduser() if env.get("XDG_CONFIG_HOME") \
         else home / ".config"
-    paths = [base / "agent-workflow" / "routing.json"]
+    paths = [base / "agent-workflow" / name]
     if top is not None:
-        paths.append(top / ".agent-workflow" / "routing.json")
+        paths.append(top / ".agent-workflow" / name)
     return paths
 
 
@@ -2001,6 +2005,414 @@ def cmd_profiles(args, env: dict, home: Path) -> int:
     bdir = write_with_backup([change], home, env, f"profiles --use {args.use}")
     print(f"backup: {bdir.name} (undo with: restore {bdir.name} --apply)")
     return OK
+
+
+# --------------------------------------------------------------------------- context policy
+# Thresholds and the strategy selector. The resolver is the hook's own (hooks/context_guard.py,
+# loaded from its file, so the two cannot drift); the selector is scripts/wfcontext.py (pure).
+CONTEXT_SESSION = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+GIT_SIGNAL_TIMEOUT = 10
+
+
+@contextlib.contextmanager
+def _no_bytecode():
+    old = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        yield
+    finally:
+        sys.dont_write_bytecode = old
+
+
+def _guard():
+    """hooks/context_guard.py as a module (the installed hook is a copy of that one file)."""
+    import importlib.util
+    path = HOOKS_DIR / GUARD
+    spec = importlib.util.spec_from_file_location("aw_context_guard", path)
+    mod = importlib.util.module_from_spec(spec)
+    with _no_bytecode():
+        spec.loader.exec_module(mod)
+    return mod
+
+
+def _context_layers(guard, top: Path | None, home: Path, env: dict) -> tuple[dict | None, dict | None]:
+    """(global, project) policy documents; a bad file is a refusal naming it, never its content."""
+    docs = []
+    paths = (guard.global_policy_path(env.get("XDG_CONFIG_HOME"), str(home)),
+             top / ".agent-workflow" / "context.json" if top is not None else None)
+    for untrusted, path in enumerate(paths):
+        if path is None:
+            docs.append(None)
+            continue
+        try:
+            docs.append(guard.read_policy(path, untrusted=bool(untrusted)))
+        except (ValueError, OSError) as exc:
+            raise Refused(f"{_visible(str(path))}: {_visible(str(exc))}") from None
+    return docs[0], docs[1]
+
+
+# Git for the signals must stay local: no lazy fetch of a missing object from a promisor
+# remote, no transport at all, no prompt.
+GIT_LOCAL_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_TERMINAL_PROMPT": "0",
+                 "GIT_OPTIONAL_LOCKS": "0"}
+
+
+def _git_signal(cwd: Path, *argv: str) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(["git", "-C", str(cwd), *argv], capture_output=True,
+                              timeout=GIT_SIGNAL_TIMEOUT, env={**os.environ, **GIT_LOCAL_ENV})
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _git_text(cwd: Path, *argv: str) -> str | None:
+    """Trimmed stdout, or None on failure or when it is not valid UTF-8."""
+    r = _git_signal(cwd, *argv)
+    if r is None or r.returncode != 0:
+        return None
+    try:
+        return r.stdout.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+
+
+CONTEXT_STATE_MAX = 64 * 1024
+CONTEXT_STATE_KEYS = ("version", "provider", "model", "branch", "head", "tokens", "strategy",
+                      "compactions", "compact_pending", "observed_at")
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+# The descriptor-relative path needs exactly these (os.rename with dir_fd replaces atomically on
+# POSIX; os.replace is not listed in supports_dir_fd on macOS even though it takes the arguments).
+_DIRFD = bool(_NOFOLLOW) and all(f in os.supports_dir_fd for f in (os.open, os.unlink, os.rename))
+
+
+def _state_refusal(what: str) -> Refused:
+    return Refused(f"context state {what}; remove it")
+
+
+def _context_state_dir(root: Path, create: bool) -> int | None:
+    """An fd for <state dir>/context, which must be a real directory (never a symlink); None when
+    it does not exist and `create` is false."""
+    d = root / "context"
+    try:
+        if create:
+            root.mkdir(parents=True, exist_ok=True)
+            try:
+                os.mkdir(d, 0o700)
+            except FileExistsError:
+                pass
+        return os.open(d, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW)
+    except FileNotFoundError:
+        if create:
+            raise _state_refusal("directory disappeared") from None
+        return None
+    except OSError:
+        raise _state_refusal("directory is not a plain directory") from None
+
+
+def _bounded(value: str | None, pattern: str | None = None) -> str | None:
+    """A git-derived value that fits the stored schema, else None (unavailable)."""
+    if isinstance(value, str) and 0 < len(value) <= 255 and value.isprintable() \
+            and (pattern is None or re.fullmatch(pattern, value) is not None):
+        return value
+    return None
+
+
+HEAD_PATTERN = r"[0-9a-f]{40}|[0-9a-f]{64}"
+
+
+def _check_context_state(doc) -> dict:
+    def whole(v, hi=10**12):
+        return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= hi
+
+    required = set(CONTEXT_STATE_KEYS) - {"tokens"}  # what `advance` always writes
+    ok = (isinstance(doc, dict) and required <= set(doc) <= set(CONTEXT_STATE_KEYS)
+          and type(doc["version"]) is int and doc["version"] == 1
+          and whole(doc["compactions"], 1000) and whole(doc.get("tokens", 0))
+          and whole(doc["observed_at"]) and isinstance(doc["compact_pending"], bool)
+          and (doc["branch"] is None or _bounded(doc["branch"]))
+          and (doc["head"] is None or _bounded(doc["head"], HEAD_PATTERN))
+          and (doc["model"] is None or _guard().valid_model(doc["model"]))
+          and doc["provider"] in (None, *wfgraph.providers.PROVIDERS)
+          and doc["strategy"] in (None, *wfcontext.STRATEGIES))
+    if not ok:
+        raise _state_refusal("file is malformed")
+    return doc
+
+
+def _read_context_state(root: Path, session: str) -> dict | None:
+    name = f"{session}.json"
+    if _DIRFD:
+        dfd = _context_state_dir(root, False)
+        if dfd is None:
+            return None
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | _NOFOLLOW, dir_fd=dfd)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise _state_refusal("file is not a plain file") from None
+        finally:
+            os.close(dfd)
+    else:
+        path = root / "context" / name
+        if os.path.islink(path) or os.path.islink(path.parent):
+            raise _state_refusal("path is a symlink")
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise _state_refusal("file is unreadable") from None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise _state_refusal("file is not a plain file")
+            raw = fh.read(CONTEXT_STATE_MAX + 1)
+    except OSError:
+        raise _state_refusal("file is unreadable") from None
+    if len(raw) > CONTEXT_STATE_MAX:
+        raise _state_refusal("file is too large")
+    try:
+        doc = wfgraph.providers.load_json(raw.decode("utf-8"))  # no duplicate keys, NaN or depth
+    except ValueError:
+        raise _state_refusal("file is malformed") from None
+    return _check_context_state(doc)
+
+
+def _write_context_state(root: Path, session: str, doc: dict) -> Path:
+    """Replace <state>/context/<session>.json (mode 0600) inside the validated directory."""
+    data = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode()
+    name = f"{session}.json"
+    try:
+        if not _DIRFD:
+            d = root / "context"
+            root.mkdir(parents=True, exist_ok=True)
+            d.mkdir(mode=0o700, exist_ok=True)
+            if os.path.islink(d) or os.path.islink(d / name):
+                raise _state_refusal("path is a symlink")
+            atomic_write(d / name, data, 0o600)
+            return d / name
+        dfd = _context_state_dir(root, True)
+        tmp = f".{session}.{os.urandom(6).hex()}.tmp"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=dfd)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            except BaseException:
+                try:
+                    os.unlink(tmp, dir_fd=dfd)
+                except OSError:
+                    pass
+                raise
+            try:
+                os.fsync(dfd)
+            except OSError:
+                pass
+        finally:
+            os.close(dfd)
+    except OSError as exc:
+        raise Refused(f"cannot record the context state: {exc.strerror or 'error'}") from None
+    return root / "context" / name
+
+
+def _transcript_signals(guard, path: Path) -> tuple[int | None, str | None, float | None]:
+    """(tokens, model, epoch of the last timestamp in the tail); no transcript text leaves."""
+    if not path.is_file():
+        raise Refused(f"--transcript {_visible(str(path))} is not a file")
+    try:
+        found = guard.last_usage(path)
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - guard.TAIL_BYTES))
+            lines = fh.read().splitlines()
+    except OSError as exc:
+        raise Refused(f"cannot read the transcript: {exc.strerror or 'error'}") from None
+    stamp = None
+    for raw in reversed(lines):
+        if b'"timestamp"' not in raw:
+            continue
+        try:
+            entry = json.loads(raw)
+            ts = entry.get("timestamp") if isinstance(entry, dict) else None
+            t = wfbudget._parse_time(ts) if isinstance(ts, str) else None
+        except (ValueError, RecursionError, OverflowError, OSError):
+            continue  # malformed or out-of-range: never an error that could quote the line
+        if t is not None:
+            stamp = t
+            break
+    return (found[0] if found else None), (found[1] if found else None), stamp
+
+
+def _context_quota(provider: str, env: dict, home: Path, now: float) -> tuple[dict, str]:
+    usage = _read_budget_json(_budget_dir(home, env) / "usage.json", "usage file")
+    try:
+        wfbudget.check_usage(usage)
+    except wfbudget.BudgetError as exc:
+        raise Refused(str(exc)) from None
+    entries = usage.get("providers", {})
+
+    def state(p):
+        q = entries.get(p)
+        if not q:
+            return "none"
+        return "exhausted" if wfbudget.quota_exhausted(q, now) else wfbudget.quota_state(q, now)
+
+    mine = state(provider)
+    alt = None
+    if mine == "exhausted":
+        alt = next((p for p in wfgraph.providers.PROVIDERS if p != provider
+                    and p in usage.get("authorized", []) and state(p) not in ("near", "exhausted")),
+                   None)
+    return {"exhausted": mine == "exhausted", "alternative": alt}, mine
+
+
+def _decimal(text: str) -> int:
+    if not re.fullmatch(r"[0-9]{1,12}", text):
+        raise argparse.ArgumentTypeError("must be a decimal whole number of at least 0")
+    return int(text)
+
+
+def cmd_context(args, env: dict, home: Path) -> int:
+    provider = args.provider or ("claude" if args.transcript else None)
+    if provider is None:
+        raise Refused("--provider is required (or --transcript, which implies claude)")
+    if provider not in wfgraph.providers.PROVIDERS:
+        raise Refused(f"unknown provider {_visible(provider)!r}")
+    if args.model is not None and not _guard().valid_model(args.model):
+        raise Refused("--model must be 1 to 200 characters, free of whitespace and control "
+                      "characters")
+    if args.tokens is not None and args.transcript:
+        raise Refused("--tokens and --transcript are mutually exclusive")
+    if args.tokens is not None and args.tokens < 0:
+        raise Refused("--tokens must be a whole number of at least 0")
+    if args.transcript and provider != "claude":
+        raise Refused("--transcript reads a Claude Code transcript: use --provider claude")
+    session = args.session
+    if session is None and args.transcript:
+        stem = Path(args.transcript).stem
+        session = stem if CONTEXT_SESSION.match(stem) else None
+    if session is not None and not CONTEXT_SESSION.match(session):
+        raise Refused("--session must be 1 to 64 letters, digits, `_` or `-`")
+    if args.apply and session is None:
+        raise Refused("--apply needs --session KEY (the observation is recorded per session)")
+    base_ref = args.base
+    if base_ref is not None and (not base_ref or base_ref.startswith("-")
+                                 or any(c.isspace() or not c.isprintable() for c in base_ref)):
+        raise Refused("--base must be a ref name")
+    now = time.time()
+    guard = _guard()
+    repo = Path(args.repo).expanduser().resolve()
+    top = git_toplevel(repo)
+    top_path = Path(top) if top else None
+    gdoc, pdoc = _context_layers(guard, top_path, home, env)
+    values, sources, ignored = guard.resolve(provider, args.model, gdoc, pdoc, env)
+
+    tokens, model, stamp, tokens_why = args.tokens, args.model, None, None
+    if args.transcript:
+        tokens, tmodel, stamp = _transcript_signals(guard, Path(args.transcript).expanduser())
+        model = tmodel or args.model
+        if tokens is None:
+            tokens_why = "no usage record in the transcript"
+        if tmodel:  # the model the session really ran changes the policy
+            values, sources, ignored = guard.resolve(provider, model, gdoc, pdoc, env)
+    elif tokens is None:
+        tokens_why = ("pass --tokens, read from /status or /context" if provider != "claude"
+                      else "pass --tokens or --transcript")
+
+    state_root = state_dir(home, env)
+    state = _read_context_state(state_root, session) if session else None
+    no_obs = "no recorded observation; use --session K --apply"
+
+    signals: dict = {}
+    why: dict = {}
+    branch = head = None
+    if top_path is None:
+        for k in ("task_switch", "head_drift", "base_drift"):
+            signals[k], why[k] = None, "not a git repository"
+    else:
+        branch = _bounded(_git_text(top_path, "branch", "--show-current"))  # detached: None
+        head = _bounded(_git_text(top_path, "rev-parse", "HEAD"), HEAD_PATTERN)
+        if state is None:
+            signals["task_switch"] = signals["head_drift"] = None
+            why["task_switch"] = why["head_drift"] = no_obs
+        else:
+            if branch and state.get("branch"):
+                signals["task_switch"] = branch != state["branch"]
+            else:
+                signals["task_switch"], why["task_switch"] = None, "branch unknown"
+            if head and state.get("head"):
+                r = _git_signal(top_path, "merge-base", "--is-ancestor", state["head"], "HEAD")
+                code = None if r is None else r.returncode
+                signals["head_drift"] = {0: False, 1: True}.get(code)
+                if code not in (0, 1):
+                    why["head_drift"] = "the recorded commit is not in this repository"
+            else:
+                signals["head_drift"], why["head_drift"] = None, "HEAD unknown"
+        ref = base_ref
+        if ref is None and _git_text(top_path, "rev-parse", "--verify", "-q", "origin/HEAD"):
+            ref = "origin/HEAD"
+        count = _git_text(top_path, "rev-list", "--count", f"HEAD..{ref}") if ref else None
+        if count is not None and count.isdigit():
+            behind = int(count)
+            signals["base_drift"] = behind >= values["base_drift"]
+            why["base_drift"] = f"{behind} commits behind {_visible(ref)}"
+        else:
+            signals["base_drift"] = None
+            why["base_drift"] = "no base: pass --base REF" if ref is None else \
+                f"cannot compare with {_visible(ref)}"
+    if stamp is not None:
+        idle = int((now - stamp) // 60)
+        signals["idle"] = idle >= values["idle_minutes"]
+        why["idle"] = f"{max(idle, 0)} minutes"
+    else:
+        signals["idle"] = None
+        why["idle"] = "claude transcript only (--transcript)" if not args.transcript \
+            else "no timestamp in the transcript"
+
+    quota, qstate = _context_quota(provider, env, home, now)
+    level = wfgraph.providers.TABLE[provider]["compaction"][0]
+    settled = wfcontext.settle(state, tokens, values) if state else None
+    strategy, reasons = wfcontext.select(tokens, values, signals, settled, level, quota,
+                                         provider)
+
+    def show(sig: str) -> str:
+        v = signals.get(sig)
+        if v is None:
+            return f"unavailable ({why.get(sig, 'no source')})"
+        return ("yes" if v else "no") + (f" ({why[sig]})" if sig in why else "")
+
+    print(f"provider: {provider}")
+    print(f"model: {_visible(model) if model else 'default'}")
+    print("thresholds: " + ", ".join(f"{k}={values[k]} ({sources[k]})" for k in values))
+    print("ignored: " + ("none" if not ignored else "; ".join(_visible(i) for i in ignored)))
+    print("tokens: " + (str(tokens) if tokens is not None else f"unavailable ({tokens_why})"))
+    for sig in ("idle", "head_drift", "base_drift", "task_switch"):
+        print(f"{sig}: {show(sig)}")
+    alt = f", alternative {quota['alternative']}" if quota["alternative"] else ""
+    print(f"quota: {qstate}{alt}")
+    print(f"compactions: {(settled or {}).get('compactions', 0)} of {values['max_compactions']}")
+    print(f"strategy: {strategy}")
+    for r in reasons:
+        print(f"why: {r}")
+    if args.apply:
+        # Branch and head are one baseline (see wfcontext.baseline).
+        rec_branch, rec_head = wfcontext.baseline(state, branch, head, signals.get("task_switch"),
+                                                  signals.get("head_drift"))
+        new = wfcontext.advance(state, tokens, values, strategy, now, rec_head, rec_branch,
+                                provider, model)
+        try:
+            _check_context_state(new)
+        except Refused:
+            raise Refused("cannot record this observation: it does not fit the state schema") \
+                from None
+        print(f"Recorded: {_visible(str(_write_context_state(state_root, session, new)))}")
+    else:
+        print("Dry run: observation not recorded (--session K --apply)")
+    return OK if strategy == "continue" else CHANGES
 
 
 # --------------------------------------------------------------------------- budgets
@@ -5132,6 +5544,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", default=".", help="the repository (default: current directory)")
     p.add_argument("--apply", action="store_true", help="write the change (default: dry run)")
 
+    p = common(sub.add_parser("context", help="recommend continue, compact, a fresh session or "
+                                              "a provider transfer for a session (writes only "
+                                              "with --apply, state dir only)"), False)
+    p.add_argument("--provider", help=f"(required unless --transcript, which implies claude) one of: {', '.join(wfgraph.providers.PROVIDERS)}")
+    p.add_argument("--model", help="the model id (exact match against context.json)")
+    p.add_argument("--tokens", type=_decimal, help="context size in tokens (decimal, at least 0)")
+    p.add_argument("--transcript", help="a Claude Code transcript to read the size, model and "
+                                        "last activity from (provider claude)")
+    p.add_argument("--base", help="ref to measure base drift against (default: origin/HEAD)")
+    p.add_argument("--session", help="session key for the recorded observation")
+    p.add_argument("--repo", default=".", help="the repository (default: current directory)")
+    p.add_argument("--apply", action="store_true",
+                   help="record the observation under --session (default: dry run)")
+
     sub.choices["route"].exact_only = frozenset(
         ("--role", "--preset", "--ambiguity", "--components", "--dependencies", "--risk",
          "--public-interface", "--failures"))
@@ -5406,7 +5832,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         handler = {"check-global": cmd_check_global, "backups": cmd_backups,
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch,
+                   "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch,
                    "review": cmd_review, "review-gate": cmd_review_gate,
                    "review-record": cmd_review_record, "install-extras": cmd_install_extras,
                    "workflow": cmd_workflow}[args.cmd]
