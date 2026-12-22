@@ -1373,6 +1373,112 @@ class RoleStartTests(RoutingBase):
         self.assertIn("Route plan: claude", out)
 
 
+class ProfilesTests(RoutingBase):
+    def test_lists_presets_and_the_effective_table(self):
+        code, out = self.cli("profiles")
+        self.assertEqual(code, wf.OK)
+        self.assertIn("presets: eco, balanced, deep, custom", out)
+        self.assertIn("active preset: balanced (default)", out)
+        self.assertIn("config: none", out)
+        rows = {ln.split()[0]: ln.split() for ln in out.splitlines()
+                if ln.split() and ln.split()[0] in wfroles.ROLES}
+        self.assertEqual(set(rows), set(wfroles.ROLES))
+        for role, row in rows.items():
+            want = wfroles.BUILTIN["balanced"][role]
+            self.assertEqual((row[1], row[2], row[3], row[4]), (*want, "preset"), role)
+
+    def test_shows_layered_values_and_their_origin(self):
+        self.put(self.gfile, {"preset": "deep"})
+        self.put(self.pfile, {"presets": {"deep": {"reviewer": {"effort": "low"}}}})
+        out = self.cli("profiles")[1]
+        self.assertIn("active preset: deep (global)", out)
+        row = [ln.split() for ln in out.splitlines() if ln.startswith("reviewer")][0]
+        self.assertEqual((row[3], row[4]), ("low", "project"))
+        out = self.cli("profiles", "--preset", "eco")[1]
+        self.assertIn("showing: eco", out)
+
+    def test_use_is_a_dry_run_without_apply(self):
+        code, out = self.cli("profiles", "--use", "deep")
+        self.assertEqual(code, wf.CHANGES)
+        self.assertIn("would set: preset -> deep", out)
+        self.assertIn("Dry run: nothing written", out)
+        self.assertFalse(self.gfile.exists())
+        self.assertFalse(self.gfile.parent.exists())
+
+    def test_apply_writes_backs_up_and_restore_removes_file_and_directory(self):
+        code, out = self.cli("profiles", "--use", "deep", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(json.loads(self.gfile.read_text()), {"version": 1, "preset": "deep"})
+        bid = re.search(r"backup: (\S+) \(undo with: restore", out).group(1)
+        self.assertIn(bid, self.cli("backups")[1])
+        self.assertEqual(self.kv("--role", "smol")[1]["preset"], "deep")
+        code, out = self.cli("restore", bid, "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertFalse(self.gfile.exists())
+        self.assertFalse(self.gfile.parent.exists())
+
+    def test_apply_keeps_key_order_other_keys_and_mode_and_restores_the_old_file(self):
+        old = '{"presets": {"eco": {"smol": {"effort": "low"}}}, "version": 1}'
+        self.put(self.gfile, old)
+        self.gfile.chmod(0o600)
+        code, out = self.cli("profiles", "--use", "eco", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        doc = json.loads(self.gfile.read_text())
+        self.assertEqual(list(doc), ["presets", "version", "preset"])
+        self.assertEqual(stat.S_IMODE(self.gfile.stat().st_mode), 0o600)
+        bid = re.search(r"backup: (\S+)", out).group(1)
+        self.assertEqual(self.cli("restore", bid, "--apply")[0], wf.OK)
+        self.assertEqual(self.gfile.read_text(), old)
+        self.assertTrue(self.gfile.parent.is_dir())
+
+    def test_an_existing_empty_directory_is_never_pruned(self):
+        self.gfile.parent.mkdir(parents=True)
+        out = self.cli("profiles", "--use", "eco", "--apply")[1]
+        bid = re.search(r"backup: (\S+)", out).group(1)
+        self.cli("restore", bid, "--apply")
+        self.assertFalse(self.gfile.exists())
+        self.assertTrue(self.gfile.parent.is_dir())
+
+    def test_unchanged_preset_writes_nothing(self):
+        self.put(self.gfile, {"version": 1, "preset": "deep"})
+        code, out = self.cli("profiles", "--use", "deep", "--apply")
+        self.assertEqual(code, wf.OK)
+        self.assertIn("preset already deep", out)
+        self.assertNotIn("backup:", out)
+
+    def test_project_flag_writes_the_repo_file(self):
+        code, out = self.cli("profiles", "--use", "eco", "--project", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(json.loads(self.pfile.read_text()), {"version": 1, "preset": "eco"})
+        self.assertFalse(self.gfile.exists())
+        os.chdir(self.tmp)
+        code, out = self.cli("profiles", "--use", "eco", "--project")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("git repository", out)
+        code, out = self.cli("profiles", "--use", "eco", "--project", "--repo", str(self.repo))
+        self.assertEqual(code, wf.OK)  # already eco
+
+    def test_refusals_write_nothing(self):
+        self.put(self.gfile, "{")
+        code, out = self.cli("profiles", "--use", "deep", "--apply")
+        self.assertEqual((code, self.gfile.read_text()), (wf.REFUSED, "{"))
+        self.assertIn(str(self.gfile), out)
+        self.gfile.unlink()
+        target = self.tmp / "real.json"
+        target.write_text("{}")
+        self.gfile.symlink_to(target)
+        code, out = self.cli("profiles", "--use", "deep", "--apply")
+        self.assertEqual((code, target.read_text()), (wf.REFUSED, "{}"))
+        self.assertIn("symlink", out)
+        self.gfile.unlink()
+        os.link(target, self.gfile)
+        code, out = self.cli("profiles", "--use", "deep", "--apply")
+        self.assertEqual((code, target.read_text()), (wf.REFUSED, "{}"))
+        self.assertIn("hard link", out)
+        self.assertEqual(self.cli("profiles", "--project")[0], wf.REFUSED)
+        self.assertEqual(self.cli("profiles", "--use", "eco", "--preset", "deep")[0], wf.REFUSED)
+
+
 class OrcaShortcutTests(Base):
     """aw start / switch / review only build and run one orca command."""
 

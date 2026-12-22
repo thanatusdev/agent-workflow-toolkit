@@ -67,6 +67,11 @@ sed -n '/^## Workflow/,$p' "$T/gh-repo/AGENTS.md"
 run new-task "$T/gh-repo" T-2 --home "$H"   # refused: this repo uses issues
 (cd "$T/gh-repo" && run start 42 codex --dry-run)
 run route fix
+run route --role reviewer --preset deep --home "$H"
+run route --risk high --components 3 --home "$H"
+run profiles --home "$H"
+run profiles --home "$H" --use eco
+run profiles --home "$H" --use eco --apply
 (cd "$T/gh-repo" && run start 42 --kind plan --dry-run)
 (cd "$T/gh-repo" && run prompt takeover 42)
 

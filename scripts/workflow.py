@@ -1892,6 +1892,63 @@ def cmd_route(args, env: dict, home: Path) -> int:
     return OK
 
 
+def cmd_profiles(args, env: dict, home: Path) -> int:
+    top = git_toplevel(Path(args.repo).expanduser().resolve())
+    top = Path(top) if top else None
+    if args.use is None:
+        if args.project:
+            raise Refused("--project goes with --use")
+        layers, found = _routing_layers(top, home, env)
+        try:
+            active, source = wfroles.active_preset(args.preset, layers)
+        except wfroles.RolesError as exc:
+            raise Refused(str(exc)) from None
+        print("presets: " + ", ".join(wfroles.PRESETS))
+        print(f"active preset: {active} ({source})")
+        print("config: " + (_visible(", ".join(str(f) for f in found)) if found else "none"))
+        shown = args.preset or active
+        print(f"showing: {shown}")
+        print(f"{'role':<14} {'agent':<12} {'model':<19} {'effort':<7} from")
+        for role in wfroles.ROLES:
+            r = wfroles.resolve(role, shown, layers)
+            origin = sorted(set(r["sources"].values()), key=("preset", "global", "project").index)[-1]
+            print(f"{role:<14} {r['agent']:<12} {r['model'] or 'default':<19} "
+                  f"{r['effort'] or 'default':<7} {origin}")
+        return OK
+    if args.preset:
+        raise Refused("--preset shows a preset; --use selects one")
+    if args.project and top is None:
+        raise Refused(f"{args.repo} is not inside a git repository; --project needs one")
+    paths = routing_config_paths(top if args.project else None, home, env)
+    path = paths[-1]
+    if path.is_symlink():
+        raise Refused(f"{path} is a symlink; replace it with a regular file first")
+    doc = _read_routing_config(path)  # bounded and validated; refuses anything unusual
+    text = mode = None
+    if doc is not None:
+        _, text, mode = read_target(path)  # refuses a hard link
+    new = dict(doc) if doc else {}
+    if doc is not None and new.get("preset") == args.use:
+        print(f"preset already {args.use} in {_visible(str(path))}")
+        return OK
+    new["preset"] = args.use
+    if doc is None:
+        new = {"version": 1, **new}
+    data = (json.dumps(new, indent=2) + "\n").encode("utf-8")
+    print(f"would set: preset -> {args.use} in {_visible(str(path))}")
+    if not args.apply:
+        print("Dry run: nothing written. Add --apply.")
+        return CHANGES
+    change = {"name": "routing", "path": path, "old": text.encode("utf-8") if text is not None
+              else None, "new": data,
+              "mode": mode if mode is not None else 0o666 & ~current_umask()}
+    if not path.parent.exists():
+        change["prune"] = path.parent  # restore removes a directory this command created
+    bdir = write_with_backup([change], home, env, f"profiles --use {args.use}")
+    print(f"backup: {bdir.name} (undo with: restore {bdir.name} --apply)")
+    return OK
+
+
 # --------------------------------------------------------------------------- budgets
 # Profiles, modes and the per-task launch ledger live in scripts/wfbudget.py (pure). The ledger
 # and the user-entered provider quotas are JSON files under <state dir>/budget/.
@@ -4981,6 +5038,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--failures", type=int, help="classifier signal: failed attempts so far")
     p.add_argument("--home", help=argparse.SUPPRESS)
 
+    p = common(sub.add_parser("profiles", help="show the role presets and their effective "
+                                               "models, or select one (routing.json)"), False)
+    p.add_argument("--preset", choices=wfroles.PRESETS, help="show this preset")
+    p.add_argument("--use", choices=wfroles.PRESETS, help="select this preset in routing.json")
+    p.add_argument("--project", action="store_true",
+                   help="with --use: the project's file, not the global one")
+    p.add_argument("--repo", default=".", help="the repository (default: current directory)")
+    p.add_argument("--apply", action="store_true", help="write the change (default: dry run)")
+
     def budget_args(p):
         p.add_argument("--profile", choices=list(wfbudget.PROFILES),
                        help="budget profile (default: $AW_PROFILE, else eco)")
@@ -5242,7 +5308,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         handler = {"check-global": cmd_check_global, "backups": cmd_backups,
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt, "route": cmd_route, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch,
+                   "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch,
                    "review": cmd_review, "review-gate": cmd_review_gate,
                    "review-record": cmd_review_record, "install-extras": cmd_install_extras,
                    "workflow": cmd_workflow}[args.cmd]
