@@ -3352,13 +3352,19 @@ def _head_of(selector: str, env: dict) -> str | None:
     return git(cwd, "rev-parse", "HEAD") if cwd else None
 
 
-def _ask_review(tid: str, selector: str, agent: str, head: str | None) -> dict | bool | None:
+def _ask_review(tid: str, selector: str, agent: str, head: str | None,
+                task: dict | None = None) -> dict | bool | None:
     """A high-risk task is complete only with recorded review evidence: a reviewer other than the
     task's own agent and the commit it reviewed (the toolkit cannot see the review itself, so a
-    person relays it as `approved <reviewer> <sha>` or `rejected`). None at end of input."""
+    person relays it as `approved <reviewer> <sha>` or `rejected`). None at end of input.
+    A graph task has no task record, so the suggested command carries its assignment as --scope."""
+    scope = ""
+    if task:
+        text = "; ".join([task.get("objective", "")] + [f"acceptance: {a}" for a in task.get("acceptance", [])])
+        scope = f" --base <base> --scope {shlex.quote(text)}"
     while True:
         print(f"{tid} is high risk: run an independent review (aw review {tid} <agent> "
-              f"--worktree {_visible(selector)}), then type 'approved <reviewer> <commit>' or "
+              f"--worktree {_visible(selector)}{_visible(scope)}), then type 'approved <reviewer> <commit>' or "
               "'rejected':", flush=True)
         line = sys.stdin.readline()
         if not line:
@@ -3393,6 +3399,7 @@ def _audit_problems(task: dict, cwd: Path, peers: dict | None = None) -> list[st
             raise ValueError(f"{task['outputs'][0]}: needs a \"findings\" list (empty if none)")
         verdicts = load(task["outputs"][1]) if len(task["outputs"]) > 1 else {}
         reports = {task["id"]: found}
+        clash: set = set()  # (finding, verifier) pairs two files gave different verdicts for
         for pid, (ptask, pcwd) in sorted((peers or {}).items()):
             try:
                 pdoc = json.loads((pcwd / ptask["outputs"][0]).read_text(encoding="utf-8"))
@@ -3404,7 +3411,9 @@ def _audit_problems(task: dict, cwd: Path, peers: dict | None = None) -> list[st
                 reports[pid] = pdoc["findings"]
             for fid, votes in (pv.items() if isinstance(pv, dict) else ()):  # a peer's verifiers count
                 if isinstance(votes, dict) and isinstance(verdicts, dict):
-                    verdicts[fid] = {**votes, **(verdicts.get(fid) if isinstance(verdicts.get(fid), dict) else {})}
+                    mine = verdicts.get(fid) if isinstance(verdicts.get(fid), dict) else {}
+                    clash |= {(fid, w) for w, v in votes.items() if w in mine and mine[w] != v}
+                    verdicts[fid] = {**votes, **mine}
         merged = wfgraph.verify.merge_findings(reports)
     except ValueError as exc:
         return [f"audit report unusable: {exc}"]
@@ -3416,6 +3425,8 @@ def _audit_problems(task: dict, cwd: Path, peers: dict | None = None) -> list[st
         except ValueError as exc:
             problems.append(f"finding {f['id']}: invalid verdict: {exc}")
             continue
+        if any((f["id"], w) in clash for w in f["verdicts"]):  # a verifier contradicting itself is no evidence
+            f = dict(f, status="unverified", conflict=True)
         print(f"  finding {f['id']} {f['severity']} {_visible(f['file'])}:{f['line']} "
               f"{f['status']}{' (conflict)' if f['conflict'] else ''}")
         if f["severity"] in ("P0", "P1") and f["status"] != "refuted":
@@ -3598,6 +3609,7 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
     tasks = {t["id"]: t for t in data["tasks"]}
     stopped = False
     record = _read_budget_json(_verified_file(home, env, scope), "evidence log")  # audit trail only: never used to skip or restore a task
+    record = {k: v if isinstance(v, list) else [v] for k, v in record.items()}  # older logs held one entry
     while not stopped:
         if args.apply:  # a lowered concurrency limit applies to the next batch, not only the next task
             ctx = _budget_ctx(args, env, home, target)
@@ -3699,8 +3711,11 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
                     evidence["ok"] = ok = False
                     rev = False
                 else:
-                    rev = _ask_review(tid, selector[tid], launches[tid]["agent"], head0)
+                    rev = _ask_review(tid, selector[tid], launches[tid]["agent"], head0, tasks[tid])
                 if rev is None:
+                    if args.apply:  # the passed checks are real results: keep them
+                        record.setdefault(tid, []).append(dict(evidence, ok=False, review="no answer"))
+                        _write_budget_json(_verified_file(home, env, scope), record)
                     print("end of input: stopping; launched tasks are left running")
                     stopped = True
                     break
@@ -3711,7 +3726,7 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
                 if ok:
                     evidence["review"] = rev
             if args.apply and evidence is not None:  # durable evidence, failed checks included
-                record[tid] = dict(evidence, ok=ok)
+                record.setdefault(tid, []).append(dict(evidence, ok=ok))
                 _write_budget_json(_verified_file(home, env, scope), record)
             print(f"{tid}: {sched.finish(tid, ok, retry=tid not in unsure)}")
             # `failed` stops the task blocking others, but an unknown launch may still be

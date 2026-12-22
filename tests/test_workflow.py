@@ -2939,10 +2939,41 @@ class ProviderAdapterTests(Base):
         self.assertEqual(wf._audit_problems(t2, d, None), [])  # a1 is only a verifier here
         self.assertTrue(wf._audit_problems(t2, d, {"a1": (t1, d)}))  # a1 also reported it
 
+    def test_contradictory_peer_verdicts_stay_unverified(self):
+        finding = {"file": "a.py", "line": 3, "severity": "P1", "evidence": "t", "failure_scenario": "s"}
+        fid = wf.wfgraph.verify.merge_findings({"x": [finding]})[0]["id"]
+        d, _ = self.git_repo("cv", {"f1.json": json.dumps({"findings": [finding]}),
+                                    "v1.json": json.dumps({fid: {"c": "refuted"}}),
+                                    "f2.json": json.dumps({"findings": []}),
+                                    "v2.json": json.dumps({fid: {"c": "confirmed"}})})
+        t1 = {"id": "a1", "role": "auditor", "outputs": ["f1.json", "v1.json"]}
+        t2 = {"id": "a2", "role": "auditor", "outputs": ["f2.json", "v2.json"]}
+        self.assertTrue(wf._audit_problems(t2, d, {"a1": (t1, d)}))
+        self.assertTrue(wf._audit_problems(t1, d, {"a2": (t2, d)}))
+
+    def test_the_review_hint_carries_a_graph_tasks_assignment(self):
+        task = {"objective": "write notes", "acceptance": ["it builds"]}
+        with mock.patch.object(sys, "stdin", io.StringIO("")), contextlib.redirect_stdout(io.StringIO()) as o:
+            self.assertIsNone(wf._ask_review("api", "path:/x", "codex", "abc", task))
+        self.assertIn("--scope", o.getvalue())
+        self.assertIn("write notes", o.getvalue())
+
+    def test_the_evidence_log_keeps_every_run_and_a_review_eof(self):
+        d, h = self.git_repo("ev", {"fail.py": "import sys\nsys.exit(17)\n", "pass.py": ""})
+        def graph(script):
+            return self.write(wf_data(wf_task("a", provider="codex", risk="high", validation=[["python3", script]])))
+        with mock.patch.object(wf, "_ask_review", return_value=None):  # input ends at the review
+            self.run_apply(graph("pass.py"), f"done {h[:9]}\n", None, "--worktree", f"path:{d}")
+        logs = list(self.tmp.rglob("verified/*.json"))
+        self.assertTrue(logs)
+        self.assertEqual(len(json.loads(logs[0].read_text())["a"]), 1)
+        self.run_apply(graph("fail.py"), "done\n", None, "--worktree", f"path:{d}")
+        self.assertEqual(len(json.loads(logs[0].read_text())["a"]), 2)
+
     def test_the_review_guard_covers_a_task_with_no_files(self):
         d, head = self.git_repo(files=self.FILES)
 
-        def approve(tid, selector, agent, head0):
+        def approve(tid, selector, agent, head0, *_):
             self.commit_file(d, "late.txt", "l\n")
             return {"reviewer": "claude", "commit": head0}
         path = self.write(wf_data(wf_task("a", provider="codex", risk="high")))
@@ -2976,7 +3007,7 @@ class ProviderAdapterTests(Base):
         path = self.write(wf_data(wf_task("a", provider="codex", validation=[["python3", "fail.py"]])))
         self.run_apply(path, "done\n", None, "--worktree", f"path:{d}")
         rec = next((self.tmp / "state" / "verified").glob("*.json"))
-        a = json.loads(rec.read_text())["a"]
+        a = json.loads(rec.read_text())["a"][-1]
         self.assertEqual((a["ok"], a["checks"][0]["exit_code"]), (False, 17))
         d, h = self.git_repo("f2", {"f.json": json.dumps({"findings": [{
             "file": "a.py", "line": 1, "severity": "P1", "evidence": "e", "failure_scenario": "s"}]}),
