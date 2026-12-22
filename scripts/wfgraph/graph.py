@@ -5,7 +5,7 @@ Task fields (unknown keys are errors, so later versions can add fields safely):
   id (required), objective (required), role, provider, model, effort, depends_on [id],
   files [path] (owned: no other task may own the same path), docs [path] (read only),
   outputs [path], acceptance [str], validation [[argv, ...]] (allowlisted, no shell),
-  budget {max_minutes, max_tokens}, retry {max_attempts}, status.
+  budget {max_minutes, max_tokens}, retry {max_attempts}, status, risk (low|high).
 Initial status can be pending, done, failed or blocked: `running` is runtime state only.
 Validation collects every problem; it never executes anything. Owned paths are compared by
 name only (normalized, Unicode NFC, case-insensitive; `..` and absolute paths refused). It does
@@ -25,7 +25,8 @@ from pathlib import Path
 
 SCHEMA_VERSION = 1
 PROVIDERS = ("claude", "codex", "antigravity", "gemini")
-ROLES = ("planner", "implementer", "reviewer", "reconciler", "docs")
+ROLES = ("planner", "implementer", "reviewer", "reconciler", "docs", "auditor")
+RISKS = ("low", "high")  # only `high` asks for an independent review
 STATUSES = ("pending", "running", "done", "failed", "blocked")
 INITIAL_STATUSES = tuple(x for x in STATUSES if x != "running")  # running is runtime state
 EFFORTS = ("low", "medium", "high")
@@ -36,7 +37,7 @@ MAX_PATH_CHARS, MAX_PATH_PARTS = 1024, 64  # bounds the ancestor keys ownership 
 MAX_DEPTH = 32  # the schema nests about 4 levels; deeper input is refused before it is walked
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # used with fullmatch: `$` accepts "a\n"
 TASK_KEYS = {"id", "objective", "role", "provider", "model", "effort", "depends_on", "files",
-             "docs", "outputs", "acceptance", "validation", "budget", "retry", "status"}
+             "docs", "outputs", "acceptance", "validation", "budget", "retry", "status", "risk"}
 TOP_KEYS = {"version", "name", "max_launches", "tasks"}
 BUDGET_KEYS = {"max_minutes", "max_tokens"}
 
@@ -149,6 +150,8 @@ def _check_task(t: dict, where: str, errors: list[str]) -> None:
             errors.append(f"{where}: {key} {t[key]!r} is not one of {', '.join(allowed)}"
                           if key != "role" else f"{where}: unknown role {t[key]!r} "
                           f"(one of {', '.join(allowed)})")
+    if "risk" in t and t["risk"] not in RISKS:
+        errors.append(f"{where}: risk {t['risk']!r} is not one of {', '.join(RISKS)}")
     if "provider" in t and t["provider"] not in PROVIDERS:
         errors.append(f"{where}: unknown provider {t['provider']!r} "
                       f"(one of {', '.join(PROVIDERS)})")

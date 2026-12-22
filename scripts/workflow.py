@@ -1767,7 +1767,8 @@ def cmd_route(args, env: dict, home: Path) -> int:
 BUDGET_CONFIG = Path("docs") / "agent" / "budget.json"  # optional repo overrides of the limits
 KIND_ROLES = {"plan": "planner", "plan-complex": "planner", "review": "reviewer"}
 TASK_BUDGET_ROLES = {"planner": "planner", "implementer": "implementer", "docs": "implementer",
-                     "reviewer": "reviewer", "reconciler": "reconciler"}
+                     "reviewer": "reviewer", "reconciler": "reconciler",
+                     "auditor": "reviewer"}
 
 
 def _budget_dir(home: Path, env: dict) -> Path:
