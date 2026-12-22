@@ -576,6 +576,63 @@ class ThirdReview(SpillBase):
         self.assertEqual(list(self.art.glob(".*")) if self.art.is_dir() else [], [])
 
 
+class FourthReview(SpillBase):
+    DIRTY = ("import sys\nw = sys.stdout.buffer.write\n"
+             "for i in range(300): w(b'\\x1b[31mred\\x1b[0m\\x00 %d \\xff\\xfe\\n' % i)\n")
+
+    def test_artifact_holds_the_clean_output(self):
+        code, out = self.exec(self.DIRTY + "raise SystemExit(3)")
+        self.assertEqual(code, 3)
+        (log,) = self.logs()
+        rows = log.read_bytes().decode("utf-8").splitlines()  # strict: valid UTF-8
+        self.assertEqual(rows[1:301], ["red %d \ufffd\ufffd" % i for i in range(300)])
+        self.assertNotRegex("".join(rows), r"[\x00-\x08\x0b-\x1f\x7f]")
+        _, small = self.exec(self.DIRTY.replace("300", "3"))
+        self.assertEqual(small.splitlines(), rows[1:4])  # printed inline the same way
+
+    def test_byte_limit_counts_what_is_printed(self):
+        raw = "import sys;sys.stdout.buffer.write(b'\\xff' * %d)"
+        code, out = self.exec(raw % 3, "--max-bytes", "9")
+        self.assertEqual((code, out, self.logs()), (0, "\ufffd" * 3, []))
+        code, out = self.exec(raw % 10, "--max-bytes", "10")
+        self.assertLessEqual(len(out.encode()), 400)
+        (log,) = self.logs()
+        self.assertEqual(log.read_text().splitlines()[1], "\ufffd" * 10)
+        self.assertIn("1 lines, 30 bytes", log.read_text())
+
+    def test_cap_never_splits_a_character(self):
+        self.exec("print('\\u00e9' * 1000)", "--max-bytes", "10", "--artifact-cap", "11")
+        (log,) = self.logs()
+        rows = log.read_bytes().decode("utf-8").splitlines()
+        self.assertEqual(rows[1], "\u00e9" * 5)
+        self.assertIn("ARTIFACT CAPPED at 10 of 2001 bytes", rows[-1])
+
+    @unittest.skipIf(os.name != "posix", "POSIX pipes")
+    def test_closed_stdout_keeps_the_child_code(self):
+        script = Path(wf.__file__).resolve()
+        for body in ("print('a')", "for i in range(500): print(i)"):
+            r, w = os.pipe()
+            os.close(r)
+            try:
+                res = subprocess.run([PY, str(script), "exec", "--", PY, "-c",
+                                      body + "\nraise SystemExit(7)"], stdout=w,
+                                     stderr=subprocess.PIPE, env=self.env, timeout=60)
+            finally:
+                os.close(w)
+            self.assertEqual(res.returncode, 7, (body, res.stderr))
+            self.assertNotIn(b"BrokenPipe", res.stderr)
+
+    def test_line_past_the_scan_window_gets_a_notice(self):
+        body = ("print('ok')\nprint('y' * 70000 + ' error: deep')\n"
+                "for i in range(300): print(i)\nraise SystemExit(2)")
+        code, out = self.exec(body, mode="build")
+        self.assertEqual(code, 2)
+        self.assertRegex(out, r"1 lines over 64 KiB not fully scanned for diagnostics "
+                              r"\(first: line 3\); aw inspect \S+ --lines 3:3")
+        code, out = self.exec(body, "--artifact-cap", "10000", mode="build")
+        self.assertIn("not fully scanned", out)
+
+
 class Invariants(SpillBase):
     """Property-style checks over random outputs, chunkings and limits."""
 
@@ -590,7 +647,9 @@ class Invariants(SpillBase):
                 parts.append(b"\n" * rnd.randrange(1, 300))
             else:
                 word = rnd.choice([b"ok", b"error: bad", b"FAIL: t", b"diff --git a/f b/f",
-                                   b"@@ -1 +1 @@", b"src/a.c:3: x", b"k:1:v"])
+                                   b"@@ -1 +1 @@", b"src/a.c:3: x", b"k:1:v", b"\x1b[31mr\x1b[0m",
+                                   b"\xff\xfe", b"a\x00b", b"10%\r100%", "\u00e9\u2026".encode(),
+                                   b"\r"])
                 parts.append(word * rnd.randrange(1, 50) + b"\n")
         if rnd.random() < 0.5 and parts:
             parts[-1] = parts[-1].rstrip(b"\n") or b"tail"
@@ -614,21 +673,24 @@ class Invariants(SpillBase):
             mode = rnd.choice(wfspill.MODES[1:])
             ex = wfspill.Excerpt(mode, is_file=lambda p: rnd.random() < 0.5)
             cap = wfspill.Capture(max_lines, max_bytes, cap_bytes, ex)
-            payload = b"".join(cap.feed(c) for c in self.chunks(rnd, data))
-            cap.finish()
-            lines = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+            payload = b"".join(cap.feed(c) for c in self.chunks(rnd, data)) + cap.finish()
+            clean = wfspill.sanitize_block(data).encode()  # chunking does not matter
+            self.assertNotRegex(clean, rb"[\x00-\x08\x0b-\x1f\x7f]")
+            lines = clean.count(b"\n") + (1 if clean and not clean.endswith(b"\n") else 0)
             ctx = (trial, len(data), max_lines, max_bytes, cap_bytes, mode)
-            self.assertEqual((ex.nbytes, ex.nlines, ex.total), (len(data), lines, lines), ctx)
-            fits = len(data) <= max_bytes and lines <= max_lines
+            self.assertEqual((ex.nbytes, ex.nlines, ex.total), (len(clean), lines, lines), ctx)
+            fits = len(clean) <= max_bytes and lines <= max_lines
             self.assertEqual(cap.spilled, not fits, ctx)
-            if fits:  # inline output is the output, untouched by the artifact cap
-                self.assertEqual(bytes(cap.inline), data, ctx)
-                self.assertEqual(wfspill.sanitize_block(bytes(cap.inline)), data.decode(), ctx)
+            if fits:  # inline output is the clean output, untouched by the artifact cap
+                self.assertEqual(bytes(cap.inline), clean, ctx)
                 self.assertEqual(payload, b"", ctx)
-            else:  # the payload saved is exactly the first min(output, cap) bytes
-                self.assertEqual(payload, data[:cap_bytes], ctx)
-                self.assertEqual((cap.saved, cap.capped), (min(len(data), cap_bytes),
-                                                           len(data) > cap_bytes), ctx)
+            else:  # the payload is the longest clean prefix within the cap, whole characters
+                want = wfspill.whole_chars(clean[:cap_bytes]) if len(clean) > cap_bytes else clean
+                self.assertEqual(payload, want, ctx)
+                payload.decode("utf-8")
+                self.assertGreater(len(want), min(len(clean), cap_bytes) - 4, ctx)
+                self.assertEqual((cap.saved, cap.capped), (len(want), len(clean) > cap_bytes),
+                                 ctx)
             for aid in (None, "T-x-abc123"):
                 rows = ex.render(aid)
                 self.assertLessEqual(len(rows), wfspill.MAX_ROWS, ctx)

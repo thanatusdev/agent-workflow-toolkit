@@ -43,6 +43,7 @@ MAX_FILES_SHOWN = 400
 MAX_FILES_COUNTED = 1000  # search: files with their own count; the rest are summed
 MAX_PHYSICAL_LINE = 65536  # inspect reads a line in pieces of this size
 LINE_KEEP = 65536  # bytes of one output line the excerpt examines
+LINE_HOLD, HOLD_BACK = 65536, 256  # the sanitizer holds this much of a line; see Sanitizer
 ROW_MAX = EXCERPT_LINE + 80  # an excerpt row never exceeds this many characters
 MAX_ROWS = HEAD + TAIL + max(DIAG_DIFF, 2 * DIAG) + 8  # nor an excerpt this many rows
 MAX_PATH, PROBE_CACHE = 1024, 4096  # search: longest path probed, probe results remembered
@@ -105,13 +106,63 @@ def read_line(fh, limit: int = MAX_PHYSICAL_LINE) -> bytes:
 
 
 def sanitize_block(data: bytes) -> str:
-    """Whole output as clean text, line by line as sanitize does; an unterminated last line
-    stays unterminated. UTF-8 never puts a newline byte inside a character, so splitting the
-    bytes first is exact."""
-    rows = data.split(b"\n")
-    last = rows.pop()
-    text = "".join(sanitize(r) for r in rows)
-    return text + (sanitize(last)[:-1] if last else "")
+    """Whole output as clean text, exactly as exec saves and prints it (Sanitizer)."""
+    clean = Sanitizer()
+    return (clean.feed(data) + clean.finish()).decode("utf-8")
+
+
+def whole_chars(b: bytes) -> bytes:
+    """b without a trailing incomplete UTF-8 character."""
+    i = len(b)
+    while i > 0 and len(b) - i < 3 and b[i - 1] & 0xC0 == 0x80:
+        i -= 1
+    if i == 0:
+        return b
+    lead = b[i - 1]
+    need = 1 if lead < 0xC0 else 2 if lead < 0xE0 else 3 if lead < 0xF0 else 4
+    return b if len(b) - (i - 1) >= need else b[:i - 1]
+
+
+class Sanitizer:
+    """Raw output bytes in, clean UTF-8 bytes out, each line as sanitize does. A line is held
+    until its newline, up to LINE_HOLD bytes; a longer one is passed on in pieces (never
+    inside a character or a short escape sequence), so a carriage return there drops only
+    the part still held. Where the pieces fall depends on the bytes alone, not on how they
+    were read, so the result is the same for any chunking."""
+
+    def __init__(self):
+        self._buf = bytearray()
+
+    def feed(self, chunk: bytes) -> bytes:
+        out, start = [], 0
+        while start < len(chunk):
+            end = min(len(chunk), start + LINE_HOLD - len(self._buf))
+            i = chunk.find(b"\n", start, end)
+            if i >= 0:
+                self._buf += chunk[start:i]
+                out.append(sanitize(bytes(self._buf)))
+                self._buf.clear()
+                start = i + 1
+                continue
+            self._buf += chunk[start:end]
+            start = end
+            if len(self._buf) >= LINE_HOLD:
+                k = len(self._buf) - HOLD_BACK
+                esc = self._buf.rfind(b"\x1b", k - HOLD_BACK, k)
+                k = esc if esc >= 0 else k
+                for _ in range(3):
+                    if self._buf[k] & 0xC0 != 0x80:
+                        break
+                    k -= 1
+                out.append(sanitize(bytes(self._buf[:k]))[:-1])
+                del self._buf[:k]
+        return "".join(out).encode("utf-8")
+
+    def finish(self) -> bytes:
+        """The unterminated last line, if any, without a newline."""
+        rest = sanitize(bytes(self._buf))[:-1] if self._buf else ""
+        self._buf.clear()
+        return rest.encode("utf-8")
 
 
 def cut(line: str, width: int, marker: str = "…[+{} chars]") -> str:
@@ -138,7 +189,7 @@ class Excerpt:
     lines with their numbers (and a count of those not kept), plus per-mode summaries.
 
     Bounds, independent of every exec option: at most LINE_KEEP bytes of a line are examined
-    (a diagnostic past them is not seen), every rendered row is at most ROW_MAX characters and
+    (a diagnostic past them is not seen; the render says which lines were cut), every rendered row is at most ROW_MAX characters and
     a render has at most MAX_ROWS rows. Line numbers are those of the artifact file, whose
     first line is a header, so output line k is shown as k + 1."""
 
@@ -153,6 +204,7 @@ class Excerpt:
         self.tail: collections.deque = collections.deque(maxlen=TAIL)
         self.diag: list[tuple[int, str]] = []
         self.diag_total = 0
+        self.unscanned, self.first_unscanned = 0, 0  # lines longer than LINE_KEEP
         self.total = 0  # complete lines seen
         self.nbytes = 0  # raw bytes seen
         self._cur = bytearray()  # the open line, at most LINE_KEEP bytes of it
@@ -197,6 +249,9 @@ class Excerpt:
         truncated = len(self._cur) < self._cur_len
         text = sanitize(bytes(self._cur))[:-1]
         self._cur, self._cur_len = bytearray(), 0
+        if truncated:
+            self.unscanned += 1
+            self.first_unscanned = self.first_unscanned or self.total + 2
         self.add(text, raw_len, truncated)
 
     def _show(self, text: str, raw_len: int, truncated: bool, m) -> str:
@@ -286,6 +341,11 @@ class Excerpt:
         if hidden > 0:
             hint = f"aw inspect {artifact_id} --grep ..." if artifact_id else "rerun with more room"
             out.append(f"{hidden} more error/warning lines not shown; {hint}")
+        if self.unscanned:
+            n = self.first_unscanned
+            hint = f"aw inspect {artifact_id} --lines {n}:{n}" if artifact_id else "rerun"
+            out.append(f"{self.unscanned} lines over {LINE_KEEP // 1024} KiB not fully scanned "
+                       f"for diagnostics (first: line {n}); {hint}")
         if tail and (diag or omitted > 0):
             out.append("--- tail ---")
         out += [f"{n}: {t}" for n, t in tail]
@@ -295,15 +355,18 @@ class Excerpt:
 class Capture:
     """The exec capture decisions, over raw output bytes and free of I/O.
 
-    Three independent bounds: the inline threshold (max_lines, max_bytes) decides between
-    printing the output and spilling it; the artifact cap bounds the payload saved, which is
-    always exactly the first min(output, cap) bytes, cut mid-line if need be; the excerpt has
-    its own fixed bounds (Excerpt)."""
+    The output is cleaned first (Sanitizer); everything below is about the clean bytes, which
+    are what exec prints inline and what the artifact holds. Three independent bounds: the
+    inline threshold (max_lines, max_bytes) decides between printing the output and spilling
+    it; the artifact cap bounds the payload saved, always the longest prefix of the clean
+    output that is at most cap bytes and ends on a character boundary (mid-line if need be);
+    the excerpt has its own fixed bounds (Excerpt)."""
 
     def __init__(self, max_lines: int, max_bytes: int, artifact_cap: int, excerpt: Excerpt):
         self.max_lines, self.max_bytes, self.cap = max_lines, max_bytes, artifact_cap
         self.excerpt = excerpt
-        self.inline: bytearray | None = bytearray()  # None once spilled
+        self.clean = Sanitizer()
+        self.inline: bytearray | None = bytearray()  # clean bytes; None once spilled
         self.saved = 0
         self.capped = False
 
@@ -312,23 +375,34 @@ class Capture:
         return self.inline is None
 
     def feed(self, chunk: bytes) -> bytes:
-        """The bytes to append to the artifact for this chunk: nothing while the output still
-        fits inline, the whole buffered output on the chunk that crosses the threshold, then
-        each chunk, all cut at the artifact cap."""
-        self.excerpt.feed(chunk)
+        """The bytes to append to the artifact for this raw chunk: nothing while the output
+        still fits inline, the whole buffered output once it crosses the threshold, then the
+        rest as it comes, all cut at the artifact cap."""
+        return self._take(self.clean.feed(chunk))
+
+    def finish(self) -> bytes:
+        """End of stream: the last bytes to append (an unterminated last line may still
+        cross the threshold)."""
+        data = self._take(self.clean.finish())
+        self.excerpt.finish()
+        return data
+
+    def _take(self, clean: bytes) -> bytes:
+        self.excerpt.feed(clean)
         if self.inline is not None:
-            self.inline += chunk
+            self.inline += clean
             if not self.excerpt.over(self.max_lines, self.max_bytes):
                 return b""
-            chunk, self.inline = bytes(self.inline), None
+            clean, self.inline = bytes(self.inline), None
+        if self.capped:
+            return b""
         room = max(self.cap - self.saved, 0)
-        part = chunk[:room]
-        self.capped = self.capped or len(chunk) > room
+        part = clean[:room]
+        if len(clean) > room:
+            self.capped = True
+            part = whole_chars(part)
         self.saved += len(part)
         return part
-
-    def finish(self) -> None:
-        self.excerpt.finish()
 
 
 def parse_span(spec: str) -> tuple[int, int | None]:

@@ -2141,8 +2141,8 @@ def cmd_exec(args, env: dict, home: Path) -> int:
     """Run a command with its argv untouched; print small output verbatim, else an excerpt and
     the path of the full output. Returns the child's exit code (125: exec's own refusal).
 
-    The child's raw output bytes go through wfspill.Capture, which decides inline vs spilled
-    and what the artifact gets; this function only does the I/O. Anything that can fail on odd
+    The child's raw output bytes go through wfspill.Capture, which cleans them and decides
+    inline vs spilled and what the artifact gets; this function only does the I/O. Anything that can fail on odd
     input (argv, cwd, paths) is prepared before the launch: after it, nothing may replace the
     child's exit code."""
     argv = list(args.command)
@@ -2197,6 +2197,21 @@ def cmd_exec(args, env: dict, home: Path) -> int:
                 tmp.unlink()
             tmp = None
 
+    def save(data):
+        nonlocal fd, tmp, last
+        if cap.spilled and fd is None and failure is None:
+            try:
+                fd, tmp = _open_spool(adir, name)
+                _write_all(fd, header.encode("utf-8"))
+            except OSError as exc:
+                fail(exc)
+        if data and fd is not None:
+            try:
+                _write_all(fd, data)
+                last = data[-1:]
+            except OSError as exc:
+                fail(exc)
+
     def on_sigint(signum, frame):  # never raises, so a read in progress keeps its bytes
         nonlocal interrupts
         interrupts += 1
@@ -2216,20 +2231,8 @@ def cmd_exec(args, env: dict, home: Path) -> int:
                 chunk = os.read(out, wfspill.READ_CHUNK)
                 if not chunk:
                     break
-                data = cap.feed(chunk)
-                if cap.spilled and fd is None and failure is None:
-                    try:
-                        fd, tmp = _open_spool(adir, name)
-                        _write_all(fd, header.encode("utf-8"))
-                    except OSError as exc:
-                        fail(exc)
-                if data and fd is not None:
-                    try:
-                        _write_all(fd, data)
-                        last = data[-1:]
-                    except OSError as exc:
-                        fail(exc)
-            cap.finish()
+                save(cap.feed(chunk))
+            save(cap.finish())
         except Exception as exc:  # a wrapper bug: report it, keep draining, keep the code
             fail(f"internal error: {exc!r}")
             with contextlib.suppress(OSError):
@@ -2248,11 +2251,12 @@ def cmd_exec(args, env: dict, home: Path) -> int:
         note = " (interrupted)"
     try:
         if not cap.spilled and failure is None:  # small: nothing was spooled, nothing is saved
-            text = wfspill.sanitize_block(bytes(cap.inline))
+            text = bytes(cap.inline).decode("utf-8")  # already clean
             sys.stdout.write(text)
             if note:
                 print(("" if text.endswith("\n") or not text else "\n")
                       + f"[aw exec] exit {code}{note}")
+            sys.stdout.flush()  # here, not at exit, where a closed stdout would set the code
             return code
         total = cap.excerpt.nbytes
         cap_note = f"; ARTIFACT CAPPED at {cap.saved} of {total} bytes" if cap.capped else ""
@@ -2277,11 +2281,25 @@ def cmd_exec(args, env: dict, home: Path) -> int:
             print(f"[aw exec] exit {code}{note}")
         else:
             print(f"[aw exec] exit {code}{note}; full output: {_printable(str(path))}{cap_note}")
+        sys.stdout.flush()
     except Exception as exc:  # the same rule: the report may fail, the exit code may not
         fail(exc)
-        print(f"[aw exec] internal error while reporting: {_printable(repr(exc))}")
-        print(f"[aw exec] exit {code}{note}")
+        try:
+            print(f"[aw exec] internal error while reporting: {_printable(repr(exc))}")
+            print(f"[aw exec] exit {code}{note}")
+            sys.stdout.flush()
+        except Exception:  # stdout itself is gone (a closed pipe)
+            _drop_stdout()
     return code
+
+
+def _drop_stdout() -> None:
+    """Point stdout at the null device, so the interpreter's final flush of what is still
+    buffered cannot fail and replace the exit code."""
+    with contextlib.suppress(Exception):
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, sys.stdout.fileno())
+        os.close(null)
 
 
 def _resolve_artifact(arg: str, adir: Path) -> Path:
