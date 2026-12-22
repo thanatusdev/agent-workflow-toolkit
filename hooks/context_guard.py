@@ -44,8 +44,18 @@ except ImportError:
 TAIL_BYTES = 2_000_000  # the last usage record is near the end; never read a whole transcript
 
 
+def _count(value) -> int:
+    """A token count: a whole number of at least 0 (or absent); anything else is malformed."""
+    if value is None:
+        return 0
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 10**12:
+        raise ValueError("malformed token count")
+    return value
+
+
 def last_usage(transcript: Path) -> tuple[int, str | None] | None:
-    """(input-side tokens, model id) of the last main-thread API call in the transcript."""
+    """(input-side tokens, model id) of the last main-thread API call in the transcript, or None
+    when there is none or its usage record is malformed (never an exception about its content)."""
     with transcript.open("rb") as fh:
         fh.seek(0, os.SEEK_END)
         fh.seek(max(0, fh.tell() - TAIL_BYTES))
@@ -55,17 +65,27 @@ def last_usage(transcript: Path) -> tuple[int, str | None] | None:
             continue
         try:
             entry = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue  # the first line of the tail is usually cut
+        if not isinstance(entry, dict):
+            continue
         msg = entry.get("message")
         if entry.get("type") != "assistant" or entry.get("isSidechain") or not isinstance(msg, dict):
             continue
         usage = msg.get("usage") or {}
         if usage:
+            if not isinstance(usage, dict):
+                return None
+            try:
+                tokens = sum(_count(usage.get(k)) for k in
+                             ("input_tokens", "cache_creation_input_tokens",
+                              "cache_read_input_tokens"))
+            except ValueError:
+                return None
             model = msg.get("model")
-            return (sum(int(usage.get(k) or 0) for k in
-                        ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")),
-                    model if isinstance(model, str) and model else None)
+            ok = isinstance(model, str) and 0 < len(model) <= 200 \
+                and all(c.isprintable() and not c.isspace() for c in model)
+            return tokens, (model if ok else None)
     return None
 
 
@@ -95,7 +115,7 @@ def _pairs(pairs: list) -> dict:
     out: dict = {}
     for key, value in pairs:
         if key in out:
-            raise ValueError(f"duplicate key {key!r}")
+            raise ValueError("duplicate key")
         out[key] = value
     return out
 
@@ -104,22 +124,38 @@ def _no_constant(name: str):
     raise ValueError(f"{name} is not JSON")
 
 
-def read_policy(path, untrusted: bool = False) -> dict | None:
-    """The validated context.json, or None when the file does not exist. Anything else raises
-    ValueError (a message with no file content). `untrusted`: a project file, which may not be
-    a symlink nor sit in a symlinked directory. Never blocks on a FIFO."""
-    path = Path(path)
-    if untrusted and os.path.islink(path.parent):
-        raise ValueError("the directory is a symlink")
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | (getattr(os, "O_NOFOLLOW", 0) if untrusted else 0)
+def _open_policy(path: Path, untrusted: bool) -> int | None:
+    """An fd for the file, or None when it does not exist. A project (untrusted) file is opened
+    relative to its directory's own no-follow descriptor, so neither the directory nor the file
+    can be a symlink, even if one is swapped in while we run."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | (nofollow if untrusted else 0)
+    dfd = None
     try:
-        fd = os.open(path, flags)
+        if untrusted and nofollow and os.open in os.supports_dir_fd:
+            dfd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow)
+            return os.open(path.name, flags, dir_fd=dfd)
+        if untrusted and os.path.islink(path.parent):
+            raise ValueError("the directory is a symlink")
+        return os.open(path, flags)
     except FileNotFoundError:
         if os.path.islink(path):
             raise ValueError("a symlink to a missing file") from None
         return None
     except OSError as exc:
         raise ValueError(f"cannot open ({exc.strerror or 'error'})") from None
+    finally:
+        if dfd is not None:
+            os.close(dfd)
+
+
+def read_policy(path, untrusted: bool = False) -> dict | None:
+    """The validated context.json, or None when the file does not exist. Anything else raises
+    ValueError (a message with no file content). `untrusted`: a project file, which may not be
+    a symlink nor sit in a symlinked directory. Never blocks on a FIFO."""
+    fd = _open_policy(Path(path), untrusted)
+    if fd is None:
+        return None
     try:
         with os.fdopen(fd, "rb") as fh:
             if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
@@ -154,7 +190,7 @@ def _check_layer(layer, where: str, models: bool) -> None:
             if isinstance(value, bool) or not isinstance(value, int) or not lo <= value <= hi:
                 raise ValueError(f"{where}.{key} must be a whole number from {lo} to {hi}")
         else:
-            raise ValueError(f"{where}: unknown key {key!r}")
+            raise ValueError(f"{where}: unknown key")
 
 
 def validate_policy(doc) -> dict:
@@ -162,7 +198,7 @@ def validate_policy(doc) -> dict:
         raise ValueError("must be a JSON object")
     for key in doc:
         if key not in ("version", "default", "providers"):
-            raise ValueError(f"unknown key {key!r}")
+            raise ValueError("unknown key")
     if isinstance(doc.get("version"), bool) or doc.get("version") != 1:
         raise ValueError("version must be 1")
     if "default" in doc:
@@ -172,7 +208,7 @@ def validate_policy(doc) -> dict:
         raise ValueError("providers must be an object")
     for name, layer in providers.items():
         if name not in POLICY_PROVIDERS:
-            raise ValueError(f"unknown provider {name!r}")
+            raise ValueError("unknown provider")
         _check_layer(layer, f"providers.{name}", True)
     return doc
 
@@ -237,15 +273,26 @@ def policy_values(model: str | None) -> dict:
         return dict(POLICY_DEFAULTS)
 
 
+def global_policy_path(xdg: str | None, home: str | None) -> Path | None:
+    """The one rule for the user's context.json (the hook and `workflow.py context` both use it):
+    an absolute XDG_CONFIG_HOME, else an absolute HOME/.config (a relative value is ignored),
+    else no global layer. No tilde
+    expansion and no relative path, which would resolve inside whatever checkout is current."""
+    for base in (xdg, f"{home}/.config" if home else None):
+        if base and os.path.isabs(base):
+            return Path(base) / "agent-workflow" / "context.json"
+    return None
+
+
 def _global_policy_path() -> Path | None:
-    xdg, home = os.environ.get("XDG_CONFIG_HOME"), os.environ.get("HOME")
-    base = Path(xdg) if xdg else Path(home) / ".config" if home else None
-    return base / "agent-workflow" / "context.json" if base else None
+    return global_policy_path(os.environ.get("XDG_CONFIG_HOME"), os.environ.get("HOME"))
 
 
 def _project_policy_path() -> Path | None:
     project = os.environ.get("CLAUDE_PROJECT_DIR")
-    return Path(project) / ".agent-workflow" / "context.json" if project else None
+    if not project or not os.path.isabs(project):
+        return None  # a relative path would depend on the current directory
+    return Path(project) / ".agent-workflow" / "context.json"
 
 
 def message(tokens: int) -> str:

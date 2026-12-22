@@ -21,6 +21,12 @@ def _stale(th: dict, signals: dict) -> list[str]:
     return reasons
 
 
+def reset_line(th: dict) -> int:
+    """The context size a recorded climb must fall below to count as a compaction: the lower of
+    the warn and compact lines (any order of the thresholds is allowed)."""
+    return min(th["warn"], th["compact"]) if th["compact"] > 0 else th["warn"]
+
+
 def select(tokens: int | None, th: dict, signals: dict, state: dict | None,
            compaction_level: str, quota: dict,
            provider: str = "this provider") -> tuple[str, list[str]]:
@@ -55,7 +61,7 @@ def select(tokens: int | None, th: dict, signals: dict, state: dict | None,
                                         f"(max_compactions {cap})"]
         if state.get("compact_pending"):
             return "checkpoint_fresh", [f"{head}, but compaction was already recommended on "
-                                        f"this climb and the context stayed above warn {warn}: "
+                                        f"this climb and the context stayed above {reset_line(th)}: "
                                         "not repeating compaction"]
         return "compact", [f"{head} and below handoff {handoff}; compactions done {done} of {cap}"]
     if tokens >= warn:
@@ -69,7 +75,8 @@ def settle(state: dict | None, tokens: int | None, th: dict) -> dict:
     out.setdefault("compactions", 0)
     out.setdefault("compact_pending", False)
     prev = out.get("tokens")
-    if tokens is not None and isinstance(prev, int) and prev >= th["warn"] and tokens < th["warn"]:
+    line = reset_line(th)
+    if tokens is not None and isinstance(prev, int) and prev >= line and tokens < line:
         out["compactions"] = int(out["compactions"]) + 1
         out["compact_pending"] = False
     return out

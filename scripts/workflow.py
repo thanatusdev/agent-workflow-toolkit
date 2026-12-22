@@ -2036,51 +2036,173 @@ def _guard():
 
 
 def _context_layers(guard, top: Path | None, home: Path, env: dict) -> tuple[dict | None, dict | None]:
+    """(global, project) policy documents; a bad file is a refusal naming it, never its content."""
     docs = []
-    paths = routing_config_paths(top, home, env, "context.json")
-    for i, path in enumerate(paths + [None] * (2 - len(paths))):
+    paths = (guard.global_policy_path(env.get("XDG_CONFIG_HOME"), str(home)),
+             top / ".agent-workflow" / "context.json" if top is not None else None)
+    for untrusted, path in enumerate(paths):
         if path is None:
             docs.append(None)
             continue
         try:
-            docs.append(guard.read_policy(path, untrusted=i == 1))
+            docs.append(guard.read_policy(path, untrusted=bool(untrusted)))
         except (ValueError, OSError) as exc:
             raise Refused(f"{_visible(str(path))}: {_visible(str(exc))}") from None
     return docs[0], docs[1]
 
 
+# Git for the signals must stay local: no lazy fetch of a missing object from a promisor
+# remote, no transport at all, no prompt.
+GIT_LOCAL_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_TERMINAL_PROMPT": "0",
+                 "GIT_OPTIONAL_LOCKS": "0"}
+
+
 def _git_signal(cwd: Path, *argv: str) -> subprocess.CompletedProcess | None:
     try:
-        return subprocess.run(["git", "-C", str(cwd), *argv], capture_output=True, text=True,
-                              timeout=GIT_SIGNAL_TIMEOUT)
+        return subprocess.run(["git", "-C", str(cwd), *argv], capture_output=True,
+                              timeout=GIT_SIGNAL_TIMEOUT, env={**os.environ, **GIT_LOCAL_ENV})
     except (OSError, subprocess.SubprocessError):
         return None
 
 
 def _git_text(cwd: Path, *argv: str) -> str | None:
+    """Trimmed stdout, or None on failure or when it is not valid UTF-8."""
     r = _git_signal(cwd, *argv)
-    return r.stdout.strip() if r is not None and r.returncode == 0 else None
-
-
-def _context_state_path(home: Path, env: dict, session: str) -> Path:
-    return state_dir(home, env) / "context" / f"{session}.json"
-
-
-def _read_context_state(path: Path) -> dict | None:
-    if not path.exists():
+    if r is None or r.returncode != 0:
         return None
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        doc = None
-    ok = isinstance(doc, dict) and doc.get("version") == 1 \
-        and isinstance(doc.get("compactions", 0), int) \
-        and not isinstance(doc.get("compactions", 0), bool) \
-        and isinstance(doc.get("tokens", 0), int) and not isinstance(doc.get("tokens", 0), bool) \
-        and all(doc.get(k) is None or isinstance(doc.get(k), str) for k in ("branch", "head"))
+        return r.stdout.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+
+
+CONTEXT_STATE_MAX = 64 * 1024
+CONTEXT_STATE_KEYS = ("version", "provider", "model", "branch", "head", "tokens", "strategy",
+                      "compactions", "compact_pending", "observed_at")
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_DIRFD = bool(_NOFOLLOW) and os.open in os.supports_dir_fd and os.replace in os.supports_dir_fd
+
+
+def _state_refusal(what: str) -> Refused:
+    return Refused(f"context state {what}; remove it")
+
+
+def _context_state_dir(root: Path, create: bool) -> int | None:
+    """An fd for <state dir>/context, which must be a real directory (never a symlink); None when
+    it does not exist and `create` is false."""
+    d = root / "context"
+    try:
+        if create:
+            root.mkdir(parents=True, exist_ok=True)
+            try:
+                os.mkdir(d, 0o700)
+            except FileExistsError:
+                pass
+        return os.open(d, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise _state_refusal("directory is not a plain directory") from None
+
+
+def _check_context_state(doc) -> dict:
+    def whole(v, hi=10**12):
+        return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= hi
+
+    def text(v, pattern=None):
+        return v is None or (isinstance(v, str) and 0 < len(v) <= 255 and v.isprintable()
+                             and (pattern is None or re.fullmatch(pattern, v) is not None))
+
+    ok = (isinstance(doc, dict) and set(doc) <= set(CONTEXT_STATE_KEYS)
+          and doc.get("version") == 1 and not isinstance(doc.get("version"), bool)
+          and whole(doc.get("compactions", 0), 1000) and whole(doc.get("tokens", 0))
+          and whole(doc.get("observed_at", 0)) and isinstance(doc.get("compact_pending", False), bool)
+          and text(doc.get("branch")) and text(doc.get("head"), r"[0-9a-f]{40}|[0-9a-f]{64}")
+          and text(doc.get("model")) and doc.get("provider") in (None, *wfgraph.providers.PROVIDERS)
+          and doc.get("strategy") in (None, *wfcontext.STRATEGIES))
     if not ok:
-        raise Refused(f"context state {_visible(str(path))} is unreadable or malformed; remove it")
+        raise _state_refusal("file is malformed")
     return doc
+
+
+def _read_context_state(root: Path, session: str) -> dict | None:
+    name = f"{session}.json"
+    if _DIRFD:
+        dfd = _context_state_dir(root, False)
+        if dfd is None:
+            return None
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | _NOFOLLOW, dir_fd=dfd)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise _state_refusal("file is not a plain file") from None
+        finally:
+            os.close(dfd)
+    else:
+        path = root / "context" / name
+        if os.path.islink(path) or os.path.islink(path.parent):
+            raise _state_refusal("path is a symlink")
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise _state_refusal("file is unreadable") from None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise _state_refusal("file is not a plain file")
+            raw = fh.read(CONTEXT_STATE_MAX + 1)
+    except OSError:
+        raise _state_refusal("file is unreadable") from None
+    if len(raw) > CONTEXT_STATE_MAX:
+        raise _state_refusal("file is too large")
+    try:
+        doc = wfgraph.providers.load_json(raw.decode("utf-8"))  # no duplicate keys, NaN or depth
+    except ValueError:
+        raise _state_refusal("file is malformed") from None
+    return _check_context_state(doc)
+
+
+def _write_context_state(root: Path, session: str, doc: dict) -> Path:
+    """Replace <state>/context/<session>.json (mode 0600) inside the validated directory."""
+    data = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode()
+    name = f"{session}.json"
+    try:
+        if not _DIRFD:
+            d = root / "context"
+            root.mkdir(parents=True, exist_ok=True)
+            d.mkdir(mode=0o700, exist_ok=True)
+            if os.path.islink(d) or os.path.islink(d / name):
+                raise _state_refusal("path is a symlink")
+            atomic_write(d / name, data, 0o600)
+            return d / name
+        dfd = _context_state_dir(root, True)
+        tmp = f".{session}.{os.urandom(6).hex()}.tmp"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW, 0o600, dir_fd=dfd)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+            except BaseException:
+                try:
+                    os.unlink(tmp, dir_fd=dfd)
+                except OSError:
+                    pass
+                raise
+            try:
+                os.fsync(dfd)
+            except OSError:
+                pass
+        finally:
+            os.close(dfd)
+    except OSError as exc:
+        raise Refused(f"cannot record the context state: {exc.strerror or 'error'}") from None
+    return root / "context" / name
 
 
 def _transcript_signals(guard, path: Path) -> tuple[int | None, str | None, float | None]:
@@ -2101,9 +2223,10 @@ def _transcript_signals(guard, path: Path) -> tuple[int | None, str | None, floa
             continue
         try:
             entry = json.loads(raw)
-        except ValueError:
-            continue
-        t = wfbudget._parse_time(entry.get("timestamp")) if isinstance(entry, dict) else None
+            ts = entry.get("timestamp") if isinstance(entry, dict) else None
+            t = wfbudget._parse_time(ts) if isinstance(ts, str) else None
+        except (ValueError, RecursionError, OverflowError, OSError):
+            continue  # malformed or out-of-range: never an error that could quote the line
         if t is not None:
             stamp = t
             break
@@ -2140,7 +2263,9 @@ def _decimal(text: str) -> int:
 
 
 def cmd_context(args, env: dict, home: Path) -> int:
-    provider = args.provider
+    provider = args.provider or ("claude" if args.transcript else None)
+    if provider is None:
+        raise Refused("--provider is required (or --transcript, which implies claude)")
     if provider not in wfgraph.providers.PROVIDERS:
         raise Refused(f"unknown provider {_visible(provider)!r}")
     _check_token("model", args.model)
@@ -2182,8 +2307,8 @@ def cmd_context(args, env: dict, home: Path) -> int:
         tokens_why = ("pass --tokens, read from /status or /context" if provider != "claude"
                       else "pass --tokens or --transcript")
 
-    state_path = _context_state_path(home, env, session) if session else None
-    state = _read_context_state(state_path) if state_path else None
+    state_root = state_dir(home, env)
+    state = _read_context_state(state_root, session) if session else None
     no_obs = "no recorded observation; use --session K --apply"
 
     signals: dict = {}
@@ -2258,10 +2383,17 @@ def cmd_context(args, env: dict, home: Path) -> int:
     for r in reasons:
         print(f"why: {r}")
     if args.apply:
-        new = wfcontext.advance(state, tokens, values, strategy, now, head, branch, provider, model)
-        state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        atomic_write(state_path, (json.dumps(new, indent=2, sort_keys=True) + "\n").encode(), 0o600)
-        print(f"Recorded: {state_path}")
+        # The baseline moves only when the signal confirms it is still the same session: a
+        # fired or unavailable task_switch/head_drift keeps the recorded branch and head, so a
+        # stale session stays stale until a new session key starts.
+        old = state or {}
+        keep_branch = bool(old) and signals.get("task_switch") is not False
+        keep_head = bool(old) and signals.get("head_drift") is not False
+        rec_branch = (old.get("branch") or branch) if keep_branch else (branch or old.get("branch"))
+        rec_head = (old.get("head") or head) if keep_head else (head or old.get("head"))
+        new = wfcontext.advance(state, tokens, values, strategy, now, rec_head, rec_branch,
+                                provider, model)
+        print(f"Recorded: {_visible(str(_write_context_state(state_root, session, new)))}")
     else:
         print("Dry run: observation not recorded (--session K --apply)")
     return OK if strategy == "continue" else CHANGES
@@ -5399,7 +5531,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = common(sub.add_parser("context", help="recommend continue, compact, a fresh session or "
                                               "a provider transfer for a session (writes only "
                                               "with --apply, state dir only)"), False)
-    p.add_argument("--provider", required=True, help=f"one of: {', '.join(wfgraph.providers.PROVIDERS)}")
+    p.add_argument("--provider", help=f"(required unless --transcript, which implies claude) one of: {', '.join(wfgraph.providers.PROVIDERS)}")
     p.add_argument("--model", help="the model id (exact match against context.json)")
     p.add_argument("--tokens", type=_decimal, help="context size in tokens (decimal, at least 0)")
     p.add_argument("--transcript", help="a Claude Code transcript to read the size, model and "

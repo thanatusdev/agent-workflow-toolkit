@@ -3318,6 +3318,35 @@ class ContextGuardTests(unittest.TestCase):
         self.assertEqual(guard.POLICY_PROVIDERS, tuple(wf.wfgraph.providers.PROVIDERS))
         self.assertEqual(set(guard.POLICY_DEFAULTS), set(guard.POLICY_RANGES))
 
+    def test_policy_relative_or_tilde_global_path_is_ignored(self):
+        proj = self.tmp / "proj"
+        (proj / "local" / "agent-workflow").mkdir(parents=True)
+        (proj / "local" / "agent-workflow" / "context.json").write_text(
+            '{"version": 1, "default": {"warn": 10000000, "compact": 10000000}}')
+        self.write_model(190_000, "m-0")
+        ev = {"session_id": "rel", "transcript_path": str(self.transcript),
+              "hook_event_name": "PostToolUse"}
+        for xdg in ("local", "~/local"):
+            ev["session_id"] = "rel" + str(len(xdg))
+            r = subprocess.run([sys.executable, "-I", str(GUARD_PATH)], input=json.dumps(ev),
+                               capture_output=True, text=True, cwd=proj,
+                               env={"PATH": os.environ.get("PATH", ""), "TMPDIR": str(self.tmp),
+                                    "XDG_CONFIG_HOME": xdg, "HOME": str(proj)})
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("about 190k", r.stdout, xdg)  # the built-in warn still applies
+
+    def test_malformed_usage_is_silent_in_the_hook(self):
+        for bad in ("PRIVATE_MARKER", -5, True):
+            line = json.loads(usage_line(900_000))
+            line["message"]["usage"]["input_tokens"] = bad
+            self.transcript.write_text(json.dumps(line) + "\n")
+            r = subprocess.run([sys.executable, "-I", str(GUARD_PATH)], capture_output=True,
+                               text=True, input=json.dumps({
+                                   "session_id": "mal", "transcript_path": str(self.transcript),
+                                   "hook_event_name": "PostToolUse"}),
+                               env={"PATH": os.environ.get("PATH", ""), "TMPDIR": str(self.tmp)})
+            self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
+
     def test_last_usage_returns_tokens_and_model(self):
         self.write_model(155_000, "m-9")
         guard = wf._guard()
@@ -3416,12 +3445,12 @@ class ContextCommandTests(Base):
         self.assertIn("why: idle", out)
 
     def test_exit_1_for_each_pending_strategy(self):
-        self.assertEqual(self.ctx("--provider", "codex", "--tokens", "190000")[2]["strategy"],
-                         "compact")
+        code, _, kv = self.ctx("--provider", "codex", "--tokens", "190000")
+        self.assertEqual((code, kv["strategy"]), (1, "compact"))
         code, _, kv = self.ctx("--provider", "codex", "--tokens", "250000")
         self.assertEqual((code, kv["strategy"]), (1, "checkpoint_fresh"))
         code, _, kv = self.ctx("--provider", "antigravity", "--tokens", "190000")
-        self.assertEqual(code, 0 if kv["strategy"] == "continue" else 1)
+        self.assertEqual((code, kv["strategy"]), (1, "checkpoint_fresh"))
         code, _, kv = self.ctx("--provider", "gemini", "--tokens", "190000")
         self.assertEqual((code, kv["strategy"]), (1, "checkpoint_fresh"))  # no compaction command
 
@@ -3538,6 +3567,185 @@ class ContextCommandTests(Base):
             self.assertIn("Use this session for this task only: start a fresh one for unrelated "
                           "work, and pass state between workers through the task record or "
                           "handoff, not shared chat.", text)
+
+    # ---- review round 1
+    def test_git_signals_never_lazy_fetch(self):
+        origin = self.tmp / "origin"
+        origin.mkdir()
+        git(origin, "init", "-q", "-b", "main")
+        git(origin, "commit", "-q", "--allow-empty", "-m", "only-there")
+        sha = subprocess.run(["git", "-C", str(origin), "rev-parse", "HEAD"], capture_output=True,
+                             text=True).stdout.strip()
+        git(self.repo, "remote", "add", "origin", str(origin))
+        git(self.repo, "config", "extensions.partialClone", "origin")
+        git(self.repo, "config", "remote.origin.promisor", "true")
+        git(self.repo, "config", "remote.origin.partialclonefilter", "blob:none")
+        has = lambda: subprocess.run(  # noqa: E731 - the check itself must not fetch either
+            ["git", "-C", str(self.repo), "cat-file", "-e", sha], capture_output=True,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}).returncode == 0
+        self.assertFalse(has())
+        code, out, kv = self.ctx("--provider", "codex", "--tokens", "1", "--base", sha)
+        self.assertEqual(code, 0, out)
+        self.assertTrue(kv["base_drift"].startswith("unavailable"), out)
+        self.assertFalse(has(), "a dry run fetched an object")
+
+    def test_stale_session_stays_stale_after_recording(self):
+        args = ("--provider", "codex", "--tokens", "1000", "--session", "k")
+        self.ctx(*args, "--apply")
+        git(self.repo, "checkout", "-q", "-b", "elsewhere")
+        for _ in range(3):
+            code, _, kv = self.ctx(*args, "--apply")
+            self.assertEqual((code, kv["task_switch"]), (1, "yes"))
+        self.assertEqual(json.loads(self.state_file().read_text())["branch"], "main")
+        git(self.repo, "checkout", "-q", "main")
+        self.assertEqual(self.ctx(*args)[0], 0)  # back on the recorded branch
+        # a backward HEAD reset stays stale too
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "two")
+        self.ctx(*args, "--apply")
+        git(self.repo, "reset", "-q", "--hard", "HEAD~1")
+        for _ in range(2):
+            code, _, kv = self.ctx(*args, "--apply")
+            self.assertEqual((code, kv["head_drift"]), (1, "yes"))
+        git(self.repo, "checkout", "-q", "-B", "main", "HEAD@{1}") if False else None
+
+    def test_recording_outside_git_keeps_the_baseline(self):
+        args = ("--provider", "codex", "--tokens", "1000", "--session", "k")
+        self.ctx(*args, "--apply")
+        before = json.loads(self.state_file().read_text())
+        outside = self.tmp / "nogit"
+        outside.mkdir()
+        code, out = self.cli("context", "--repo", str(outside), *args, "--apply")
+        self.assertEqual(code, 0, out)
+        after = json.loads(self.state_file().read_text())
+        self.assertEqual((after["branch"], after["head"]), (before["branch"], before["head"]))
+        self.assertTrue(after["head"])
+
+    def test_global_path_must_be_absolute(self):
+        (self.repo / "local" / "agent-workflow").mkdir(parents=True)
+        (self.repo / "local" / "agent-workflow" / "context.json").write_text(
+            '{"version": 1, "default": {"warn": 10000000, "compact": 10000000}}')
+        env = dict(self.env, XDG_CONFIG_HOME="local")
+        cwd = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, cwd)
+        code, out, kv = self.ctx("--provider", "codex", "--tokens", "190000", env=env)
+        self.assertIn("compact=180000 (builtin)", kv["thresholds"])
+        self.assertEqual(kv["strategy"], "compact")
+        env = dict(self.env, XDG_CONFIG_HOME="~/x")
+        self.assertIn("warn=150000 (builtin)", self.ctx("--provider", "codex", env=env)[2]["thresholds"])
+        guard = wf._guard()
+        self.assertIsNone(guard.global_policy_path("local", None))
+        self.assertIsNone(guard.global_policy_path("~/x", "rel"))
+        self.assertEqual(guard.global_policy_path("local", "/h"),
+                         Path("/h/.config/agent-workflow/context.json"))
+        self.assertEqual(guard.global_policy_path("/x", "/h"),
+                         Path("/x/agent-workflow/context.json"))
+
+    def test_state_paths_are_refused_not_followed(self):
+        args = ("--provider", "codex", "--tokens", "1000", "--session", "k", "--apply")
+        root = self.tmp / "state"
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        root.mkdir()
+        (root / "context").symlink_to(elsewhere)
+        self.assertEqual(self.ctx(*args)[0], 2)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        (root / "context").unlink()
+        (root / "context").mkdir()
+        (elsewhere / "t.json").write_text("{}")
+        (root / "context" / "k.json").symlink_to(elsewhere / "t.json")
+        self.assertEqual(self.ctx(*args)[0], 2)
+        self.assertEqual((elsewhere / "t.json").read_text(), "{}")
+        (root / "context" / "k.json").unlink()
+        os.mkfifo(root / "context" / "k.json")
+        self.assertEqual(self.ctx(*args)[0], 2)  # no hang
+        (root / "context" / "k.json").unlink()
+        (root / "context").rmdir()
+        root.rmdir()
+        root.write_text("not a directory")
+        code, out, _ = self.ctx(*args)
+        self.assertEqual(code, 2, out)
+        self.assertNotIn("Traceback", out)
+
+    def test_corrupt_state_is_refused(self):
+        self.ctx("--provider", "codex", "--tokens", "1", "--session", "k", "--apply")
+        good = json.loads(self.state_file().read_text())
+        bads = [dict(good, compactions=-1), dict(good, head="a\x00b"), dict(good, head="main"),
+                dict(good, compact_pending="no"), dict(good, version=True),
+                dict(good, strategy="bogus"), dict(good, extra=1), dict(good, tokens=-5)]
+        raws = [json.dumps(b) for b in bads] + ["[" * 3000 + "]" * 3000,
+                '{"version": 1, "version": 1}', "[]", "x" * 70_000]
+        for raw in raws:
+            self.state_file().write_text(raw)
+            code, out, _ = self.ctx("--provider", "codex", "--tokens", "1", "--session", "k")
+            self.assertEqual(code, 2, raw[:60])
+            self.assertIn("remove it", out)
+            self.assertNotIn("Traceback", out)
+
+    def test_malformed_transcript_is_unavailable_and_content_free(self):
+        for bad in ("PRIVATE_MARKER", -5, True, 1.5, [1], {"a": "PRIVATE_MARKER"}):
+            line = json.loads(usage_line(1000))
+            line["message"]["usage"]["input_tokens"] = bad
+            self.tpath.write_text(json.dumps(line) + "\n")
+            code, out, kv = self.ctx("--provider", "claude", "--transcript", str(self.tpath))
+            self.assertEqual(code, 0, out)
+            self.assertTrue(kv["tokens"].startswith("unavailable"), (bad, out))
+            self.assertNotIn("PRIVATE_MARKER", out)
+        self.assertIsNone(wf._guard().last_usage(self.tpath))
+        self.tpath.write_text('[ "usage" ]\n' + "[" * 3000 + '"usage"' + "]" * 3000 + "\n"
+                              '{"timestamp": {"PRIVATE_MARKER": 1}, "x": "usage"}\n'
+                              '{"timestamp": "9999-12-31T23:59:59-23:59"}\n')
+        code, out, kv = self.ctx("--provider", "claude", "--transcript", str(self.tpath))
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("PRIVATE_MARKER", out)
+
+    def test_transcript_implies_claude(self):
+        self.tpath.write_text(usage_line(1000))
+        code, out, kv = self.ctx("--transcript", str(self.tpath))
+        self.assertEqual((code, kv["provider"], kv["tokens"]), (0, "claude", "1000"), out)
+        self.assertEqual(self.ctx("--tokens", "1")[0], 2)
+
+    def test_refusals_are_content_free_and_paths_escaped(self):
+        self.put(None, raw=json.dumps({"version": 1, "default": {"K" * 64_000: 1}}))
+        code, out, _ = self.ctx("--provider", "codex", "--tokens", "1")
+        self.assertEqual(code, 2)
+        self.assertLess(len(out), 1000)
+        self.put(None, raw='{"version": 1, "providers": {"%s": {}}}' % ("Z" * 5000))
+        code, out, _ = self.ctx("--provider", "codex", "--tokens", "1")
+        self.assertLess(len(out), 1000)
+        self.put({"version": 1})
+        env = dict(self.env, AGENT_WORKFLOW_STATE_DIR=str(self.tmp / "st\x1b[31mx"))
+        code, out, _ = self.ctx("--provider", "codex", "--tokens", "1", "--session", "k",
+                                "--apply", env=env)
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("\x1b", out)
+        self.assertIn("Recorded:", out)
+
+    def test_branch_with_undecodable_bytes_is_unavailable(self):
+        (self.repo / ".git" / "HEAD").write_bytes(b"ref: refs/heads/\xff\xfe\n")
+        code, out, _ = self.ctx("--provider", "codex", "--tokens", "1")
+        self.assertNotIn("Traceback", out)
+        self.assertIn(code, (0, 1))
+
+    def test_unordered_thresholds_still_count_compactions(self):
+        self.put({"version": 1, "default": {"warn": 200_000, "compact": 180_000,
+                                            "handoff": 400_000, "max_compactions": 2}})
+        args = ("--provider", "codex", "--session", "k", "--apply")
+        self.assertEqual(self.ctx(*args, "--tokens", "185000")[2]["strategy"], "compact")
+        _, _, kv = self.ctx(*args, "--tokens", "20000")
+        self.assertEqual(kv["compactions"], "1 of 2")
+        self.assertEqual(self.ctx(*args, "--tokens", "185000")[2]["strategy"], "compact")
+        self.assertEqual(json.loads(self.state_file().read_text())["compactions"], 1)
+
+    def test_project_file_swapped_for_a_symlink_after_the_check(self):
+        real = self.tmp / "alt"
+        real.mkdir()
+        (real / "context.json").write_text('{"version": 1, "default": {"warn": 100000}}')
+        (self.repo / ".agent-workflow").symlink_to(real)
+        guard = wf._guard()
+        with mock.patch.object(os.path, "islink", return_value=False):  # the race, simulated
+            with self.assertRaises(ValueError):
+                guard.read_policy(self.repo / ".agent-workflow" / "context.json", True)
 
 
 class SchedulerStartTests(unittest.TestCase):
