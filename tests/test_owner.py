@@ -227,3 +227,221 @@ class IdentityAndStamp(OwnerBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReleaseTests(OwnerBase):
+    def setUp(self):
+        super().setUp()
+        self.cwd = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, self.cwd)
+        self.scope = wf._task_scope("t1", self.root)
+        self.path = wf._owner_file(self.home, self.env, self.scope)
+        self.head = wf.git(self.root, "rev-parse", "HEAD")
+        self.hf = self.root / "docs/agent/tasks/t1/HANDOFF.md"
+
+    def handoff(self, text=None, path=None):
+        p = path or self.hf
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text if text is not None else f"branch main\nHEAD: {self.head[:9]}\n")
+        return p
+
+    def put(self, launch="started", handoff=None, status="active", worktree=True):
+        top, key = wf._worktree_identity(self.root)
+        cur = wfowner.lease("0123456789abcdef", "start", "implementer", "claude", None, None,
+                            "name:t1", top if worktree else None, key if worktree else None,
+                            "main", self.head, 1, handoff)
+        cur["launch"] = launch
+        wf._write_owner(self.path, wfowner.acquire(None, cur, "t1", self.scope, str(self.root)))
+
+    def rel(self, *extra):
+        return self.cli("release", "t1", *extra)
+
+    def test_dry_run_writes_nothing_and_apply_releases(self):
+        self.handoff()
+        code, out = self.rel()
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertFalse(wf._owners_dir(self.home, self.env).exists())
+        self.assertIn("Dry run", out)
+        self.assertEqual(self.rel("--apply")[0], wf.OK)
+        cur = wf._read_owner(self.path)["current"]
+        self.assertEqual((cur["status"], cur["agent"], cur["stamp"]["head"], cur["handoff"]["kind"]),
+                         ("released", None, self.head, "local"))
+        code, out = self.rel("--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("already released", out)
+
+    def test_json_output(self):
+        self.handoff()
+        code, out = self.rel("--apply", "--json")
+        doc = json.loads(out)
+        self.assertEqual((code, doc["task"], doc["handoff"]["kind"], doc["applied"]),
+                         (wf.OK, "t1", "local", True))
+        self.assertNotIn("sha256", doc["handoff"])
+
+    def test_no_handoff_is_allowed_with_a_warning(self):
+        code, out = self.rel("--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("warning: no handoff", out)
+        self.assertIsNone(wf._read_owner(self.path)["current"]["handoff"])
+
+    def test_local_handoff_must_name_the_state(self):
+        for text in ("nothing here", f"{self.head[:9]} only", "branch main only"):
+            self.handoff(text)
+            code, out = self.rel("--apply")
+            self.assertEqual(code, wf.REFUSED, text)
+            self.assertIn("does not name", out)
+        self.assertFalse(self.path.exists())
+        (self.root / "dirty.txt").write_text("x")
+        self.handoff()
+        code, out = self.rel("--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("dirty", out)
+        self.handoff(f"branch main HEAD {self.head[:9]} dirty: dirty.txt")
+        self.assertEqual(self.rel("--apply")[0], wf.OK)
+        self.assertTrue(wf._read_owner(self.path)["current"]["stamp"]["dirty"])
+
+    def test_handoff_path_rules(self):
+        real = self.handoff()
+        link = self.root / "link.md"
+        link.symlink_to(real)
+        outside = self.tmp / "out.md"
+        outside.write_text(f"main {self.head}")
+        big = self.root / "big.md"
+        big.write_text("x" * 70000)
+        binary = self.root / "bin.md"
+        binary.write_bytes(b"\xff\xfe")
+        for arg in (str(link), str(outside), str(big), str(binary), str(self.root),
+                    "http://example.com/x", "https://github.com/o/r/pull/1"):
+            code, out = self.rel("--handoff", arg, "--apply")
+            self.assertEqual(code, wf.REFUSED, arg)
+        self.assertFalse(self.path.exists())
+
+    def test_committed_handoff_may_name_its_parent_commit(self):
+        self.handoff()  # names the commit before the one that holds this file
+        tw.git(self.root, "add", "-A")
+        tw.git(self.root, "commit", "-q", "-m", "handoff")
+        self.assertNotEqual(wf.git(self.root, "rev-parse", "HEAD"), self.head)
+        self.assertEqual(self.rel("--apply")[0], wf.OK)
+        self.assertEqual(wf._read_owner(self.path)["current"]["stamp"]["head"],
+                         wf.git(self.root, "rev-parse", "HEAD"))
+
+    def test_named_ancestor_is_refused_when_other_files_changed(self):
+        self.handoff()
+        (self.root / "code.py").write_text("x")
+        tw.git(self.root, "add", "-A")
+        tw.git(self.root, "commit", "-q", "-m", "handoff and code")
+        code, out = self.rel("--apply")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertFalse(self.path.exists())
+
+    def test_github_handoff(self):
+        tw.git(self.root, "remote", "add", "origin", "git@github.com:Acme/Repo.git")
+        url = "https://github.com/acme/repo/issues/59#issuecomment-123"
+        for bad in ("https://github.com/acme/other/issues/59#issuecomment-1",
+                    "https://github.com/acme/repo/issues/58#issuecomment-1",
+                    "https://github.com/acme/repo/issues/59", "https://github.com/acme/repo"):
+            code, out = self.cli("release", "59", "--handoff", bad, "--apply")
+            self.assertEqual(code, wf.REFUSED, bad)
+        self.assertEqual(self.cli("release", "59", "--handoff", url)[0], wf.CHANGES)
+        code, out = self.cli("release", "59", "--handoff", url, "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("attested", out)
+        path = wf._owner_file(self.home, self.env, wf._task_scope("59", self.root))
+        h = wf._read_owner(path)["current"]["handoff"]
+        self.assertEqual((h["kind"], h["ref"], h["checked"]), ("github", url, False))
+
+    def test_github_handoff_for_a_non_issue_task_or_no_remote_is_refused(self):
+        url = "https://github.com/acme/repo/issues/59#issuecomment-123"
+        self.assertEqual(self.cli("release", "59", "--handoff", url, "--apply")[0], wf.REFUSED)
+        tw.git(self.root, "remote", "add", "origin", "https://github.com/acme/repo")
+        self.assertEqual(self.rel("--handoff", url, "--apply")[0], wf.REFUSED)
+
+    def test_other_worktree_is_refused(self):
+        self.put(worktree=True)
+        wt = self.tmp / "wt"
+        tw.git(self.root, "worktree", "add", "-q", "-b", "o", str(wt))
+        code, out = self.rel("--worktree", f"path:{wt}", "--apply")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("is for worktree", out)
+
+    def test_first_release_fills_in_the_worktree(self):
+        self.put(worktree=False)
+        self.handoff()
+        self.assertEqual(self.rel("--apply")[0], wf.OK)
+        cur = wf._read_owner(self.path)["current"]
+        self.assertEqual((cur["worktree"], cur["status"], cur["agent"]),
+                         (wf._worktree_identity(self.root)[0], "released", "claude"))
+
+    def test_re_release_updates_stamp_and_keeps_the_lease(self):
+        self.put()
+        self.handoff()
+        self.rel("--apply")
+        first = wf._read_owner(self.path)["current"]
+        tw.git(self.root, "commit", "-q", "--allow-empty", "-m", "more")
+        self.head = wf.git(self.root, "rev-parse", "HEAD")
+        self.handoff()
+        self.assertEqual(self.rel("--apply")[0], wf.OK)
+        second = wf._read_owner(self.path)["current"]
+        self.assertEqual((second["lease"], second["released_at"]), (first["lease"], first["released_at"]))
+        self.assertEqual(second["stamp"]["head"], self.head)
+
+    def test_the_handoff_a_started_lease_took_over_from_is_stale(self):
+        p = self.handoff()
+        self.put(launch="started", handoff={"kind": "local", "ref": str(p.resolve()),
+                 "sha256": wf.hashlib.sha256(p.read_bytes()).hexdigest(), "checked": True, "at": 1})
+        code, out = self.rel("--handoff", str(p), "--apply")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("took over from", out)
+        p.write_text(p.read_text() + "\nnew work noted\n")
+        self.assertEqual(self.rel("--handoff", str(p), "--apply")[0], wf.OK)
+
+    def test_a_takeover_that_never_started_can_release_with_the_same_handoff(self):
+        p = self.handoff()
+        h = {"kind": "local", "ref": str(p.resolve()),
+             "sha256": wf.hashlib.sha256(p.read_bytes()).hexdigest(), "checked": True, "at": 1}
+        for launch in ("unknown", "pending"):
+            self.put(launch=launch, handoff=h)
+            code, out = self.rel("--handoff", str(p), "--apply")
+            self.assertEqual(code, wf.OK, out)
+            cur = wf._read_owner(self.path)["current"]
+            self.assertEqual((cur["status"], cur["handoff"]["sha256"]), ("released", h["sha256"]))
+            self.put(launch=launch, handoff=h)
+            self.assertEqual(self.rel("--apply")[0], wf.OK)  # no --handoff: the old one is reused
+            self.assertEqual(wf._read_owner(self.path)["current"]["handoff"]["ref"], h["ref"])
+
+    def test_ownership_changed_during_the_command(self):
+        self.put()
+        self.handoff()
+        real = wf._owner_lock
+
+        @wf.contextlib.contextmanager
+        def racing(home, env):
+            with real(home, env):
+                d = wf._read_owner(self.path)
+                wf._write_owner(self.path, wfowner.release(d, d["current"]["lease"],
+                                wf._worktree_stamp(str(self.root)), None, 5))
+                yield
+        with mock.patch.object(wf, "_owner_lock", racing):
+            code, out = self.rel("--apply")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("ownership changed", out)
+
+    def test_unreadable_record_is_refused_and_a_task_in_another_repo_is_separate(self):
+        self.path.parent.mkdir(parents=True)
+        self.path.write_text("{")
+        code, out = self.rel("--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("unreadable", out)
+        self.assertNotEqual(wf._task_scope("t1", self.root), wf._task_scope("t1", self.tmp))
+
+    def test_escaping(self):
+        self.put()
+        self.handoff()
+        top = wf._worktree_identity(self.root)[0]
+        d = wf._read_owner(self.path)
+        d["current"]["worktree"] = top + "\x1b[31m\nforged"
+        d["current"]["key"] = None
+        wf._write_owner(self.path, d)
+        self.rel("--apply")
+        self.assertNotIn("\x1b", wf._lease_line(wf._read_owner(self.path)["current"]))

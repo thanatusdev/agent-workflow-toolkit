@@ -3561,6 +3561,225 @@ def _worktree_stamp(top: str, exclude: str | None = None) -> dict:
     return {"branch": branch, "head": head, "dirty": True, "fingerprint": h.hexdigest()[:16]}
 
 
+# ----- handoff matching, leases and `aw release`
+GITHUB_COMMENT_RE = re.compile(
+    r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/([1-9][0-9]{0,9})"
+    r"#issuecomment-([0-9]{1,20})")
+GITHUB_ORIGIN_RE = re.compile(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", re.I)
+
+
+def _ts(t) -> str:
+    return dt.datetime.fromtimestamp(int(t), dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+
+
+def _lease_line(cur: dict) -> str:
+    """The one summary of a lease that every message, `sessions` and `status` print."""
+    return _visible(
+        f"{cur['status']} {cur['agent'] or 'unknown agent'} {cur['model'] or 'default'} effort "
+        f"{cur['effort'] or 'default'}, lease {cur['lease'][:8]} since {_ts(cur['acquired_at'])} "
+        f"(aw {cur['via']}), launch {cur['launch']}"
+        + (" (launch outcome not recorded: aw stopped during the launch)"
+           if cur["launch"] == "pending" else "")
+        + f", worktree {cur['worktree'] or 'unresolved'}, session reference: not recorded")
+
+
+def _handoff_default(task: str) -> str | None:
+    return None if issue_number(task) else f"docs/agent/tasks/{task}/HANDOFF.md"
+
+
+def _local_handoff(path_arg: str, top: str, task: str) -> tuple[str, str, bytes]:
+    """(path relative to the real top, absolute path, bytes) of a local handoff, which must be a
+    regular non-symlink file inside the worktree of at most 64 KiB."""
+    bad = Refused("--handoff must be a HANDOFF.md path inside the worktree, or "
+                  f"https://github.com/<owner>/<repo>/issues/{issue_number(task) or '<n>'}"
+                  "#issuecomment-<n> for this repository's GitHub remote.")
+    realtop = os.path.realpath(top)
+    cand = os.path.abspath(path_arg)
+    real = os.path.realpath(cand)
+    if os.path.islink(cand) or not (real + os.sep).startswith(realtop + os.sep) or real == realtop:
+        raise bad
+    try:
+        st = os.lstat(real)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > HANDOFF_MAX:
+            raise bad
+        with open(real, "rb") as fh:
+            data = fh.read(HANDOFF_MAX + 1)
+        data.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise Refused(f"cannot read the handoff {_visible(path_arg)} (it must be a UTF-8 file of "
+                      "at most 64 KiB inside the worktree)") from None
+    return os.path.relpath(real, realtop), real, data
+
+
+def _accepted_heads(top: str, text: str, head: str, rel: str | None) -> list[str]:
+    """HEAD, plus the commits the handoff names that are ancestors of HEAD when the only path
+    changed since is the handoff file itself (a handoff cannot name the commit holding it)."""
+    heads = [head]
+    if not rel:
+        return heads
+    tried = 0
+    for tok in wfowner.hex_tokens(text):
+        if head.startswith(tok) or tried >= 8:
+            continue
+        full = _git_text(Path(top), "rev-parse", "--verify", "-q", f"{tok}^{{commit}}")
+        if not full or not re.fullmatch(HEAD_PATTERN, full) or full in heads:
+            continue
+        tried += 1
+        anc = _git_signal(Path(top), "merge-base", "--is-ancestor", full, head)
+        diff = _git_signal(Path(top), "diff", "--name-only", "-z", full, head)
+        if anc is not None and anc.returncode == 0 and diff is not None and diff.returncode == 0 \
+                and diff.stdout.decode("utf-8", "replace").split("\0")[:-1] == [rel]:
+            heads.append(full)
+    return heads
+
+
+def _handoff_ref(arg: str | None, top: str, task: str, stamp_fn) -> tuple[dict | None, dict]:
+    """(handoff record or None, stamp). `stamp_fn(exclude)` stamps the worktree leaving out a
+    local handoff. A local handoff must name the state; a GitHub one is attested only."""
+    arg = arg or None
+    if arg and GITHUB_COMMENT_RE.fullmatch(arg):
+        owner, repo, n, _ = GITHUB_COMMENT_RE.fullmatch(arg).groups()
+        origin = GITHUB_ORIGIN_RE.search(github_remote(Path(top)) or "")
+        if issue_number(task) != n or not origin or \
+                f"{origin.group(1)}/{origin.group(2)}".lower() != f"{owner}/{repo}".lower():
+            raise Refused("--handoff must be a HANDOFF.md path inside the worktree, or "
+                          f"https://github.com/<owner>/<repo>/issues/{issue_number(task) or '<n>'}"
+                          "#issuecomment-<n> for this repository's GitHub remote.")
+        return ({"kind": "github", "ref": arg, "sha256": None, "checked": False,
+                 "at": int(time.time())}, stamp_fn(None))
+    if arg is None:
+        d = _handoff_default(task)
+        if d and os.path.isfile(os.path.join(top, d)):
+            arg = os.path.join(top, d)
+        else:
+            return None, stamp_fn(None)
+    elif re.match(r"[a-z][a-z0-9+.-]*://", arg):
+        raise Refused("--handoff must be a HANDOFF.md path inside the worktree, or "
+                      f"https://github.com/<owner>/<repo>/issues/{issue_number(task) or '<n>'}"
+                      "#issuecomment-<n> for this repository's GitHub remote.")
+    rel, real, data = _local_handoff(arg, top, task)
+    stamp = stamp_fn(rel)
+    text = data.decode("utf-8")
+    problems = wfowner.names_state(text, stamp["branch"],
+                                   _accepted_heads(top, text, stamp["head"], rel), stamp["dirty"])
+    if problems:
+        raise Refused(f"{_visible(arg)} does not name {'; nor '.join(problems)}; update the "
+                      "handoff, then rerun.")
+    return ({"kind": "local", "ref": real, "sha256": hashlib.sha256(data).hexdigest(),
+             "checked": True, "at": int(time.time())}, stamp)
+
+
+def _handoff_label(h: dict | None) -> str:
+    if not h:
+        return "none"
+    if h["kind"] == "github":
+        return f"github {_visible(h['ref'])} (attested by the releasing agent, comment not read)"
+    return f"local {_visible(h['ref'])} (sha256 {h['sha256'][:12]})"
+
+
+def _resolve_target(args, env: dict) -> Path:
+    """The directory a release or status is about: --worktree's, else the current directory.
+    A name:/id: selector Orca cannot resolve is refused."""
+    if getattr(args, "worktree", None):
+        _check_selector(args.worktree)
+        target = _selector_repo(args.worktree, env, strict=True)
+        if target is None:
+            raise Refused(f"cannot resolve the worktree {_visible(args.worktree)} to a git "
+                          "checkout; use path:<dir>")
+        return target
+    return Path.cwd()
+
+
+def _check_selector(sel: str) -> None:
+    if not sel.isprintable() or len(sel) > 1024:
+        raise Refused("--worktree must be printable text of at most 1024 characters")
+
+
+def _lease_id() -> str:
+    return os.urandom(8).hex()
+
+
+def cmd_release(args, env: dict, home: Path) -> int:
+    task = issue_number(args.task_id) or args.task_id
+    if not issue_number(args.task_id):
+        check_task_id(args.task_id)
+    target = _resolve_target(args, env)
+    top, key = _worktree_identity(target)
+    repo = _repo_root(Path(top))
+    scope = _task_scope(task, repo)
+    path = _owner_file(home, env, scope)
+
+    def build(doc):
+        """(new record, handoff, stamp, note) for the record as read, or Refused."""
+        cur = doc["current"] if doc else None
+        if cur and cur["key"] and cur["key"] != key:
+            raise Refused(f"task {_visible(task)}'s lease is for worktree "
+                          f"{_visible(cur['worktree'])}, not {_visible(top)}; pass "
+                          f"--worktree path:{_visible(cur['worktree'])}.")
+        inherited = cur and cur["status"] == "active" and cur["handoff"]
+        want = args.handoff
+        reuse = bool(not want and inherited and cur["launch"] != "started")
+        if reuse:  # the takeover never started: the handoff it took over from still stands
+            want = inherited["ref"]
+        handoff, stamp = _handoff_ref(want, top, task, lambda ex: _worktree_stamp(top, ex))
+        if handoff and inherited and cur["launch"] == "started" and (
+                handoff["ref"] == inherited["ref"] and handoff["sha256"] == inherited["sha256"]):
+            raise Refused(f"{_visible(handoff['ref'])} is the handoff this lease took over from; "
+                          "write a new one.")
+        now = int(time.time())
+        if doc is None:  # no record at all: a legacy task enters the flow released
+            new = wfowner.lease(_lease_id(), "release", "legacy", None, None, None,
+                        f"path:{top}", top, key, stamp["branch"], stamp["head"], now)
+            doc = wfowner.acquire(None, new, task, scope, str(repo) if repo else None)
+            cur = doc["current"]
+        elif not cur["key"]:
+            doc = wfowner.bind(doc, cur["lease"], top, key, stamp["branch"])
+        return wfowner.release(doc, doc["current"]["lease"], stamp, handoff, now), handoff, stamp
+
+    doc = _read_owner(path)
+    new, handoff, stamp = build(doc)
+    changed = doc is None or _release_changed(doc, new)
+    if args.apply and changed:
+        with _owner_lock(home, env):
+            again = _read_owner(path)
+            if _owner_sig(again) != _owner_sig(doc):
+                raise Refused(f"task {_visible(task)}'s ownership changed while this command "
+                              f"ran (now: {_lease_line(again['current']) if again else 'none'}); "
+                              "nothing was recorded. Rerun it.")
+            _write_owner(path, new)
+    cur = new["current"]
+    out = {"version": 1, "task": task, "lease": cur["lease"], "worktree": top,
+           "applied": bool(args.apply and changed), "changed": changed,
+           "stamp": stamp, "handoff": ({k: handoff[k] for k in ("kind", "ref", "checked")}
+                                       if handoff else None)}
+    if args.json:
+        print(json.dumps(out, ensure_ascii=True, sort_keys=True))
+    else:
+        verb = ("released" if args.apply else "would release") if changed else "already released"
+        print(f"{verb}: task {_visible(task)}, lease {cur['lease'][:8]}")
+        print(f"worktree: {_visible(top)} (branch {_visible(stamp['branch'] or 'detached')}, HEAD "
+              f"{stamp['head'][:9]}, "
+              + (f"uncommitted changes, fingerprint {stamp['fingerprint']}"
+                 if stamp["dirty"] else "clean") + ")")
+        print(f"handoff: {_handoff_label(handoff)}")
+        if not handoff:
+            print("warning: no handoff recorded; aw switch will refuse until the task is "
+                  "released again with --handoff <comment URL or HANDOFF.md path>.")
+        if changed and not args.apply:
+            print("Dry run: nothing written; add --apply to release.")
+    return CHANGES if (changed and not args.apply) else OK
+
+
+def _owner_sig(doc: dict | None):
+    c = doc["current"] if doc else {}
+    return c.get("lease"), c.get("status"), c.get("launch")
+
+
+def _release_changed(old: dict, new: dict) -> bool:
+    a, b = old["current"], new["current"]
+    return any(a[k] != b[k] for k in ("status", "stamp", "handoff", "worktree", "key"))
+
+
 # --------------------------------------------------------------------------- bounded review
 # review-gate and review-record drive scripts/wfreview: checks first, then the state machine
 # decides whether, and with what scope, a reviewer is called. State lives under the state dir.
@@ -5822,6 +6041,16 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--complexity", default="medium",
                            choices=sorted(wfreview.DEFAULT_POLICY),
                            help="gate: round limits for a new review (default: medium)")
+    p = common(sub.add_parser("release", help="yield a task's worktree after writing its handoff: "
+                                              "records the worktree state and the handoff "
+                                              "(default: dry run)"), targets=False)
+    p.add_argument("task_id")
+    p.add_argument("--worktree", help="orca worktree selector (default: the current directory)")
+    p.add_argument("--handoff", metavar="PATH|URL",
+                   help="HANDOFF.md inside the worktree, or the https://github.com/<o>/<r>/"
+                        "issues/<n>#issuecomment-<id> URL of the ## Handoff comment")
+    p.add_argument("--apply", action="store_true", help="write (default: dry run)")
+    p.add_argument("--json", action="store_true", help="print one JSON object")
     p = common(sub.add_parser("exec", help="run a command; print small output verbatim, else an "
                                            "excerpt and the path of the full output (put the "
                                            "command after --); exits with the command's code"),
@@ -6000,7 +6229,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         handler = {"check-global": cmd_check_global, "backups": cmd_backups,
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch,
+                   "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release,
                    "review": cmd_review, "review-gate": cmd_review_gate,
                    "review-record": cmd_review_record, "install-extras": cmd_install_extras,
                    "workflow": cmd_workflow}[args.cmd]
