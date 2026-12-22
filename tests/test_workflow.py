@@ -5114,6 +5114,62 @@ class BudgetCommandTests(Base):
         self.assertIn("issue-22: 1/24 launches (enforced), profile deep", self.cli("usage", "--task", "22")[1])
 
 
+class ReportTests(Base):
+    def ledger(self, name, profile, roles):
+        d = self.tmp / "state" / "budget" / "ledgers"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_text(json.dumps({"version": 1, "profile": profile, "repo": "/secret/repo",
+            "launches": [{"role": r, "agent": "codex", "task": "SECRET-7", "at": 1.0} for r in roles]}))
+
+    def test_no_data_prints_not_measured_and_no_saving_claim(self):
+        code, out = self.cli("report")
+        self.assertEqual(code, 0, out)
+        self.assertIn("no launches recorded", out)
+        for what in ("tokens", "cost", "elapsed time", "single-agent baseline"):
+            self.assertIn(f"{what}: not measured", out)
+        self.assertNotRegex(out, r"sav(e|ing)s? of|% (fewer|cheaper|less)")
+
+    def test_counts_per_profile_without_identifiers(self):
+        self.ledger("issue-1@a.json", "eco", ["implementer", "reviewer"])
+        self.ledger("issue-2@a.json", "deep", ["planner"])
+        (self.tmp / "state" / "budget" / "ledgers" / "bad.json").write_text("{nope")
+        code, out = self.cli("report")
+        self.assertEqual(code, 0, out)
+        self.assertIn("eco: 1 task(s), 2 launch(es); implementer 1, reviewer 1", out)
+        self.assertIn("deep: 1 task(s), 1 launch(es); planner 1", out)
+        self.assertIn("1 ledger(s) unreadable", out)
+        self.assertNotIn("SECRET", out)
+        self.assertNotIn("/secret", out)
+
+    def test_launches_count_under_the_profile_each_ran_with(self):
+        d = self.tmp / "state" / "budget" / "ledgers"
+        d.mkdir(parents=True)
+        (d / "issue-3@a.json").write_text(json.dumps({"profile": "deep", "launches": [
+            {"role": "implementer", "agent": "codex", "profile": "eco"},
+            {"role": "reviewer", "agent": "codex", "profile": "deep"},
+            {"role": "reviewer", "agent": "codex"}]}))  # legacy entry: the ledger's profile
+        _, out = self.cli("report")
+        self.assertIn("eco: 1 task(s), 1 launch(es); implementer 1", out)
+        self.assertIn("deep: 1 task(s), 2 launch(es); reviewer 2", out)
+
+    def test_unknown_labels_never_print(self):
+        d = self.tmp / "state" / "budget" / "ledgers"
+        d.mkdir(parents=True)
+        (d / "issue-4@a.json").write_text(json.dumps({"profile": "/p/rofile", "launches": [
+            {"role": "/synthetic/private/path", "agent": "tok-SECRET", "profile": "/p/rofile"}]}))
+        _, out = self.cli("report")
+        self.assertIn("other 1", out)
+        self.assertNotIn("/synthetic", out)
+        self.assertNotIn("SECRET", out)
+        self.assertNotIn("/p/rofile", out)
+
+    def test_writes_nothing(self):
+        self.ledger("issue-1@a.json", "eco", ["reviewer"])
+        before = sorted(p.name for p in (self.tmp / "state").rglob("*"))
+        self.cli("report")
+        self.assertEqual(before, sorted(p.name for p in (self.tmp / "state").rglob("*")))
+
+
 class RunControlTests(ProviderAdapterTests):
     """Pause, resume, cancel and failure handling of a durable run (#50), against a fake orca."""
 
