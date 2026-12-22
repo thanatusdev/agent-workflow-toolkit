@@ -174,24 +174,25 @@ class RunStore:
                 fcntl = None
             if fcntl:
                 fh = open(path, "a")
-            else:  # no flock: a lock file created exclusively, stale after 30 s
+            else:  # no flock: a lock file created exclusively (never broken: a holder may be slow)
                 fh = None
-                for _ in range(100):
+                for _ in range(200):
                     try:
                         os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
                         break
                     except FileExistsError:
-                        with contextlib.suppress(OSError):
-                            if time.time() - path.stat().st_mtime > 30:
-                                path.unlink()
                         time.sleep(0.05)
                 else:
-                    raise OSError(f"{path} stays locked")
+                    raise OSError(f"{path} stays locked; remove it if no aw command is running")
         except OSError as exc:
             raise RunStoreError(f"cannot lock the control mailbox {path}: {exc}")
-        try:
-            if fcntl:
+        if fcntl:
+            try:
                 fcntl.flock(fh, fcntl.LOCK_EX)
+            except OSError as exc:
+                fh.close()
+                raise RunStoreError(f"cannot lock the control mailbox {path}: {exc}")
+        try:
             yield
         finally:
             if fcntl:
@@ -325,7 +326,7 @@ def unstopped(entry: dict) -> bool:
 def refuse_unfinished(doc: dict | None, path: Path) -> None:
     """A task still `running` in a stored run may have an agent behind it; starting over could
     launch it twice. Resume and reconcile arrive in a later ticket, so refuse for now."""
-    if doc and any(t["status"] == "running" or t.get("unstopped") for t in doc["tasks"].values()):
+    if doc and any(t["status"] == "running" or unstopped(t) for t in doc["tasks"].values()):
         raise RunStoreError(f"{path} has tasks still running or not confirmed stopped (an agent "
                             "may be behind them); "
                             "check `orca agent list`, then remove the file to start over")
@@ -407,6 +408,10 @@ def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None,
         st = e["status"] if e else "pending"
         if t.get("status") == "done":  # marked done in the graph file itself: nothing to rerun
             status[tid] = "done"
+            if e:  # a person confirmed the agent stopped: its hold ends
+                e.pop("unstopped", None)
+                if (e.get("launch") or {}).get("state") in ("launching", "unknown"):
+                    e["launch"]["state"] = "launched"
         elif st == "completed" and tid not in lost and e.get("inputs") == now[tid]["inputs"] \
                 and e.get("outputs") == now[tid]["outputs"]:
             status[tid] = "done"

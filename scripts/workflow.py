@@ -3423,6 +3423,17 @@ def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
     raise BadAnswers()
 
 
+def _journal_selector(j: dict) -> str | None:
+    """The checkout a journaled launch started in; a relative `path:` is read against the
+    directory the launch started from."""
+    sel = j.get("selector")
+    if sel and sel.startswith("path:") and j.get("cwd"):
+        p = Path(sel[5:]).expanduser()
+        if not p.is_absolute():
+            return "path:" + str(Path(j["cwd"]) / p)
+    return sel
+
+
 def _absolute_selector(selector: str) -> str:
     """A `path:` selector made absolute against the current directory, for the launch journal:
     a resume from another directory must still name the checkout the agent was launched in."""
@@ -3865,6 +3876,10 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         review of a high-risk task) and log the evidence. None when input ended at a review."""
         commit = ok if isinstance(ok, str) else None  # 'done <sha>' reports a commit
         ok, evidence = bool(ok), None
+        if ok and not (sel or selector.get(tid)):
+            print(f"{tid}: not verified: cannot tell which checkout it ran in")
+            why[tid] = "verification failed: cannot tell which checkout it ran in"
+            return False
         if ok:
             peers = {}
             if tasks[tid].get("role") == "auditor":  # reports of auditors that already passed
@@ -3889,7 +3904,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 why[tid] = "cannot read the branch head to review"
                 rev = False
             else:
-                rev = _ask_review(tid, sel or selector[tid], launches[tid]["agent"], head0, tasks[tid])
+                rev = _ask_review(tid, sel or selector[tid], (launches.get(tid) or {}).get("agent", "?"),
+                                  head0, tasks[tid])
             if rev is None:
                 if args.apply:  # the passed checks are real results: keep them
                     _log_evidence(_verified_file(home, env, scope), tid,
@@ -3942,12 +3958,12 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 if j.get("selector"):
                     held[spot(j["selector"])] = tid  # an agent may still be editing this checkout
                 sched.held.add(tid)
-            ok = ask(tid, ref, unsure_t, session, j.get("selector"))
+            ok = ask(tid, ref, unsure_t, session, _journal_selector(j))
             if ok is None:
                 print("end of input: stopping; launched tasks are left running")
                 return True
-            if ok and tid in launches:
-                ok = verify_claim(tid, ok, j.get("selector"))  # the checkout it was launched in
+            if ok:  # even a task that can no longer be routed is verified, where it was launched
+                ok = verify_claim(tid, ok, _journal_selector(j))
                 if ok is None:
                     return True
             now_inputs = wfgraph.runstore.fingerprints(data, base, bases)[tid]["inputs"]
@@ -4059,7 +4075,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 bases[tid] = where
             else:
                 bases.pop(tid, None)
-            journal(tid, state="launching", cmd=ln["cmd"], selector=_absolute_selector(selector[tid]),
+            journal(tid, state="launching", cmd=ln["cmd"],
+                    selector=f"path:{Path(where).resolve()}" if where else _absolute_selector(selector[tid]),
                     cwd=str(base),
                     host=_host_key(env), attempt=sched.attempts[tid], operation_id=None,
                     reference=None, inputs=(wfgraph.runstore.fingerprints(data, base, bases)[tid]["inputs"]

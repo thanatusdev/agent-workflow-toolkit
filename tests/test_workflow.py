@@ -3935,6 +3935,7 @@ class ProviderAdapterTests(Base):
         self.assertIn("a: launch result unknown: orca output is not valid UTF-8", out)
         self.assertIn("blocked (a dependency failed, never started): b", out)
         self.log.unlink(missing_ok=True)
+        shutil.rmtree(self.tmp / "state" / "runs", ignore_errors=True)  # the unknown launch is confirmed gone
         path = self.write(wf_data(wf_task("a", provider="codex"),
                                   wf_task("n", objective="x\u0000y", provider="codex")))
         for argv in (("plan", path), ("run", path, "--apply")):
@@ -5462,6 +5463,45 @@ class RunControlTests(ProviderAdapterTests):
             self.run_apply(path, "", None, "--concurrency", "1")
         self.assertEqual(self.doc()["control"]["state"], "cancelled")
         self.assertFalse(list((self.tmp / "state" / "runs").glob("*/control.json")))
+
+    # ---- round-3 review of #50
+    def test_marking_an_unstopped_task_done_releases_its_hold(self):
+        self.in_tmp()
+        d, _ = self.git_repo("rel3")
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        self.env["AW_PROFILE"] = "deep"
+        self.run_apply(path, "maybe\n" * 5, None, "--worktree", f"path:{d}", "--concurrency", "1")
+        Path(path).write_text(json.dumps(wf_data(wf_task("a", provider="codex", status="done"),
+                                                 wf_task("b", provider="codex"))))
+        self.resume(path, "done\n", "--worktree", f"path:{d}", "--concurrency", "1")
+        doc = self.doc()
+        self.assertEqual(len(self.launches()), 2)  # b launched once a was confirmed stopped
+        self.assertNotIn("unstopped", doc["tasks"]["a"])
+
+    def test_a_recovered_task_that_cannot_be_routed_is_still_verified(self):
+        self.in_tmp()
+        d, _ = self.git_repo("unr")
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "", None, "--worktree", f"path:{d}")
+        Path(path).write_text(json.dumps(wf_data(wf_task("a", provider="codex", model="has whitespace"))))
+        seen = []
+        def fake(task, commit, selector, env, peers=None):
+            seen.append(selector)
+            return {"ok": False, "commit": None, "checks": [], "reasons": ["check failed"]}
+        with mock.patch.object(wf, "_verify_done", side_effect=fake):
+            self.resume(path, "done\n", "--worktree", f"path:{d}")
+        self.assertEqual(seen, [f"path:{d.resolve()}"])
+        self.assertEqual(self.doc()["tasks"]["a"]["status"], "failed")
+
+    def test_a_mailbox_lock_error_is_a_run_store_error(self):
+        self.in_tmp()
+        path = self.two()
+        self.run_apply(path, "done\n")
+        store = wf._control_store(types.SimpleNamespace(file=path), Path(self.env["HOME"]), self.env)
+        import fcntl
+        with mock.patch.object(fcntl, "flock", side_effect=OSError(45, "unsupported")):
+            with self.assertRaises(wf.wfgraph.runstore.RunStoreError):
+                store.request("cancel", "")
 
     def test_exhausted_quota_pauses_the_run_before_launching(self):
         self.in_tmp()
