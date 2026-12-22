@@ -48,7 +48,7 @@ SKILL_MARKER = ".agent-workflow.json"  # ownership record inside each installed 
 
 OK, CHANGES, REFUSED = 0, 1, 2
 # target -> executable. Antigravity and Gemini CLI share ~/.gemini/GEMINI.md (managed once).
-CLIS = {"claude": "claude", "codex": "codex", "antigravity": "agy", "gemini": "gemini"}
+CLIS = {name: exe for name, (exe, _) in wfgraph.providers.PROVIDERS.items()}
 CODEX_MAX_BYTES = 32 * 1024  # Codex default project_doc_max_bytes
 ANTIGRAVITY_MAX_BYTES = 24_000  # Antigravity per-rule-file limit
 MAX_IMPORT_HOPS = 4  # Claude Code import depth limit
@@ -2130,6 +2130,14 @@ def _launch_opts(args) -> list[str]:
     return _model_opts(args.model, args.effort)
 
 
+def _degrade(args) -> list[str]:
+    """Drop the --model or --effort the agent cannot take (the capability table), and return the
+    notes to print after the budget summary."""
+    args.model, args.effort, notes = wfgraph.providers.launch_options(args.agent, args.model,
+                                                                      args.effort)
+    return [_visible(f"note: {n}") for n in notes]
+
+
 def _launch_cmd(selector: str, agent: str, model: str | None, effort: str | None,
                 prompt: str, json_out: bool = False) -> list[str]:
     """The one `orca agent launch` builder (switch, review and workflow run share it)."""
@@ -2176,6 +2184,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
     else:
         route_line = None
         args.model = args.model or START_MODELS.get(args.agent)
+    dropped = _degrade(args)
     cmd = ["orca", "worktree", "create", "--repo", f"path:{repo}", "--name", name,
            "--branch", branch]
     if args.base:
@@ -2194,6 +2203,8 @@ def cmd_start(args, env: dict, home: Path) -> int:
                            repo)
     if route_line:
         print(route_line)  # after the budget summary, which comes first
+    for note in dropped:
+        print(note)
     rc = _run_orca(cmd, env, args.dry_run, reserve=reserve)
     if rc == OK:
         tid = n or args.task_id
@@ -2260,6 +2271,7 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
     root = Path(git_toplevel(shown or Path.cwd()) or ".")
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
     supervised = role == "reviewer" and any(env.get(v) for v in ORCA_SESSION_ENVS)
+    dropped = _degrade(args)
     # An agent's own workspace is "current"; a derived name:<worktree> may not exist.
     cmd = None if supervised else _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
     reserve = _budget_gate(args, env, home, _task_scope(args.task_id, target),
@@ -2267,6 +2279,8 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
                            args.task_id, target, ctx)
     if preamble:
         print(preamble)  # after the budget summary, which comes first
+    for line in dropped:
+        print(line)
     if supervised:
         return _run_worker(args.worktree or "current", args.agent, args.model, args.effort, prompt,
                            env, args.dry_run, reserve)
@@ -2715,7 +2729,8 @@ def _cmd_review(args, env: dict, gate_note: str, gate_head: str | None, home: Pa
                          ctx=args.budget_ctx)
     if not args.pr:
         raise Refused("--after-ci needs --pr REF (owner/repo#N, the pull request URL or its number)")
-    _launch_opts(args)  # refuse bad launch options before a long CI wait
+    # refuse bad launch options before a long CI wait
+    _model_opts(*wfgraph.providers.launch_options(args.agent, args.model, args.effort)[:2])
     if args.dry_run:
         print(f"$ gh pr view {shlex.join(_gh_pr(args.pr))} --json headRefOid,state,"
               f"statusCheckRollup   # polled every {CI_POLL_SECONDS}s, no agent running; the "
@@ -3155,6 +3170,7 @@ def cmd_validate(args, env: dict, home: Path) -> int:
 ROLE_KINDS = {"planner": "plan", "implementer": "feature", "reviewer": "review", "docs": "docs",
               "reconciler": "feature"}
 LAUNCH_TIMEOUT_SECONDS = 120
+DOCTOR_SCHEMA_VERSION = 1  # bump when a key of `doctor --json` changes meaning or goes away
 
 
 def _task_prompt(t: dict, by_id: dict | None = None, worktree: str | None = None,
@@ -3197,10 +3213,7 @@ def _task_launch(t: dict, worktree: str | None, ctx: dict | None = None,
                             selector=selector, quiet=quiet)  # only one installed on that host
         if alt != r["agent"]:
             r = resolve_route(kind, alt, t.get("model"), t.get("effort"))
-    notes = []
-    if r["agent"] not in wfgraph.providers.MODEL_PROVIDERS and r["model"]:
-        notes.append(f"model {r['model']} not passed: orca cannot select a model for {r['agent']}")
-        r["model"] = None
+    r["model"], _, notes = wfgraph.providers.launch_options(r["agent"], r["model"], None)
     effort = r["effort"]
     status = effort_status(r)
     if status != "passed":
@@ -3218,29 +3231,48 @@ def _host_state(env: dict) -> dict:
     return {"cli": found, "orca": shutil.which("orca", path=path)}
 
 
-def cmd_doctor(args, env: dict, home: Path) -> int:
+def _doctor_report(env: dict) -> dict:
+    """What `doctor` prints, as the versioned document `--json` writes. Reads PATH and
+    `orca agent installed` only; a missing CLI or Orca is part of the report, never an error."""
+    P = wfgraph.providers
     host = _host_state(env)
-    print(f"orca: {host['orca'] or 'not found on PATH (launches become manual)'}")
     listed = _orca_installed(env)  # authoritative when readable: custom commands, disabled agents
     usable = bool(host["orca"]) and listed is not None
-    if host["orca"] and listed is None:
-        print("orca: `orca agent installed` failed, so launching is reported as manual")
-    for prov, (exe, orca_id) in wfgraph.providers.PROVIDERS.items():
+    providers = {}
+    for prov, (exe, orca_id) in P.PROVIDERS.items():
         path = host["cli"][prov]
         if listed is not None:
-            ok, shown = orca_id in listed, f"orca lists {orca_id}"
-            why = "orca does not list it"
+            ok, detail = orca_id in listed, (f"orca lists {orca_id}" if orca_id in listed
+                                             else "orca does not list it")
         else:
-            ok, shown, why = bool(path), str(path), f"{exe} not on PATH"
-        caps = wfgraph.providers.capabilities(prov, ok, usable)
-        print(f"{prov}: {'available (' + shown + ')' if ok else 'unavailable (' + why + ')'}")
-        print("  " + ", ".join(f"{c} {caps[c]}" for c in wfgraph.providers.CAPABILITIES))
-        if caps["launch"] == "supported":
-            print("  note: launch support is not probed; an Orca host that cannot carry launch "
-                  "prompts refuses at run time and that task fails with Orca's message")
-        if caps["session_id"] == "supported":
-            print("  note: session_id is an Orca session id for chat launches; a terminal launch "
-                  "returns a handle that `orca agent show` cannot look up")
+            ok, detail = bool(path), str(path) if path else f"{exe} not on PATH"
+        providers[prov] = {"available": ok, "detail": detail, "executable": exe, "path": path,
+                           "orca_agent": orca_id, "capabilities": P.describe(prov, ok, usable)}
+    return {"schema": "agent-workflow/doctor", "version": DOCTOR_SCHEMA_VERSION,
+            "orca": {"path": host["orca"], "agent_list_readable": listed is not None,
+                     "capabilities": P.describe_orca(bool(host["orca"]), usable)},
+            "providers": providers}
+
+
+def cmd_doctor(args, env: dict, home: Path) -> int:
+    report = _doctor_report(env)
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return OK
+
+    def table(caps: dict) -> None:
+        for c in wfgraph.providers.CAPABILITIES:
+            print(f"  {c} {caps[c]['level']}: {caps[c]['note']}")
+
+    orca = report["orca"]
+    print(_visible(f"orca: {orca['path'] or 'not found on PATH (launches become manual)'}"))
+    if orca["path"] and not orca["agent_list_readable"]:
+        print("orca: `orca agent installed` failed, so launching is reported as manual")
+    table(orca["capabilities"])
+    for prov, info in report["providers"].items():
+        state = "available" if info["available"] else "unavailable"
+        print(_visible(f"{prov}: {state} ({info['detail']})"))
+        table(info["capabilities"])
     return OK  # a missing CLI is a report, not a failure
 
 
@@ -4646,8 +4678,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="a provider a task may be moved to when another's quota is near")
     p.add_argument("--reset", metavar="TASK", help="forget a task's launch ledger")
     p.add_argument("--apply", action="store_true", help="write (default: dry run)")
-    common(sub.add_parser("doctor", help="report each provider CLI and what the adapter can do "
-                                         "with it"), targets=False)
+    p = common(sub.add_parser("doctor", help="report each provider CLI and Orca, capability by "
+                                             "capability"), targets=False)
+    p.add_argument("--json", action="store_true", help="print the versioned JSON report")
     def review_args(p):
         p.add_argument("task_id")
         p.add_argument("--home", help=argparse.SUPPRESS)

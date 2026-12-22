@@ -23,8 +23,10 @@ import stat
 import unicodedata
 from pathlib import Path
 
+from . import providers
+
 SCHEMA_VERSION = 1
-PROVIDERS = ("claude", "codex", "antigravity", "gemini")
+PROVIDERS = tuple(providers.PROVIDERS)
 ROLES = ("planner", "implementer", "reviewer", "reconciler", "docs", "auditor")
 RISKS = ("low", "high")  # only `high` asks for an independent review
 STATUSES = ("pending", "running", "done", "failed", "blocked")
