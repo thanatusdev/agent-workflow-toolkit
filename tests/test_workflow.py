@@ -3996,20 +3996,22 @@ class ProviderAdapterTests(Base):
         self.assertEqual(prompt.splitlines(), [
             "Workflow task b: do b", "Files you own: b.py", "Read first: d.md",
             "Acceptance: works", "Validation: python3 t.py",
-            "Outputs of your dependencies: a (a.out)",
+            "Outputs of your dependencies: a (a.out; in worktree name:" + wf.worktree_name("a") + ")",
             "Follow AGENTS.md. Don't push or merge. Say clearly when you are done."])
         for leak in ("SECRET", "x.out", "c.out", "a.py", "do c", "do x"):
             self.assertNotIn(leak, prompt)
         # a task without dependencies or a graph lists no dependency line
         self.assertNotIn("dependencies", wf._task_prompt(a, by_id))
         self.assertNotIn("dependencies", wf._task_prompt(b))
+        # one shared checkout: the dependency's outputs are right here, no worktree named
+        self.assertIn("a (a.out)", wf._task_prompt(b, by_id, "path:/shared"))
 
     def test_launch_command_carries_the_selective_prompt(self):
         a = wf_task("a", outputs=["a.out"])
         b = wf_task("b", ["a"], provider="codex")
-        launch = wf._task_launch(b, "name:wt", by_id={"a": a, "b": b})
+        launch = wf._task_launch(b, None, by_id={"a": a, "b": b})
         self.assertIn(wf._task_prompt(b, {"a": a, "b": b}), launch["cmd"])
-        self.assertIn("a (a.out)", launch["cmd"][launch["cmd"].index("--prompt") + 1])
+        self.assertIn("a (a.out; in worktree", launch["cmd"][launch["cmd"].index("--prompt") + 1])
 
     def test_plan_counts_only_launches_it_prints(self):
         out = self.cli("workflow", "plan", self.write(wf_data(wf_task("a", status="done"))))[1]

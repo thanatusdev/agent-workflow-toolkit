@@ -3143,9 +3143,10 @@ ROLE_KINDS = {"planner": "plan", "implementer": "feature", "reviewer": "review",
 LAUNCH_TIMEOUT_SECONDS = 120
 
 
-def _task_prompt(t: dict, by_id: dict | None = None) -> str:
+def _task_prompt(t: dict, by_id: dict | None = None, worktree: str | None = None) -> str:
     """A worker sees only its own task, the AGENTS.md pointer and the output paths of its direct
-    dependencies. Never other tasks, run state or other outputs (a test pins this)."""
+    dependencies, each with the checkout that holds them (its own worktree unless one shared
+    `worktree` is given). Never other tasks, run state or other outputs (a test pins this)."""
     lines = [f"Workflow task {t['id']}: {t['objective']}"]
     for label, key in (("Files you own", "files"), ("Read first", "docs"),
                        ("Write", "outputs"), ("Acceptance", "acceptance")):
@@ -3154,7 +3155,9 @@ def _task_prompt(t: dict, by_id: dict | None = None) -> str:
     if t.get("validation"):
         lines.append("Validation: " + "; ".join(" ".join(shlex.quote(x) for x in a)
                                                     for a in t["validation"]))
-    given = [f"{d} ({', '.join(by_id[d]['outputs'])})" for d in t.get("depends_on", [])
+    given = [f"{d} ({', '.join(by_id[d]['outputs'])}"
+             + ("" if worktree else f"; in worktree name:{worktree_name(d)}") + ")"
+             for d in t.get("depends_on", [])
              if by_id and d in by_id and by_id[d].get("outputs")]
     if given:
         lines.append("Outputs of your dependencies: " + "; ".join(given))
@@ -3184,7 +3187,7 @@ def _task_launch(t: dict, worktree: str | None, ctx: dict | None = None,
         effort = None
         if r["effort"]:
             notes.append("effort " + status.replace("not passed, ", "not passed: "))
-    cmd = _launch_cmd(selector, r["agent"], r["model"], effort, _task_prompt(t, by_id), json_out=True)
+    cmd = _launch_cmd(selector, r["agent"], r["model"], effort, _task_prompt(t, by_id, worktree), json_out=True)
     return {"id": t["id"], "agent": r["agent"], "cmd": cmd, "notes": notes,
             "role": TASK_BUDGET_ROLES.get(t.get("role"), "implementer")}
 
