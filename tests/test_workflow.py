@@ -1665,6 +1665,163 @@ class SafetyTests(unittest.TestCase):
             self.assertNotIn("/home/", p.read_text(), p.name)
 
 
+# ---- #55: the capability table and `doctor`
+
+# One letter per capability, in CAPABILITIES order: Supported, Advisory, Manual, Unavailable.
+CAPS = ("launch", "model", "effort", "usage", "context", "compaction", "cancel",
+        "structured_result", "resume", "subagents", "hooks", "permissions")
+WITH_ORCA = {"claude": "SSSMMSMMMASM", "codex": "SSSMMMMMMAMM",
+             "antigravity": "SSSMMUMMMAMM", "gemini": "SAAUUUMMUUUU"}
+WITHOUT_ORCA = {"claude": "MMMMMSMMMASM", "codex": "MMMMMMMMMAMM",
+                "antigravity": "MMMMMUMMMAMM", "gemini": "MAAUUUMMUUUU"}
+ORCA_LEVELS = {"ok": "SSSUUUMMUSMM", "unreadable": "MMMUUUMMUMMM", "missing": "U" * 12}
+LEVEL = {"S": "supported", "A": "advisory", "M": "manual", "U": "unavailable"}
+EXECUTABLES = {"claude": "claude", "codex": "codex", "antigravity": "agy", "gemini": "gemini"}
+
+
+def levels(letters):
+    return {c: LEVEL[x] for c, x in zip(CAPS, letters)}
+
+
+class CapabilityTests(Base):
+    def fake(self, name, body="exit 0"):
+        exe = self.bin / name
+        exe.write_text(f"#!/bin/sh\n{body}\n")
+        exe.chmod(0o755)
+
+    def host(self, orca, clis):
+        """A PATH with exactly `clis` and an orca that is "ok", "unreadable" or "missing"."""
+        for exe in EXECUTABLES.values():
+            (self.bin / exe).unlink(missing_ok=True)
+        (self.bin / "orca").unlink(missing_ok=True)
+        for prov in clis:
+            self.fake(EXECUTABLES[prov])
+        if orca == "ok":
+            listed = ", ".join(f'{{"id": "{p}"}}' for p in clis)
+            self.fake("orca", f"printf '%s' '{{\"ok\": true, \"result\": "
+                              f"{{\"agents\": [{listed}]}}}}'")
+        elif orca == "unreadable":
+            self.fake("orca", "exit 1")
+
+    def report(self):
+        code, out = self.cli("doctor", "--json")
+        self.assertEqual(code, 0, out)
+        return json.loads(out)
+
+    def test_every_provider_and_capability_on_every_host(self):
+        P = wf.wfgraph.providers
+        self.assertEqual(P.CAPABILITIES, CAPS)
+        self.assertEqual(set(P.TABLE), set(P.PROVIDERS))
+        for orca in ("ok", "unreadable", "missing"):
+            for clis in (tuple(EXECUTABLES), ()):
+                with self.subTest(orca=orca, clis=clis):
+                    self.host(orca, clis)
+                    doc = self.report()
+                    self.assertEqual({c: v["level"] for c, v in doc["orca"]["capabilities"].items()},
+                                     levels(ORCA_LEVELS[orca]))
+                    self.assertEqual(set(doc["providers"]), set(EXECUTABLES))
+                    for prov, info in doc["providers"].items():
+                        want = WITH_ORCA if orca == "ok" else WITHOUT_ORCA
+                        got = info["capabilities"]
+                        self.assertEqual({c: v["level"] for c, v in got.items()},
+                                         levels(want[prov] if clis else "U" * 12), prov)
+                        self.assertEqual(info["installed"], bool(clis))
+                        self.assertEqual(info["orca_listed"],
+                                         bool(clis) if orca == "ok" else None)
+                        self.assertTrue(all(v["note"] for v in got.values()), prov)
+
+    def test_one_missing_cli_degrades_only_itself(self):
+        for missing in EXECUTABLES:
+            with self.subTest(missing=missing):
+                self.host("ok", [p for p in EXECUTABLES if p != missing])
+                for prov, info in self.report()["providers"].items():
+                    self.assertEqual({c: v["level"] for c, v in info["capabilities"].items()},
+                                     levels("U" * 12 if prov == missing else WITH_ORCA[prov]))
+
+    def test_a_disabled_local_cli_keeps_its_local_capabilities(self):
+        self.host("ok", ["codex"])  # orca lists codex only
+        self.fake("claude")
+        info = self.report()["providers"]["claude"]
+        self.assertEqual((info["installed"], info["orca_listed"]), (True, False))
+        got = {c: v["level"] for c, v in info["capabilities"].items()}
+        self.assertEqual(got, {**levels(WITH_ORCA["claude"]),
+                               **dict.fromkeys(("launch", "model", "effort"), "unavailable")})
+        self.assertNotIn("Orca tab", info["capabilities"]["cancel"]["note"])
+
+    def test_an_orca_only_listing_claims_no_local_capability(self):
+        self.host("ok", ["claude"])
+        (self.bin / "claude").unlink()  # a custom command or a remote host
+        info = self.report()["providers"]["claude"]
+        self.assertEqual((info["installed"], info["orca_listed"]), (False, True))
+        got = {c: v["level"] for c, v in info["capabilities"].items()}
+        orca = ("launch", "model", "effort", "cancel")
+        self.assertEqual(got, {c: levels(WITH_ORCA["claude"])[c] if c in orca else "unavailable"
+                               for c in CAPS})
+
+    def test_notes_without_orca_name_no_unprinted_command_or_tab(self):
+        self.host("missing", list(EXECUTABLES))
+        out = self.cli("doctor")[1]
+        self.assertNotIn("printed command", out)
+        self.assertNotIn("in Orca", out)
+
+    def test_json_is_versioned_deterministic_and_the_only_output(self):
+        self.host("ok", ["claude", "codex"])
+        first, second = (self.cli("doctor", "--json")[1] for _ in range(2))
+        self.assertEqual(first, second)
+        doc = json.loads(first)
+        self.assertEqual((doc["schema"], doc["version"]), ("agent-workflow/doctor", 1))
+        self.assertEqual(first, json.dumps(doc, indent=2, sort_keys=True) + "\n")
+
+    def test_human_output_has_every_capability_with_its_note(self):
+        self.host("ok", list(EXECUTABLES))
+        doc, out = self.report(), self.cli("doctor")[1]
+        for info in (doc["orca"], *doc["providers"].values()):
+            for cap, v in info["capabilities"].items():
+                self.assertIn(f"  {cap} {v['level']}: {v['note']}\n", out)
+
+    def test_launch_options_leaves_out_what_an_agent_cannot_take(self):
+        P = wf.wfgraph.providers
+        for prov in P.PROVIDERS:
+            model, effort, notes = P.launch_options(prov, "m", "high")
+            takes = prov != "gemini"
+            self.assertEqual((model, effort, len(notes)),
+                             ("m", "high", 0) if takes else (None, None, 2), prov)
+        self.assertEqual(P.launch_options("opencode", "m", "high"), ("m", "high", []))
+        self.assertEqual(P.launch_options("gemini", None, None), (None, None, []))
+
+    def test_start_switch_and_review_omit_unsupported_flags(self):
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        cwd = os.getcwd()
+        os.chdir(repo)
+        self.addCleanup(os.chdir, cwd)
+        session = {**self.env, "ORCA_AGENT_SESSION_ID": "s1"}
+        for argv, env in ((("start", "t1", "gemini", "x"), self.env),
+                          (("switch", "t1", "gemini"), self.env),
+                          (("review", "t1", "gemini"), self.env),
+                          (("review", "t1", "gemini"), session)):
+            for extra in (("--model", "m1", "--effort", "high"), ("--effort", "high")):
+                with self.subTest(argv=argv, extra=extra, supervised=env is session):
+                    code, out = self.cli(*argv, *extra, "--dry-run", env=env)
+                    self.assertEqual(code, 0, out)
+                    command = [line for line in out.splitlines() if line.startswith("$ ")][0]
+                    self.assertIn("--agent gemini", out)
+                    self.assertNotIn("--model", command)
+                    self.assertNotIn("--effort", command)
+                    self.assertIn("note: effort high not passed", out)
+                    self.assertEqual("--model" in extra, "note: model m1 not passed" in out)
+        code, out = self.cli("start", "t2", "codex", "x", "--model", "m1", "--effort", "high",
+                             "--dry-run")
+        self.assertIn("--model m1 --effort high", out)
+        self.assertNotIn("not passed", out)
+
+    def test_target_clis_and_graph_providers_come_from_the_table(self):
+        P = wf.wfgraph.providers
+        self.assertEqual(wf.CLIS, {p: exe for p, (exe, _) in P.PROVIDERS.items()})
+        self.assertEqual(wf.wfgraph.graph.PROVIDERS, tuple(P.PROVIDERS))
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -3807,16 +3964,16 @@ class ProviderAdapterTests(Base):
     def test_doctor_lists_every_provider_and_never_fails_on_a_missing_cli(self):
         code, out = self.cli("doctor")  # gemini is absent
         self.assertEqual(code, 0)
-        self.assertIn("claude: available", out)
-        self.assertIn("antigravity: available", out)
-        self.assertIn("gemini: unavailable (orca does not list it)", out)
+        self.assertIn(f"claude: {self.bin / 'claude'}; orca lists it", out)
+        self.assertIn(f"antigravity: {self.bin / 'agy'}; orca lists it", out)
+        self.assertIn("gemini: gemini not on PATH; orca does not list it", out)
         self.assertIn("launch supported", out)
         self.assertIn("structured_result manual", out)
         self.assertIn("usage unavailable", out)
         env = dict(self.env, PATH=str(self.tmp / "empty"))
         code, out = self.cli("doctor", env=env)
         self.assertEqual(code, 0)
-        self.assertEqual(out.count("unavailable ("), 4)
+        self.assertEqual(out.count("not on PATH; no orca agent list"), 4)
         self.assertIn("launches become manual", out)
 
     def test_doctor_without_orca_makes_launch_manual(self):
@@ -3925,8 +4082,8 @@ class ProviderAdapterTests(Base):
     def test_capabilities_and_parser_unit(self):
         P = wf.wfgraph.providers
         self.assertEqual(set(P.capabilities("gemini", True, True).values()) - {"unavailable"},
-                         {"supported", "manual"})
-        self.assertEqual(P.capabilities("gemini", True, True)["effort"], "manual")
+                         {"supported", "advisory", "manual"})
+        self.assertEqual(P.capabilities("gemini", True, True)["effort"], "advisory")
         self.assertEqual(P.parse_launch('{"ok": true, "result": {"outcome": {"kind": "structured"}, "agent": {"orca_session_id": "x"}}}')
                          ["session_id"], "x")
         with self.assertRaises(ValueError):
@@ -3955,7 +4112,7 @@ class ProviderAdapterTests(Base):
             wf_task("a", provider="gemini", model="gemini-2.5-pro", effort="low"))))[1]
         self.assertIn("--agent gemini --prompt", out)
         self.assertIn("model gemini-2.5-pro not passed", out)
-        self.assertEqual(wf.wfgraph.providers.capabilities("gemini", True, True)["model"], "manual")
+        self.assertEqual(wf.wfgraph.providers.capabilities("gemini", True, True)["model"], "advisory")
 
     def test_session_id_comes_from_outcome_session_id(self):
         self.reply.write_text('{"ok": true, "result": {"outcome": {"kind": "structured", '
@@ -4066,8 +4223,8 @@ class ProviderAdapterTests(Base):
     def test_doctor_follows_orcas_installed_list_not_only_path(self):
         self.installed.write_text('{"ok": true, "result": {"agents": [{"id": "claude"}]}}')
         out = self.cli("doctor")[1]  # codex is on the fake PATH but orca does not list it
-        self.assertIn("codex: unavailable (orca does not list it)", out)
-        self.assertIn("claude: available (orca lists claude)", out)
+        self.assertIn(f"codex: {self.bin / 'codex'}; orca does not list it", out)
+        self.assertIn(f"claude: {self.bin / 'claude'}; orca lists it", out)
 
     def test_a_provider_behind_a_failed_dependency_does_not_block_other_work(self):
         path = self.write(wf_data(wf_task("a", provider="codex", status="failed"),
@@ -4317,7 +4474,7 @@ class ProviderAdapterTests(Base):
                         "\"other\": {\"handle\": \"x\"}}}'")
 
     def test_doctor_says_launch_is_not_probed(self):
-        self.assertIn("launch support is not probed", self.cli("doctor")[1])
+        self.assertIn("launch supported: orca agent launch (not probed)", self.cli("doctor")[1])
 
     # --- regression tests for the tenth Codex review
 

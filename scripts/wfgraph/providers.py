@@ -1,17 +1,23 @@
 """Provider capability table and launch-result parsing. Pure: no subprocess, no network.
 
-Every launch goes through `orca agent launch`, so a capability is what that path gives each
-provider. Only facts checked against `orca agent launch --help` and the installed CLIs'
-`--help` are marked `supported`; anything unverified is `manual` (a person does it or confirms
-it) or `unavailable`.
+The table is the one place that says what each CLI, and Orca, can do. A level says who does it:
+
+- supported: the toolkit does it through a documented Orca or CLI interface;
+- advisory: the preference or guidance is recorded or noted, but nothing enforces it;
+- manual: a person does it, with a documented command of the CLI or Orca;
+- unavailable: no documented or verified interface, or the CLI (or Orca) is missing.
+
+Checked against `orca agent launch --help` (Orca 1.4.318), `claude --help` (2.1.352),
+`codex --help` (0.179.0), `agy --help` (1.6.1) and the vendors' slash-command docs. Gemini CLI
+was not installed, so what only its own CLI would do is `unavailable`, not guessed.
 """
 from __future__ import annotations
 
 import json
 
-CAPABILITIES = ("launch", "model", "effort", "session_id", "status", "cancel",
-                "structured_result", "usage")
-LEVELS = ("supported", "manual", "unavailable")
+CAPABILITIES = ("launch", "model", "effort", "usage", "context", "compaction", "cancel",
+                "structured_result", "resume", "subagents", "hooks", "permissions")
+LEVELS = ("supported", "advisory", "manual", "unavailable")
 
 # provider -> (executable name on PATH, orca agent id)
 PROVIDERS = {
@@ -20,42 +26,165 @@ PROVIDERS = {
     "antigravity": ("agy", "antigravity"),
     "gemini": ("gemini", "gemini"),
 }
-# Providers whose effort reaches the CLI through orca --effort (checked against each --help).
-EFFORT_PROVIDERS = ("claude", "codex", "antigravity")
-# Orca 1.4.314 refuses launch-time model selection for gemini ("does not support launch-time
-# model selection"), so a model or effort there is advisory.
-MODEL_PROVIDERS = ("claude", "codex", "antigravity")
+# Capabilities that go through Orca: they follow Orca's agent list, and without Orca they become
+# manual. The others follow the CLI on this machine's PATH (`cancel` takes either).
+ORCA_BOUND = ("launch", "model", "effort")
 
-REASONS = {
-    "launch": "orca agent launch",
-    "model": "orca --model",
-    "effort": "orca --effort",
-    "session_id": "outcome.sessionId (chat) or the terminal handle in the launch --json result",
-    "status": "orca agent show <session id> for chats; the runner does not poll it",
-    "cancel": "close the agent's tab in Orca; orca has no cancel command",
-    "structured_result": "not parsed; confirm completion by hand",
-    "usage": "no usage or quota API is used",
+_LAUNCH = ("supported", "orca agent launch (not probed); a terminal launch returns a handle "
+                        "`orca agent show` cannot look up")
+_MODEL = ("supported", "orca agent launch --model")
+_EFFORT = ("supported", "orca agent launch --effort (needs a model)")
+_CANCEL = ("manual", "close the agent's tab in Orca; the toolkit stops no agent")
+_SUBAGENTS = ("advisory", "the CLI runs its own; the global rules only say when to spawn one")
+_UNVERIFIED = ("unavailable", "not verified: Gemini CLI was not installed when checked")
+
+
+def _result(flag: str) -> tuple[str, str]:
+    return ("manual", f"confirm completion by hand; {flag} works in headless runs only")
+
+
+TABLE = {
+    "claude": {
+        "launch": _LAUNCH, "model": _MODEL, "effort": _EFFORT,
+        "usage": ("manual", "/usage in the session; the toolkit reads no usage or quota API"),
+        "context": ("manual", "/context in the session"),
+        "compaction": ("supported", "install-claude-settings sets the auto-compact window; "
+                                    "/compact by hand"),
+        "cancel": _CANCEL,
+        "structured_result": _result("--json-schema"),
+        "resume": ("manual", "claude --resume <session>"),
+        "subagents": _SUBAGENTS,
+        "hooks": ("supported", "install-claude-settings installs the context-guard hook"),
+        "permissions": ("manual", "--permission-mode or /permissions; the toolkit changes none"),
+    },
+    "codex": {
+        "launch": _LAUNCH, "model": _MODEL, "effort": _EFFORT,
+        "usage": ("manual", "/status in the session; the toolkit reads no usage or quota API"),
+        "context": ("manual", "/status in the session"),
+        "compaction": ("manual", "/compact in the session"),
+        "cancel": _CANCEL,
+        "structured_result": _result("codex exec --output-schema"),
+        "resume": ("manual", "codex resume <session>"),
+        "subagents": _SUBAGENTS,
+        "hooks": ("manual", "hooks.json or config.toml, reviewed with /hooks; none installed"),
+        "permissions": ("manual", "--sandbox, --ask-for-approval or /permissions; the toolkit "
+                                  "changes none"),
+    },
+    "antigravity": {
+        "launch": _LAUNCH, "model": _MODEL, "effort": _EFFORT,
+        "usage": ("manual", "agy usage; the toolkit does not call it"),
+        "context": ("manual", "/context in the session"),
+        "compaction": ("unavailable", "no documented context compaction command found "
+                                      "(agy conversations compact shrinks saved files)"),
+        "cancel": _CANCEL,
+        "structured_result": _result("--json-schema"),
+        "resume": ("manual", "agy --conversation <id> or --continue"),
+        "subagents": _SUBAGENTS,
+        "hooks": ("manual", "a plugin's hooks.json; none installed"),
+        "permissions": ("manual", "--mode, --sandbox or /permissions; the toolkit changes none"),
+    },
+    "gemini": {
+        "launch": _LAUNCH,
+        "model": ("advisory", "Orca refuses launch-time model selection; not passed"),
+        "effort": ("advisory", "no checked effort path; not passed"),
+        "usage": _UNVERIFIED, "context": _UNVERIFIED, "compaction": _UNVERIFIED,
+        "cancel": _CANCEL,
+        "structured_result": ("manual", "confirm completion by hand"),
+        "resume": _UNVERIFIED, "subagents": _UNVERIFIED, "hooks": _UNVERIFIED,
+        "permissions": _UNVERIFIED,
+    },
+}
+
+# What Orca itself offers, whichever agent it runs.
+ORCA_TABLE = {
+    "launch": ("supported", "orca agent launch"),
+    "model": ("supported", "--model, for the agents Orca can select one for"),
+    "effort": ("supported", "--effort, with --model"),
+    "usage": ("unavailable", "no usage or quota command"),
+    "context": ("unavailable", "no context inspection command"),
+    "compaction": ("unavailable", "no compaction command"),
+    "cancel": ("manual", "orca orchestration worker-stop or terminal close; the toolkit calls "
+                         "neither"),
+    "structured_result": ("manual", "a worker's report is read by a person"),
+    "resume": ("unavailable", "no command resumes a session (--retry-launch only recovers a "
+                              "lost launch)"),
+    "subagents": ("supported", "orca orchestration worker-start (review inside an Orca session)"),
+    "hooks": ("manual", "orca agent hooks status|on|off"),
+    "permissions": ("manual", "orca orchestration deny answers a worker's permission prompt, and "
+                              "approve does where the user lets coordinators approve; the "
+                              "toolkit calls neither"),
 }
 
 
-def capabilities(provider: str, cli_found: bool, orca_found: bool) -> dict[str, str]:
-    """Capability -> level for one provider on this host. A missing CLI makes everything
-    unavailable; a missing orca makes launching manual (the command is printed, not run)."""
+def _supporting(capability: str) -> tuple[str, ...]:
+    return tuple(p for p in PROVIDERS if TABLE[p][capability][0] == "supported")
+
+
+# Providers whose model and effort reach the CLI through orca.
+MODEL_PROVIDERS = _supporting("model")
+EFFORT_PROVIDERS = _supporting("effort")
+
+
+def describe(provider: str, cli_found: bool,
+             orca_listed: bool | None) -> dict[str, dict[str, str]]:
+    """Capability -> {level, note} for one provider on this host. `cli_found` (the CLI is on the
+    local PATH) and `orca_listed` (Orca lists the agent; None: Orca's list cannot be had) are
+    separate states, since Orca may list a custom or remote agent, or leave out a disabled one.
+    ORCA_BOUND follows Orca's list, and is manual for a local CLI when there is no list."""
     if provider not in PROVIDERS:
         raise ValueError(f"unknown provider {provider!r}")
-    if not cli_found:
-        return {c: "unavailable" for c in CAPABILITIES}
-    via_orca = "supported" if orca_found else "manual"
-    return {
-        "launch": via_orca,
-        "model": via_orca if provider in MODEL_PROVIDERS else "manual",
-        "effort": via_orca if provider in EFFORT_PROVIDERS else "manual",
-        "session_id": via_orca,  # chat session id, else the terminal handle
-        "status": "manual",  # `orca agent show` takes chat session ids; nothing polls it
-        "cancel": "manual",
-        "structured_result": "manual",
-        "usage": "unavailable",
-    }
+    exe = PROVIDERS[provider][0]
+    out = {}
+    for cap in CAPABILITIES:
+        level, note = TABLE[provider][cap]
+        if cap == "cancel" and orca_listed:
+            pass
+        elif cap in ORCA_BOUND and orca_listed is not None:
+            if not orca_listed:
+                level, note = "unavailable", "Orca does not list this agent"
+        elif not cli_found:
+            level, note = "unavailable", f"{exe} is not on PATH"
+        elif cap == "cancel":
+            note = f"interrupt or close the terminal `{exe}` runs in; the toolkit stops no agent"
+        elif cap in ORCA_BOUND and level == "supported":
+            level, note = "manual", f"Orca is not usable: start `{exe}` yourself and choose there"
+        out[cap] = {"level": level, "note": note}
+    return out
+
+
+def capabilities(provider: str, cli_found: bool, orca_listed: bool | None) -> dict[str, str]:
+    """`describe`, levels only."""
+    return {c: v["level"] for c, v in describe(provider, cli_found, orca_listed).items()}
+
+
+def describe_orca(found: bool, readable: bool) -> dict[str, dict[str, str]]:
+    """Capability -> {level, note} for Orca. `readable` is False when orca is on PATH but
+    `orca agent installed` fails: what the toolkit drives through it is then manual."""
+    out = {}
+    for cap in CAPABILITIES:
+        level, note = ORCA_TABLE[cap]
+        if not found:
+            level, note = "unavailable", "orca is not on PATH"
+        elif not readable and level == "supported":
+            level, note = "manual", f"`orca agent installed` failed: by hand, {note}"
+        out[cap] = {"level": level, "note": note}
+    return out
+
+
+def launch_options(agent: str, model: str | None,
+                   effort: str | None) -> tuple[str | None, str | None, list[str]]:
+    """(model, effort, notes) to pass to orca: a flag the agent does not support is left out,
+    with a note saying so. An agent the table does not know keeps both."""
+    notes: list[str] = []
+    if agent not in PROVIDERS:
+        return model, effort, notes
+    if model and TABLE[agent]["model"][0] != "supported":
+        notes.append(f"model {model} not passed: orca cannot select a model for {agent}")
+        model = None
+    if effort and TABLE[agent]["effort"][0] != "supported":
+        notes.append(f"effort {effort} not passed: advisory ({agent} has no checked effort path)")
+        effort = None
+    return model, effort, notes
 
 
 def visible(text) -> str:
