@@ -123,6 +123,31 @@ class Scheduler:
             self._set(tid, "failed")
         return self.status[tid]
 
+    def invalidate(self, changed: list[str] | tuple[str, ...]) -> list[str]:
+        """An upstream task's commit changed: send its transitive dependents (and only them) back
+        to pending so they re-run; the changed tasks and unrelated tasks keep their status.
+        Returns the reset ids, sorted. Refused while an affected task is running."""
+        for tid in changed:
+            if tid not in self.tasks:
+                raise ValueError(f"unknown task {tid}")
+        affected, stack = set(), list(changed)
+        while stack:
+            for d in self._dependents[stack.pop()]:
+                if d not in affected:
+                    affected.add(d)
+                    stack.append(d)
+        affected -= set(changed)  # a cycle-free graph never reaches them, but stay safe
+        busy = sorted(affected & (self._running | self.held))
+        if busy:
+            raise ValueError(f"cannot re-run running or held task(s): {', '.join(busy)}")
+        for tid in affected:
+            self.status[tid] = "pending"
+            self.attempts[tid] = 0
+        self._unmet = {i: sum(self.status[d] != "done" for d in ds) for i, ds in self.deps.items()}
+        self._ready = {i for i, s in self.status.items() if s == "pending" and not self._unmet[i]}
+        self._dead = [i for i, s in self.status.items() if s in DEAD]
+        return sorted(affected)
+
     def finished(self) -> bool:
         self.propagate_blocked()
         return not self.running() and not self.ready()

@@ -1775,7 +1775,8 @@ def cmd_route(args, env: dict, home: Path) -> int:
 BUDGET_CONFIG = Path("docs") / "agent" / "budget.json"  # optional repo overrides of the limits
 KIND_ROLES = {"plan": "planner", "plan-complex": "planner", "review": "reviewer"}
 TASK_BUDGET_ROLES = {"planner": "planner", "implementer": "implementer", "docs": "implementer",
-                     "reviewer": "reviewer", "reconciler": "reconciler"}
+                     "reviewer": "reviewer", "reconciler": "reconciler",
+                     "auditor": "reviewer"}
 
 
 def _budget_dir(home: Path, env: dict) -> Path:
@@ -3355,12 +3356,157 @@ def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
         print(f"{tid} {what}{where}. " + (
             "Check `orca agent list`, then type 'failed' to stop it blocking others (if the "
             "agent finished, mark the task done in the graph file and rerun):" if unsure else
-            "Type 'done' or 'failed' when it finishes:"), flush=True)
+            "Type 'done' (or 'done <commit>' for a task that commits) or 'failed' when it finishes:"), flush=True)
         line = sys.stdin.readline()
         if not line:
             return None
-        if line.strip().lower() in words:
-            return line.strip().lower() == "done"
+        word, _, rest = line.strip().lower().partition(" ")
+        if word in words:  # 'done <sha>' also reports the commit the worker made
+            return (rest.strip() or True) if word == "done" else False
+
+
+def _head_of(selector: str, env: dict) -> str | None:
+    cwd = _selector_repo(selector, env)
+    return git(cwd, "rev-parse", "HEAD") if cwd else None
+
+
+def _ask_review(tid: str, selector: str, agent: str, head: str | None,
+                task: dict | None = None) -> dict | bool | None:
+    """A high-risk task is complete only with recorded review evidence: a reviewer other than the
+    task's own agent and the commit it reviewed (the toolkit cannot see the review itself, so a
+    person relays it as `approved <reviewer> <sha>` or `rejected`). None at end of input.
+    A graph task has no task record, so the suggested command carries its assignment as --scope."""
+    scope = ""
+    if task:
+        text = "; ".join([task.get("objective", "")] + [f"acceptance: {a}" for a in task.get("acceptance", [])])
+        scope = f" --base <base> --scope {shlex.quote(text)}"
+    while True:
+        where = f"from that worktree: aw review {tid} <agent>{_visible(scope)}" if scope else \
+            f"aw review {tid} <agent> --worktree {_visible(selector)}"  # a gated review refuses --worktree
+        print(f"{tid} is high risk: run an independent review ({where}), then type 'approved <reviewer> <commit>' or "
+              "'rejected':", flush=True)
+        line = sys.stdin.readline()
+        if not line:
+            return None
+        word, *rest = line.strip().split()[:3] or [""]
+        if word.lower() == "rejected":
+            return False
+        if word.lower() != "approved":
+            continue
+        reviewer, sha = (rest + ["", ""])[:2]
+        if not reviewer or reviewer == agent:
+            print(f"the reviewer must be an agent other than {_visible(agent)}")
+        elif head and wfgraph.verify.check_commit(sha, head):
+            print(f"the reviewed commit must be the branch head {head[:12]}")
+        else:
+            return {"reviewer": reviewer, "commit": sha or None}
+
+
+def _log_evidence(path: Path, tid: str, entry: dict) -> None:
+    """Append one entry to the evidence log, re-reading it first so an overlapping run's entries
+    survive. Audit trail only: never used to skip or restore a task."""
+    log = _read_budget_json(path, "evidence log")
+    log = {k: v if isinstance(v, list) else [v] for k, v in log.items()}  # older logs held one entry
+    log.setdefault(tid, []).append(entry)
+    _write_budget_json(path, log)
+
+
+def _audit_problems(task: dict, cwd: Path, peers: dict | None = None) -> list[str]:
+    """An auditor's first output is its findings file ({"findings": [...]}), its optional second a
+    verifier's verdicts ({finding id: {verifier: confirmed|refuted}}). Equivalent findings are
+    merged; a P0/P1 finding that no independent verifier refuted fails the task. Only verdicts of
+    tasks already done count, so a reporter's verifier must run before it (upstream of it)."""
+    def load(rel):
+        try:
+            return json.loads((cwd / rel).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{rel}: {exc}")
+    try:
+        doc = load(task["outputs"][0])
+        found = doc.get("findings") if isinstance(doc, dict) else None
+        if not isinstance(found, list):
+            raise ValueError(f"{task['outputs'][0]}: needs a \"findings\" list (empty if none)")
+        verdicts = load(task["outputs"][1]) if len(task["outputs"]) > 1 else {}
+        reports = {task["id"]: found}
+        clash: set = set()  # (finding, verifier) pairs two files gave different verdicts for
+        for pid, (ptask, pcwd) in sorted((peers or {}).items()):
+            try:
+                pdoc = json.loads((pcwd / ptask["outputs"][0]).read_text(encoding="utf-8"))
+                pv = (json.loads((pcwd / ptask["outputs"][1]).read_text(encoding="utf-8"))
+                      if len(ptask["outputs"]) > 1 else {})
+            except (OSError, ValueError, IndexError, KeyError):
+                continue  # an unreadable peer report was that task's own failure
+            if isinstance(pdoc, dict) and isinstance(pdoc.get("findings"), list):
+                reports[pid] = pdoc["findings"]
+            for fid, votes in (pv.items() if isinstance(pv, dict) else ()):  # a peer's verifiers count
+                if isinstance(votes, dict) and isinstance(verdicts, dict):
+                    mine = verdicts.get(fid) if isinstance(verdicts.get(fid), dict) else {}
+                    clash |= {(fid, w) for w, v in votes.items() if w in mine and mine[w] != v}
+                    verdicts[fid] = {**votes, **mine}
+        merged = wfgraph.verify.merge_findings(reports)
+    except ValueError as exc:
+        return [f"audit report unusable: {exc}"]
+    problems = []
+    for f in merged:
+        v = verdicts.get(f["id"], {}) if isinstance(verdicts, dict) else {}
+        try:
+            f = wfgraph.verify.reconcile(f, v if isinstance(v, dict) else {})
+        except ValueError as exc:
+            problems.append(f"finding {f['id']}: invalid verdict: {exc}")
+            continue
+        if any((f["id"], w) in clash for w in f["verdicts"]):  # a verifier contradicting itself is no evidence
+            f = dict(f, status="unverified", conflict=True)
+        print(f"  finding {f['id']} {f['severity']} {_visible(f['file'])}:{f['line']} "
+              f"{f['status']}{' (conflict)' if f['conflict'] else ''}")
+        if f["severity"] in ("P0", "P1") and f["status"] != "refuted":
+            problems.append(f"{f['severity']} finding {f['id']} is {f['status']}")
+    return problems
+
+
+def _verify_done(task: dict, commit: str | None, selector: str, env: dict,
+                 peers: dict | None = None) -> dict:
+    """A worker's 'done' is a claim: check the worktree is clean, run the task's validation
+    commands for real, compare the reported commit with HEAD (read before and after), and read an
+    auditor's findings. Prints what was checked. Returns the evidence to record: {"ok", "commit",
+    "checks" (real exit codes, also when they failed), "reasons"}."""
+    if not (commit or task.get("validation") or task.get("files") or task.get("outputs")):
+        return {"ok": True, "commit": None, "checks": [], "reasons": []}
+    tid = task["id"]
+
+    def fail(why, head=None, checks=()):
+        print(f"{tid}: not verified: {_visible(why)}")
+        return {"ok": False, "commit": head, "checks": list(checks), "reasons": [why]}
+
+    cwd = _selector_repo(selector, env)
+    head = git(cwd, "rev-parse", "HEAD") if cwd else None
+    if cwd is None or not head:
+        return fail(f"cannot verify: worktree {selector} not found")
+    dirty = git(cwd, "status", "--porcelain", "--untracked-files=all")
+    if dirty is None:  # a failed status is not a clean tree
+        return fail("cannot read the worktree's git status", head)
+    if dirty:
+        return fail("the worktree has uncommitted changes, so checks would not vouch for the "
+                    "commit", head)
+    res = wfgraph.verify.complete(task, {"success": True, "commit": commit}, head, cwd=cwd)
+    checks = [{"argv": r["argv"], "exit_code": r["exit_code"]} for r in res["results"]]
+    for r in res["results"]:
+        print(f"  check {_visible(' '.join(r['argv']))}: exit {r['exit_code']}")
+        if r["exit_code"] != 0 and r["output"]:
+            print("    " + _visible(r["output"][-500:]).replace("\n", "\n    "))
+    reasons = list(res["reasons"])
+    if not reasons and task.get("role") == "auditor":
+        reasons += _audit_problems(task, cwd, peers)
+    if not reasons:
+        after = git(cwd, "status", "--porcelain", "--untracked-files=all")
+        if git(cwd, "rev-parse", "HEAD") != head or after is None or after:
+            reasons.append("the worktree changed while the checks ran")
+    for why in reasons:
+        print(f"{tid}: not verified: {_visible(why)}")
+    return {"ok": not reasons, "commit": head, "checks": checks, "reasons": reasons}
+
+
+def _verified_file(home: Path, env: dict, scope: str) -> Path:
+    return state_dir(home, env) / "verified" / f"{scope}.json"
 
 
 def _release_slot(ctx: dict, scope: str, ledger: dict) -> dict:
@@ -3447,6 +3593,20 @@ def _task_bases(data: dict, args, env: dict, stored: dict | None = None) -> dict
 
 def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict | None = None,
               recover: dict | None = None, bases: dict | None = None) -> int:
+    scope = "wf-" + re.sub(r"\W", "_", Path(args.file).stem)[:30] + "-" + hashlib.sha256(
+        str(Path(args.file).expanduser().resolve()).encode()).hexdigest()[:8]
+    unknown = sorted(set(args.changed) - {t["id"] for t in data["tasks"]})
+    if unknown:
+        raise Refused("--changed names unknown task(s): " + ", ".join(map(repr, unknown)))
+    if args.changed:  # the operator names the upstream tasks whose commits changed
+        reset = set()
+        for c in args.changed:  # one at a time: a changed task's dependents reset even if also named
+            reset |= set(wfgraph.Scheduler(data, 1).invalidate([c]))
+        for t in data["tasks"]:
+            if t["id"] in reset:
+                t["status"] = "pending"
+        print("re-running dependents of " + ", ".join(sorted(args.changed)) + ": "
+              + (", ".join(sorted(reset)) or "none"))
     target = _workflow_target(data, args, env)  # a workflow aimed at another repo uses its budget
     ctx = _budget_ctx(args, env, home, target)
     limit = ctx["eff"]["concurrency"]
@@ -3455,8 +3615,6 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     elif args.concurrency > limit:
         raise Refused(f"budget: concurrency {limit} (enforced) is the {ctx['profile']} profile's "
                       f"limit; --concurrency {args.concurrency} needs a higher --profile")
-    scope = "wf-" + re.sub(r"\W", "_", Path(args.file).stem)[:30] + "-" + hashlib.sha256(
-        str(Path(args.file).expanduser().resolve()).encode()).hexdigest()[:8]
     probe = wfgraph.Scheduler(data, args.concurrency)
     probe.propagate_blocked()  # tasks behind an already-failed dependency never launch
     launchable = {i for i, st in probe.status.items() if st == "pending"}
@@ -3537,6 +3695,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     sched = wfgraph.Scheduler(data, args.concurrency)
     tasks = {t["id"]: t for t in data["tasks"]}
     stopped = False
+    _read_budget_json(_verified_file(home, env, scope), "evidence log")  # refuse an unreadable log before launching
     state = (resumed or store.new(data)) if store else None
     if resumed:
         for tid, e in state["tasks"].items():
@@ -3573,6 +3732,48 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         if store:
             state["tasks"][tid].setdefault("launch", {}).update(fields)
             persist()
+
+    def verify_claim(tid: str, ok) -> bool | None:
+        """A worker's `done` is a claim: check it (clean tree, validation, auditor findings,
+        review of a high-risk task) and log the evidence. None when input ended at a review."""
+        commit = ok if isinstance(ok, str) else None  # 'done <sha>' reports a commit
+        ok, evidence = bool(ok), None
+        if ok:
+            peers = {}
+            if tasks[tid].get("role") == "auditor":  # reports of auditors that already passed
+                for pid, pt in tasks.items():
+                    if pid != tid and pt.get("role") == "auditor" and sched.status[pid] == "done":
+                        pcwd = _selector_repo(args.worktree or f"name:{worktree_name(pid)}", env)
+                        if pcwd:
+                            peers[pid] = (pt, pcwd)
+            evidence = _verify_done(tasks[tid], commit, selector[tid], env, peers)
+            ok = evidence["ok"]
+        if ok:  # the evidence names the commit it covers
+            evidence["commit"] = evidence.get("commit") or _head_of(selector[tid], env)
+        if ok and wfgraph.verify.review_required(tasks[tid]):
+            head0 = evidence.get("commit")  # read before the reviewer is asked
+            if not head0:
+                print(f"{tid}: not verified: cannot read the branch head, so a review "
+                      "cannot name the commit it covers")
+                evidence["ok"] = ok = False
+                rev = False
+            else:
+                rev = _ask_review(tid, selector[tid], launches[tid]["agent"], head0, tasks[tid])
+            if rev is None:
+                if args.apply:  # the passed checks are real results: keep them
+                    _log_evidence(_verified_file(home, env, scope), tid,
+                                  dict(evidence, ok=False, review="no answer"))
+                print("end of input: stopping; launched tasks are left running")
+                return None
+            ok = bool(rev)
+            if ok and head0 and _head_of(selector[tid], env) != head0:
+                print(f"{tid}: not verified: the branch moved during the review")
+                ok = False
+            if ok:
+                evidence["review"] = rev
+        if args.apply and evidence is not None:  # durable evidence, failed checks included
+            _log_evidence(_verified_file(home, env, scope), tid, dict(evidence, ok=ok))
+        return ok
 
     def recover_launches() -> bool:
         """Settle every task a resumed run found running. A launch whose reply was lost is
@@ -3611,6 +3812,10 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             if ok is None:
                 print("end of input: stopping; launched tasks are left running")
                 return True
+            if ok and tid in launches:
+                ok = verify_claim(tid, ok)
+                if ok is None:
+                    return True
             now_inputs = wfgraph.runstore.fingerprints(data, base, bases)[tid]["inputs"]
             if ok and tid not in launches and j.get("inputs") and j["inputs"] != now_inputs:
                 print(f"{tid}: its definition changed after it was launched and it cannot be "
@@ -3736,6 +3941,10 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 print("end of input: stopping; launched tasks are left running")
                 stopped = True
                 break
+            ok = verify_claim(tid, ok)
+            if ok is None:
+                stopped = True
+                break
             print(f"{tid}: {finish_task(tid, ok, retry=tid not in unsure)}")
             # `failed` stops the task blocking others, but an unknown launch may still be
             # running: its worktree stays locked and its slot counted for the rest of the run
@@ -3810,6 +4019,8 @@ def cmd_run(args, env: dict, home: Path) -> int:
                 return _run_real(seeded, args, env, home, store, stored, recover, bases)
         except wfgraph.runstore.RunStoreError as exc:
             raise Refused(str(exc))
+    if args.changed:
+        raise Refused("--changed does not apply to --mock")
     ids = {t["id"] for t in data["tasks"]}
     unknown = sorted(set(args.fail) - ids)
     if unknown:
@@ -4078,6 +4289,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--worktree", help="orca worktree selector for every task (default: "
                                       "name:<worktree name of the task ID>)")
     p.add_argument("--fail", action="append", default=[], help=argparse.SUPPRESS)
+    p.add_argument("--changed", action="append", default=[], metavar="ID", help=argparse.SUPPRESS)
     p = common(wfsub.add_parser("run", help="execute a workflow in dependency order through "
                                             "orca (dry run without --apply)"), targets=False)
     p.add_argument("file", help="workflow JSON file")
@@ -4098,6 +4310,8 @@ def build_parser() -> argparse.ArgumentParser:
     budget_args(p)
     p.add_argument("--fail", action="append", default=[], metavar="ID",
                    help="make this task fail in the mock run (repeatable)")
+    p.add_argument("--changed", action="append", default=[], metavar="ID",
+                   help="this task's commit changed: re-run only its dependents (repeatable)")
     return ap
 
 

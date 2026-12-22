@@ -2831,6 +2831,246 @@ class ProviderAdapterTests(Base):
         text = self.log.read_text() if self.log.exists() else ""
         return ["LAUNCH " + x for x in text.split("LAUNCH ")[1:]]
 
+    # ---- #24: verification, review by risk and selective re-execution through `workflow run`
+    def git_repo(self, name="vrepo", files=None):
+        d = self.tmp / name
+        d.mkdir()
+        for rel, text in (files or {}).items():
+            (d / rel).write_text(text)
+        for argv in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"],
+                     ["add", "-A"], ["commit", "-q", "--allow-empty", "-m", "x"]):
+            subprocess.run(["git", "-C", str(d), *argv], check=True)
+        return d, self.head(d)
+
+    def head(self, d):
+        return subprocess.run(["git", "-C", str(d), "rev-parse", "HEAD"], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    PASS, FAIL = "pass.py", "fail.py"
+    FILES = {"pass.py": "pass\n", "fail.py": "raise SystemExit(17)\n"}
+
+    def test_run_fails_a_task_whose_validation_fails_and_blocks_its_dependents(self):
+        d, head = self.git_repo(files=self.FILES)
+        path = self.write(wf_data(wf_task("a", provider="codex", validation=[["python3", "fail.py"]]),
+                                  wf_task("b", ["a"], provider="codex")))
+        code, out = self.run_apply(path, "done\n", None, "--worktree", f"path:{d}")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("exit 17", out)
+        self.assertIn("a: failed", out)
+        self.assertIn("blocked (a dependency failed, never started): b", out)
+
+    def test_run_passes_validation_and_a_matching_commit_and_fails_a_wrong_one(self):
+        d, head = self.git_repo(files=self.FILES)
+        t = lambda: wf_task("a", provider="codex", files=["x.py"], validation=[["python3", "pass.py"]])
+        code, out = self.run_apply(self.write(wf_data(t())), f"done {head[:10]}\n", None,
+                                   "--worktree", f"path:{d}")
+        self.assertEqual(code, 0, out)
+        self.assertIn("check python3 pass.py: exit 0", out)
+        code, out = self.run_apply(self.write(wf_data(t())), "done 1234567\n", None,
+                                   "--worktree", f"path:{d}")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("not the branch head", out)
+        code, out = self.run_apply(self.write(wf_data(t())), "done\n", None,
+                                   "--worktree", f"path:{d}")  # files owned: a commit is required
+        self.assertIn("no commit reported", out)
+
+    def test_a_dirty_checkout_cannot_certify_a_commit(self):
+        d, head = self.git_repo(files=self.FILES)
+        (d / "fail.py").write_text("pass\n")  # local edit makes the committed failure pass
+        path = self.write(wf_data(wf_task("a", provider="codex", validation=[["python3", "fail.py"]])))
+        code, out = self.run_apply(path, f"done {head[:10]}\n", None, "--worktree", f"path:{d}")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("uncommitted changes", out)
+        self.assertNotIn("check python3", out)
+
+    def test_inline_interpreter_code_in_validation_is_refused_by_the_schema(self):
+        for argv in (["python3", "-c", "pass"], ["python3", "-Ic", "pass"], ["node", "-e", "1"]):
+            self.assertTrue(wf.wfgraph.validate(wf_data(wf_task("a", validation=[argv]))), argv)
+        self.assertEqual(wf.wfgraph.validate(wf_data(wf_task("a", validation=[["python3", "t.py"]]))), [])
+
+    def test_high_risk_task_needs_recorded_independent_review_evidence(self):
+        path = self.write(wf_data(wf_task("a", provider="codex", risk="high"),
+                                  wf_task("b", ["a"], provider="codex")))
+        code, out = self.run_apply(path, "done\nrejected\n")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("a is high risk", out)
+        self.assertIn("--worktree", out)
+        self.assertIn("a: failed", out)
+        d, head = self.git_repo("rrepo", self.FILES)
+        code, out = self.run_apply(path, f"done\napproved\napproved codex {head[:9]}\n"
+                                         f"approved claude {head[:9]}\ndone\n", None,
+                                   "--worktree", f"path:{d}")
+        self.assertEqual(code, 0, out)  # a bare 'approved' and the task's own agent are refused
+        self.assertIn("other than codex", out)
+        low = self.write(wf_data(wf_task("a", provider="codex", risk="low")))
+        code, out = self.run_apply(low, "done\n")
+        self.assertNotIn("high risk", out)
+
+    def test_review_must_name_the_branch_head(self):
+        d, head = self.git_repo(files=self.FILES)
+        path = self.write(wf_data(wf_task("a", provider="codex", risk="high", files=["x"])))
+        code, out = self.run_apply(path, f"done {head[:9]}\napproved claude 1234567\n"
+                                         f"approved claude {head[:9]}\n", None, "--worktree", f"path:{d}")
+        self.assertEqual(code, 0, out)
+        self.assertIn("must be the branch head", out)
+
+    def test_an_auditor_needs_a_findings_file_and_blocking_findings_fail_it(self):
+        finding = {"file": "a.py", "line": 3, "severity": "P1", "evidence": "trace",
+                   "failure_scenario": "crashes on empty input"}
+        mk = lambda name, doc, verdicts=None: self.git_repo(name, {
+            "f.json": json.dumps(doc), **({"v.json": json.dumps(verdicts)} if verdicts else {})})
+        t = lambda outs: self.write(wf_data(wf_task("a", provider="codex", role="auditor", outputs=outs),
+                                            wf_task("b", ["a"], provider="codex")))
+        d, h = mk("r1", {"nothing": []})
+        code, out = self.run_apply(t(["f.json"]), f"done {h[:9]}\n", None, "--worktree", f"path:{d}")
+        self.assertIn("audit report unusable", out)
+        self.assertEqual(code, wf.CHANGES, out)
+        d, h = mk("r2", {"findings": [finding]})
+        code, out = self.run_apply(t(["f.json"]), f"done {h[:9]}\n", None, "--worktree", f"path:{d}")
+        self.assertIn("P1 finding", out)
+        self.assertEqual(code, wf.CHANGES, out)
+        fid = wf.wfgraph.verify.merge_findings({"auditor": [finding]})[0]["id"]
+        d, h = mk("r3", {"findings": [finding]}, {fid: {"claude": "refuted"}})
+        code, out = self.run_apply(t(["f.json", "v.json"]), f"done {h[:9]}\ndone\n", None,
+                                   "--worktree", f"path:{d}")
+        self.assertEqual(code, 0, out)
+        d, h = mk("r4", {"findings": []})
+        code, out = self.run_apply(t(["f.json"]), f"done {h[:9]}\ndone\n", None, "--worktree", f"path:{d}")
+        self.assertEqual(code, 0, out)
+
+    def commit_file(self, d, name, text):
+        (d / name).write_text(text)
+        subprocess.run(["git", "-C", str(d), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(d), "commit", "-qm", name], check=True)
+
+    def test_auditor_reports_merge_across_tasks_and_a_reporter_cannot_verify(self):
+        finding = {"file": "a.py", "line": 3, "severity": "P1", "evidence": "t", "failure_scenario": "s"}
+        d, h = self.git_repo("m1", {"f1.json": json.dumps({"findings": [finding]}),
+                                    "f2.json": json.dumps({"findings": [finding]})})
+        fid = wf.wfgraph.verify.merge_findings({"x": [finding]})[0]["id"]
+        (d / "v.json").write_text(json.dumps({fid: {"a1": "refuted"}}))
+        t2 = {"id": "a2", "role": "auditor", "outputs": ["f2.json", "v.json"]}
+        t1 = {"id": "a1", "role": "auditor", "outputs": ["f1.json"]}
+        self.assertEqual(wf._audit_problems(t2, d, None), [])  # a1 is only a verifier here
+        self.assertTrue(wf._audit_problems(t2, d, {"a1": (t1, d)}))  # a1 also reported it
+
+    def test_contradictory_peer_verdicts_stay_unverified(self):
+        finding = {"file": "a.py", "line": 3, "severity": "P1", "evidence": "t", "failure_scenario": "s"}
+        fid = wf.wfgraph.verify.merge_findings({"x": [finding]})[0]["id"]
+        d, _ = self.git_repo("cv", {"f1.json": json.dumps({"findings": [finding]}),
+                                    "v1.json": json.dumps({fid: {"c": "refuted"}}),
+                                    "f2.json": json.dumps({"findings": []}),
+                                    "v2.json": json.dumps({fid: {"c": "confirmed"}})})
+        t1 = {"id": "a1", "role": "auditor", "outputs": ["f1.json", "v1.json"]}
+        t2 = {"id": "a2", "role": "auditor", "outputs": ["f2.json", "v2.json"]}
+        self.assertTrue(wf._audit_problems(t2, d, {"a1": (t1, d)}))
+        self.assertTrue(wf._audit_problems(t1, d, {"a2": (t2, d)}))
+
+    def test_mock_refuses_changed_and_validation_cannot_read_stdin(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        code, out = self.cli("workflow", "run", path, "--mock", "--changed", "a")
+        self.assertEqual(code, wf.REFUSED, out)
+        d, _ = self.git_repo("sin", {"rd.py": "import sys\nsys.exit(0 if sys.stdin.read() == '' else 3)\n"})
+        with mock.patch.object(sys, "stdin", io.StringIO("queued\n")):
+            r = wf.wfgraph.verify.run_command(["python3", "rd.py"], cwd=d)
+        self.assertEqual(r["exit_code"], 0)
+
+    def test_the_review_hint_carries_a_graph_tasks_assignment(self):
+        task = {"objective": "write notes", "acceptance": ["it builds"]}
+        with mock.patch.object(sys, "stdin", io.StringIO("")), contextlib.redirect_stdout(io.StringIO()) as o:
+            self.assertIsNone(wf._ask_review("api", "path:/x", "codex", "abc", task))
+        self.assertIn("--scope", o.getvalue())
+        self.assertNotIn("--worktree", o.getvalue())
+        self.assertIn("write notes", o.getvalue())
+
+    def test_the_evidence_log_keeps_every_run_and_a_review_eof(self):
+        d, h = self.git_repo("ev", {"fail.py": "import sys\nsys.exit(17)\n", "pass.py": ""})
+        def graph(script):
+            return self.write(wf_data(wf_task("a", provider="codex", risk="high", validation=[["python3", script]])))
+        with mock.patch.object(wf, "_ask_review", return_value=None):  # input ends at the review
+            self.run_apply(graph("pass.py"), f"done {h[:9]}\n", None, "--worktree", f"path:{d}")
+        logs = list(self.tmp.rglob("verified/*.json"))
+        self.assertTrue(logs)
+        self.assertEqual(len(json.loads(logs[0].read_text())["a"]), 1)
+        self.run_apply(graph("fail.py"), "done\n", None, "--worktree", f"path:{d}")
+        self.assertEqual(len(json.loads(logs[0].read_text())["a"]), 2)
+
+    def test_the_review_guard_covers_a_task_with_no_files(self):
+        d, head = self.git_repo(files=self.FILES)
+
+        def approve(tid, selector, agent, head0, *_):
+            self.commit_file(d, "late.txt", "l\n")
+            return {"reviewer": "claude", "commit": head0}
+        path = self.write(wf_data(wf_task("a", provider="codex", risk="high")))
+        with mock.patch.object(wf, "_ask_review", side_effect=approve):
+            code, out = self.run_apply(path, "done\n", None, "--worktree", f"path:{d}")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("moved during the review", out)
+
+    def test_a_review_needs_a_readable_branch_head(self):
+        d, head = self.git_repo(files=self.FILES)
+        path = self.write(wf_data(wf_task("a", provider="codex", risk="high"),
+                                  wf_task("b", ["a"], provider="codex")))
+        with mock.patch.object(wf, "_head_of", return_value=None):
+            code, out = self.run_apply(path, "done\napproved claude\n", None, "--worktree", f"path:{d}")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("cannot read the branch head", out)
+        self.assertNotIn("b: done", out)
+
+    def test_a_peer_auditors_verifier_results_still_count(self):
+        finding = {"file": "a.py", "line": 3, "severity": "P1", "evidence": "t", "failure_scenario": "s"}
+        d, h = self.git_repo("m2", {"f1.json": json.dumps({"findings": [finding]}),
+                                    "f2.json": json.dumps({"findings": []})})
+        fid = wf.wfgraph.verify.merge_findings({"x": [finding]})[0]["id"]
+        (d / "v1.json").write_text(json.dumps({fid: {"claude": "refuted"}}))
+        t1 = {"id": "a1", "role": "auditor", "outputs": ["f1.json", "v1.json"]}
+        t2 = {"id": "a2", "role": "auditor", "outputs": ["f2.json"]}
+        self.assertEqual(wf._audit_problems(t2, d, {"a1": (t1, d)}), [])
+
+    def test_failed_checks_are_recorded_and_a_bad_verdict_fails_the_task(self):
+        d, head = self.git_repo("f1", self.FILES)
+        path = self.write(wf_data(wf_task("a", provider="codex", validation=[["python3", "fail.py"]])))
+        self.run_apply(path, "done\n", None, "--worktree", f"path:{d}")
+        rec = next((self.tmp / "state" / "verified").glob("*.json"))
+        a = json.loads(rec.read_text())["a"][-1]
+        self.assertEqual((a["ok"], a["checks"][0]["exit_code"]), (False, 17))
+        d, h = self.git_repo("f2", {"f.json": json.dumps({"findings": [{
+            "file": "a.py", "line": 1, "severity": "P1", "evidence": "e", "failure_scenario": "s"}]}),
+            "v.json": '{"x": {"claude": "maybe"}}'})
+        fid = wf.wfgraph.verify.merge_findings({"auditor": json.loads((d / "f.json").read_text())["findings"]})[0]["id"]
+        (d / "v.json").write_text(json.dumps({fid: {"claude": "maybe"}}))
+        subprocess.run(["git", "-C", str(d), "commit", "-qam", "v"], check=True)
+        path = self.write(wf_data(wf_task("a", provider="codex", role="auditor",
+                                          outputs=["f.json", "v.json"])))
+        code, out = self.run_apply(path, f"done {self.head(d)[:9]}\n", None, "--worktree", f"path:{d}")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("invalid verdict", out)
+
+    def test_a_git_status_error_is_not_a_clean_checkout(self):
+        d, head = self.git_repo("g1", self.FILES)
+        real = wf.git
+
+        def fake_git(cwd, *argv):
+            return None if argv[:1] == ("status",) else real(cwd, *argv)
+        path = self.write(wf_data(wf_task("a", provider="codex", validation=[["python3", "pass.py"]])))
+        with mock.patch.object(wf, "git", side_effect=fake_git):
+            code, out = self.run_apply(path, "done\n", None, "--worktree", f"path:{d}")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("git status", out)
+        self.assertNotIn("check python3", out)
+
+    def test_changed_reruns_only_the_dependents_of_the_changed_task(self):
+        path = self.write(wf_data(
+            wf_task("a", provider="codex", status="done"),
+            wf_task("b", ["a"], provider="codex", status="done"),
+            wf_task("x", provider="codex", status="done")))
+        code, out = self.run_apply(path, "done\n", None, "--changed", "a")
+        self.assertEqual(code, 0, out)
+        self.assertIn("re-running dependents of a: b", out)
+        self.assertEqual(len(self.launches()), 1)
+        self.assertIn("Workflow task b", self.launches()[0])
+        code, out = self.run_apply(path, "", None, "--changed", "zz")
+        self.assertEqual(code, wf.REFUSED, out)
     def state_file(self):
         files = list((self.tmp / "state" / "runs").glob("*/state.json"))
         self.assertEqual(len(files), 1)
@@ -2961,6 +3201,7 @@ class ProviderAdapterTests(Base):
         code, out = self.resume(path, "")  # everything completed and unchanged
         self.assertEqual((code, len(self.launches())), (0, 2))
 
+    @mock.patch.object(wf, "_verify_done", lambda *a, **k: {"ok": True, "checks": []})  # no real worktree: these test resume hashing
     def test_resume_reruns_a_task_whose_output_changed_and_its_dependents(self):
         self.in_tmp()
         out = self.tmp / "out.txt"
@@ -3135,6 +3376,7 @@ class ProviderAdapterTests(Base):
         self.assertEqual(code, 2, out)
         self.assertIn("own worktree", out)
 
+    @mock.patch.object(wf, "_verify_done", lambda *a, **k: {"ok": True, "checks": []})  # no real worktree: these test resume hashing
     def test_recovered_task_is_hashed_where_it_was_launched(self):
         self.in_tmp()
         a, b = self.tmp / "wa", self.tmp / "wb"
@@ -3169,6 +3411,7 @@ class ProviderAdapterTests(Base):
         doc["tasks"][tid].update(fields)
         f.write_text(json.dumps(doc))
 
+    @mock.patch.object(wf, "_verify_done", lambda *a, **k: {"ok": True, "checks": []})  # no real worktree: these test resume hashing
     def test_retry_in_another_checkout_is_hashed_there(self):
         self.in_tmp()
         a, b = self.two_checkouts()
