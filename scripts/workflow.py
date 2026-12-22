@@ -3444,6 +3444,25 @@ def _absolute_selector(selector: str) -> str:
     return selector
 
 
+def _checkout_key(selector: str, env: dict, cache: dict | None = None) -> str:
+    """Identity of the checkout a selector names: device and inode, so symlink aliases and
+    case variants on a case-insensitive volume meet; the selector itself when it cannot be
+    resolved."""
+    if cache is not None and selector in cache:
+        return cache[selector]
+    repo = _selector_repo(selector, env)
+    key = selector
+    if repo:
+        try:
+            st = os.stat(repo)
+            key = f"{st.st_dev}:{st.st_ino}"
+        except OSError:
+            key = str(Path(repo).resolve())
+    if cache is not None:
+        cache[selector] = key
+    return key
+
+
 def _head_of(selector: str, env: dict) -> str | None:
     cwd = _selector_repo(selector, env)
     return git(cwd, "rev-parse", "HEAD") if cwd else None
@@ -3728,8 +3747,11 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         changed = {i for i, j in recover.items()
                    if i in launches and j.get("state") == "launched" and j.get("inputs")
                    and j["inputs"] != now_fp[i]["inputs"]}
+    key_cache: dict = {}
     shared = [_visible(f"{a} and {b} ({selector[a]})")
-              for a, b in (_concurrent_pairs(data, launchable | _may_retry(recover, resumed, data, launches, env, changed), selector)
+              for a, b in (_concurrent_pairs(data, launchable | _may_retry(recover, resumed, data, launches, env, changed),
+                                 {i: (_checkout_key(sel, env, key_cache) if args.apply else sel)  # a dry run only compares names
+                                  for i, sel in selector.items()})
                            if args.concurrency > 1 else [])]
     if shared:
         raise Refused("tasks that can run at the same time would share one worktree: "
@@ -3772,8 +3794,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
 
     def spot(sel: str) -> str:  # the checkout a selector names: aliases (name:, id:) meet
         if sel not in spots:
-            repo = _selector_repo(sel, env)
-            spots[sel] = str(Path(repo).resolve()) if repo else sel  # symlink aliases meet
+            spots[sel] = _checkout_key(sel, env)  # aliases, symlinks and case variants meet
         return spots[sel]
     sched = wfgraph.Scheduler(data, args.concurrency)
     tasks = {t["id"]: t for t in data["tasks"]}
@@ -4072,9 +4093,15 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             if not args.apply:
                 dry.append(tid)  # a dry run assumes success, after the whole batch has started
                 continue
-            # this attempt's checkout; a lookup that fails now falls back to the one the preflight
-            # resolved, so completion is never checked against whatever the name maps to later
-            where = _selector_repo(selector[tid], env) or bases.get(tid)
+            # this attempt's checkout. If the lookup fails now but the preflight resolved one, the
+            # agent is launched into that checkout, named by path, never by a name that may map
+            # elsewhere. With none resolved at all the selector name is all there is.
+            where = _selector_repo(selector[tid], env)
+            if not where and bases.get(tid):
+                where = bases[tid]
+                i = ln["cmd"].index("--worktree") + 1
+                ln = launches[tid] = dict(ln, cmd=[*ln["cmd"][:i], f"path:{Path(where).resolve()}",
+                                                   *ln["cmd"][i + 1:]])
             if where:
                 bases[tid] = where
                 launched_in[tid] = f"path:{Path(where).resolve()}"
@@ -4297,6 +4324,8 @@ def cmd_control(args, env: dict, home: Path, kind: str) -> int:
     done = {"pause": "paused", "cancel": "cancelled"}[kind]
     reason = args.reason or ""
     try:
+        if not store.path.exists():  # nothing to lock: a refused command writes nothing
+            raise Refused(f"no run state for {_plain(args.file)}")
         try:
             with store.lock():
                 doc = store.load()

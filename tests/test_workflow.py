@@ -38,8 +38,11 @@ def snapshot(root: Path) -> dict:
 
 
 # a fake orca's answer to `worktree show`: the worktree is the current directory
-SHOW_OK = ('[ "$2" = show ] && { printf \'{"result": {"worktree": {"path": "%s"}}}\' "$PWD"; '
-           'exit 0; }')
+SHOW_OK = ('[ "$2" = show ] && { d="$PWD/.wt/${4#*:}"; /bin/mkdir -p "$d"; '
+           'printf \'{"result": {"worktree": {"path": "%s"}}}\' "$d"; exit 0; }')  # one empty directory per name, inside the repo
+# the same, for a test that needs every selector to name one checkout (relative docs, aliases)
+SHOW_SAME = ('[ "$2" = show ] && { printf \'{"result": {"worktree": {"path": "%s"}}}\' "$PWD"; '
+             'exit 0; }')
 
 
 class Base(unittest.TestCase):
@@ -2817,6 +2820,14 @@ class ProviderAdapterTests(Base):
         exe.write_text(f"#!/bin/sh\n{body}\n")
         exe.chmod(0o755)
 
+    def same_checkout(self):
+        """Every worktree selector names the runner's own directory (relative docs, aliases)."""
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_SAME}\n'
+                          f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'if [ -n "$FAIL_TASK" ]; then echo "boom" >&2; exit 3; fi\n'
+                          f'/bin/cat "{self.reply}"')
+
     def write(self, data):
         p = self.tmp / "wf.json"
         p.write_text(json.dumps(data), encoding="utf-8")
@@ -3204,6 +3215,7 @@ class ProviderAdapterTests(Base):
     @mock.patch.object(wf, "_verify_done", lambda *a, **k: {"ok": True, "checks": []})  # no real worktree: these test resume hashing
     def test_resume_reruns_a_task_whose_output_changed_and_its_dependents(self):
         self.in_tmp()
+        self.same_checkout()
         out = self.tmp / "out.txt"
         out.write_text("one")
         path = self.write(wf_data(wf_task("a", provider="codex", outputs=["out.txt"]),
@@ -3299,6 +3311,7 @@ class ProviderAdapterTests(Base):
 
     def test_resume_reruns_a_task_whose_declared_doc_changed(self):
         self.in_tmp()
+        self.same_checkout()
         (self.tmp / "spec.md").write_text("one")
         path = self.write(wf_data(wf_task("a", provider="codex", docs=["spec.md"])))
         self.run_apply(path, "done\n")
@@ -3339,6 +3352,7 @@ class ProviderAdapterTests(Base):
 
     def test_task_completed_live_keeps_its_launch_inputs(self):
         self.in_tmp()
+        self.same_checkout()
         (self.tmp / "spec.md").write_text("one")
         path = self.write(wf_data(wf_task("a", provider="codex", docs=["spec.md"])))
 
@@ -3591,6 +3605,7 @@ class ProviderAdapterTests(Base):
 
     def test_doc_edited_after_the_preflight_does_not_rerun_beside_a_sibling(self):
         self.in_tmp()
+        self.same_checkout()
         (self.tmp / "spec.md").write_text("one")
         path = self.write(wf_data(wf_task("a", provider="codex", docs=["spec.md"])))
         self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
@@ -3599,7 +3614,7 @@ class ProviderAdapterTests(Base):
         # the doc changes after the shared-worktree preflight, before a is settled
         self.fake("orca", f'if [ "$2" = installed ]; then echo two > "{self.tmp}/spec.md"; '
                           f'/bin/cat "{self.installed}"; exit 0; fi\n'
-                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'{SHOW_SAME}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
                           f'/bin/cat "{self.reply}"')
         code, out = self.resume(path, "done\ndone\ndone\n", "--concurrency", "2",
                                 "--worktree", "name:w")
@@ -3666,6 +3681,7 @@ class ProviderAdapterTests(Base):
 
     def test_f2_late_doc_edit_holds_the_consumer(self):
         self.in_tmp()
+        self.same_checkout()
         (self.tmp / "spec.md").write_text("one")
         data = wf_data(wf_task("a", provider="codex", docs=["spec.md"]),
                        wf_task("b", ["a"], provider="codex"))
@@ -3673,7 +3689,7 @@ class ProviderAdapterTests(Base):
         self.run_apply(path, "")
         self.fake("orca", f'if [ "$2" = installed ]; then echo two > "{self.tmp}/spec.md"; '
                           f'/bin/cat "{self.installed}"; exit 0; fi\n'
-                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'{SHOW_SAME}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
                           f'/bin/cat "{self.reply}"')
         code, out = self.resume(path, "done\ndone\n")
         self.assertEqual(len(self.launches()), 1, out)
@@ -3714,7 +3730,7 @@ class ProviderAdapterTests(Base):
     def test_f4_unknown_launch_held_by_name_holds_its_id_alias(self):
         self.in_tmp()
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
-                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'{SHOW_SAME}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
                           f'case "$*" in *UNSURE*) printf "connection reset"; exit 3;; esac\n'
                           f'/bin/cat "{self.reply}"')
         path = self.write(wf_data(wf_task("a", provider="codex", objective="UNSURE")))
@@ -5536,6 +5552,73 @@ class RunControlTests(ProviderAdapterTests):
                 mock.patch.object(wf, "_verify_done", side_effect=fake):
             self.run_apply(path, "", None, "--worktree", f"path:{alias}")
         self.assertEqual(seen, [f"path:{x.resolve()}"])
+
+    # ---- final review of #50
+    def test_a_launch_whose_lookup_fails_is_pinned_to_the_checkout_the_preflight_resolved(self):
+        self.in_tmp()
+        cnt = self.tmp / "cnt"
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'if [ "$2" = show ]; then\n'
+                          f'  c=$(/bin/cat "{cnt}" 2>/dev/null || echo 0); c=$((c+1)); echo $c > "{cnt}"\n'
+                          f'  echo "SHOW $c" >> "{self.log}"\n'
+                          f'  if [ "$c" = "$FAIL_SHOW" ]; then exit 1; fi\n'
+                          f'  d="$PWD/.wt/${{4#*:}}"; /bin/mkdir -p "$d"\n'
+                          f'  printf \'{{"result": {{"worktree": {{"path": "%s"}}}}}}\' "$d"; exit 0\n'
+                          f'fi\n'
+                          f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n/bin/cat "{self.reply}"')
+        first = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(first, "done\n")
+        lines = self.log.read_text().splitlines()
+        before = [x for x in lines[:lines.index(next(x for x in lines if x.startswith("LAUNCH")))]
+                  if x.startswith("SHOW")]
+        self.log.write_text("")
+        second = self.write(wf_data(wf_task("b", provider="codex")))
+        cnt.write_text("0")
+        self.env["FAIL_SHOW"] = str(len(before))  # the last lookup before the launch fails
+        self.run_apply(second, "done\n")
+        launch = [x for x in self.log.read_text().splitlines() if x.startswith("LAUNCH")]
+        self.assertEqual(len(launch), 1)
+        self.assertIn("--worktree path:", launch[0])
+        self.assertNotIn("name:b", launch[0])
+
+    def test_two_selectors_resolving_to_one_checkout_are_refused_at_concurrency_two(self):
+        self.in_tmp()
+        real, _ = self.git_repo("real6")
+        alias = self.tmp / "alias6"
+        alias.symlink_to(real)
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'if [ "$2" = show ]; then\n'
+                          f'  case "$4" in name:a) p="{real}";; *) p="{alias}";; esac\n'
+                          f'  printf \'{{"result": {{"worktree": {{"path": "%s"}}}}}}\' "$p"; exit 0\n'
+                          f'fi\n'
+                          f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n/bin/cat "{self.reply}"')
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        code, out = self.run_apply(path, "done\ndone\n", None, "--concurrency", "2")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("would share one worktree", out)
+        self.assertEqual(len(self.launches()), 0)
+
+    def test_a_case_variant_of_a_held_checkout_meets_the_hold(self):
+        self.in_tmp()
+        d, _ = self.git_repo("CaseDir")
+        if not (self.tmp / "casedir").exists():
+            self.skipTest("case-sensitive filesystem")
+        path = self.write(wf_data(wf_task("a", provider="codex", budget={"max_minutes": 1}),
+                                  wf_task("b", provider="codex")))
+        self.env["AW_PROFILE"] = "deep"
+        with mock.patch.object(wf, "_ask_completion", side_effect=wf.AnswerTimeout()):
+            self.run_apply(path, "", None, "--worktree", f"path:{d}", "--concurrency", "1")
+        self.resume(path, "done\n", "--worktree", f"path:{self.tmp / 'casedir'}", "--concurrency", "2")
+        self.assertEqual(len(self.launches()), 1)  # b is not launched into a's held checkout
+
+    def test_a_refused_dry_run_pause_creates_no_lock_file(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        code, out = self.go(["pause", path])
+        self.assertEqual(code, wf.REFUSED, out)
+        store = wf._control_store(types.SimpleNamespace(file=path), Path(self.env["HOME"]), self.env)
+        self.assertEqual([p.name for p in store.dir.parent.rglob("*.lock")], [])
+        self.assertFalse(store.dir.exists())
 
     def test_exhausted_quota_pauses_the_run_before_launching(self):
         self.in_tmp()
