@@ -7,6 +7,13 @@ from __future__ import annotations
 
 NOT_MEASURED = "not measured"
 PROFILES = ("eco", "balanced", "deep")
+ROLES = ("planner", "implementer", "reviewer", "reconciler", "retry")
+AGENTS = ("claude", "codex", "antigravity", "gemini")
+
+
+def _label(value, known: tuple) -> str:
+    """Only a known name is shown; anything else (a migrated or edited ledger) is "other"."""
+    return value if value in known else "other"
 
 
 def summarize(ledgers: list[dict]) -> dict:
@@ -18,16 +25,21 @@ def summarize(ledgers: list[dict]) -> dict:
         if not isinstance(launches, list):
             out["skipped"] += 1
             continue
-        prof = led.get("profile") if led.get("profile") in PROFILES else "unknown"
-        row = out["profiles"].setdefault(prof, {"tasks": 0, "launches": 0, "roles": {},
-                                                "agents": {}})
-        row["tasks"] += 1
+        seen = set()  # profiles this ledger launched under, so a task counts once per profile
         for e in launches:
             if not isinstance(e, dict):
                 continue
+            # each launch records the profile it ran under; older entries take the ledger's
+            raw = e.get("profile", led.get("profile"))
+            prof = raw if raw in PROFILES else "unknown"
+            row = out["profiles"].setdefault(prof, {"tasks": 0, "launches": 0, "roles": {},
+                                                    "agents": {}})
+            if prof not in seen:
+                seen.add(prof)
+                row["tasks"] += 1
             row["launches"] += 1
-            for key, field in (("roles", "role"), ("agents", "agent")):
-                name = str(e.get(field, "?"))
+            for key, field, known in (("roles", "role", ROLES), ("agents", "agent", AGENTS)):
+                name = _label(e.get(field), known)
                 row[key][name] = row[key].get(name, 0) + 1
     return out
 
