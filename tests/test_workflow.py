@@ -2936,9 +2936,13 @@ class ContextGuardTests(unittest.TestCase):
     def run_guard(self, event=None, **env):
         ev = {"session_id": "s1", "transcript_path": str(self.transcript),
               "hook_event_name": "PostToolUse", **(event or {})}
+        # a fake HOME, so a real ~/.config/agent-workflow/context.json cannot leak in
+        full = {"PATH": os.environ.get("PATH", ""), "TMPDIR": str(self.tmp),
+                "HOME": str(self.tmp / "home"), "XDG_CONFIG_HOME": str(self.tmp / "home" / ".config"),
+                **env}
         r = subprocess.run([sys.executable, "-I", str(GUARD_PATH)], input=json.dumps(ev),
                            capture_output=True, text=True,
-                           env={"PATH": os.environ.get("PATH", ""), "TMPDIR": str(self.tmp), **env})
+                           env={k: v for k, v in full.items() if v is not None})
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout) if r.stdout.strip() else None
 
@@ -3196,6 +3200,131 @@ class ContextGuardTests(unittest.TestCase):
                            capture_output=True, text=True)
         self.assertEqual((r.returncode, r.stdout), (0, ""))
 
+    # ---- context.json policy
+    def policy_file(self, doc, where="global", raw=None):
+        path = (self.tmp / "home" / ".config" / "agent-workflow" if where == "global"
+                else self.tmp / "proj" / ".agent-workflow") / "context.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(raw if raw is not None else json.dumps(doc))
+        return path
+
+    def write_model(self, tokens, model):
+        line = json.loads(usage_line(tokens))
+        line["message"]["model"] = model
+        self.transcript.write_text(json.dumps(line) + "\n")
+
+    def warns(self, tokens, model=None, sid="p", **env):
+        self.write_model(tokens, model or "m-0")
+        return self.run_guard({"session_id": sid}, CLAUDE_PROJECT_DIR=str(self.tmp / "proj"),
+                              **env) is not None
+
+    def blocks(self, tokens, model=None, sid="b", **env):
+        self.write_model(tokens, model or "m-0")
+        out = self.run_guard({"session_id": sid, "hook_event_name": "Stop"},
+                             CLAUDE_PROJECT_DIR=str(self.tmp / "proj"), **env)
+        return bool(out and out.get("decision") == "block")
+
+    def test_policy_precedence_global_levels_project_and_env(self):
+        doc = {"version": 1, "default": {"warn": 100_000},
+               "providers": {"claude": {"warn": 120_000,
+                                        "models": {"m-1": {"warn": 130_000}}}}}
+        self.policy_file(doc)
+        self.assertTrue(self.warns(125_000, "m-0", sid="a"))   # provider level, 120k
+        self.assertFalse(self.warns(125_000, "m-1", sid="b"))  # model level, 130k
+        self.assertTrue(self.warns(135_000, "m-1", sid="c"))
+        self.policy_file({"version": 1, "default": {"warn": 100_000}})
+        self.assertTrue(self.warns(105_000, sid="d"))          # global default beats built-in
+        self.policy_file({"version": 1, "default": {"warn": 160_000}})
+        self.policy_file({"version": 1, "default": {"warn": 100_000}}, "project")
+        self.assertTrue(self.warns(110_000, sid="e"))          # project tightens
+        self.assertFalse(self.warns(110_000, sid="f", AW_CONTEXT_WARN="300000"))  # env wins
+        self.assertTrue(self.warns(110_000, sid="g", AW_CONTEXT_WARN="100000"))
+
+    def test_policy_model_comes_from_the_transcript(self):
+        self.policy_file({"version": 1, "providers": {"claude": {
+            "models": {"m-1": {"compact": 250_000}}}}})
+        self.assertFalse(self.blocks(190_000, "m-1", sid="m1"))
+        self.assertTrue(self.blocks(190_000, "m-2", sid="m2"))
+        self.assertTrue(self.blocks(190_000, None, sid="m3"))
+
+    def test_policy_project_may_only_tighten(self):
+        self.policy_file({"version": 1, "default": {"warn": 150_000}}, "project")
+        self.assertTrue(self.warns(155_000, sid="a"))  # still 150k
+        self.policy_file({"version": 1, "default": {"warn": 200_000}}, "project")
+        self.assertTrue(self.warns(155_000, sid="b"))  # a raise is ignored
+        self.policy_file({"version": 1, "default": {"warn": 50_000}}, "project")
+        self.assertFalse(self.warns(100_000, sid="c"))  # below the floor (75k): ignored
+        self.policy_file({"version": 1, "default": {"warn": 90_000}}, "project")
+        self.assertTrue(self.warns(100_000, sid="d"))   # a valid tighten
+
+    def test_policy_bad_layers_are_skipped_and_the_guard_still_works(self):
+        bad = ['{"version": 1, "default": {"warn": 1, "warn": 2}}', "{nope", "[]",
+               '{"version": 1, "default": {"warn": 9e9}}', '{"version": 1, "x": 1}',
+               '{"version": 1, "default": {"warn": true}}',
+               '{"version": 1, "providers": {"claude": {"models": {"m": {"models": {}}}}}}',
+               "x" * 70_000]
+        for i, raw in enumerate(bad):
+            self.policy_file(None, raw=raw)
+            self.assertTrue(self.warns(155_000, sid=f"w{i}"), raw[:40])
+            self.assertTrue(self.blocks(190_000, sid=f"s{i}"), raw[:40])
+        path = self.policy_file(None, raw="")
+        path.unlink()
+        os.mkfifo(path)  # a named pipe must neither hang nor count
+        self.assertTrue(self.warns(155_000, sid="fifo"))
+        path.unlink()
+        # a bad global layer does not stop a good project layer
+        self.policy_file(None, raw="{nope")
+        self.policy_file({"version": 1, "default": {"warn": 100_000}}, "project")
+        self.assertTrue(self.warns(110_000, sid="mix"))
+
+    def test_policy_project_symlinks_are_not_followed(self):
+        real = self.tmp / "elsewhere"
+        real.mkdir()
+        (real / "context.json").write_text('{"version": 1, "default": {"warn": 100000}}')
+        proj = self.tmp / "proj"
+        (proj / ".agent-workflow").mkdir(parents=True)
+        (proj / ".agent-workflow" / "context.json").symlink_to(real / "context.json")
+        self.assertFalse(self.warns(110_000, sid="file"))
+        (proj / ".agent-workflow" / "context.json").unlink()
+        (proj / ".agent-workflow").rmdir()
+        (proj / ".agent-workflow").symlink_to(real)
+        self.assertFalse(self.warns(110_000, sid="dir"))
+        self.assertTrue(self.warns(155_000, sid="still"))
+
+    def test_policy_global_symlink_is_followed(self):
+        real = self.tmp / "dotfiles.json"
+        real.write_text('{"version": 1, "default": {"warn": 100000}}')
+        link = self.tmp / "home" / ".config" / "agent-workflow" / "context.json"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(real)
+        self.assertTrue(self.warns(110_000))
+
+    def test_policy_env_still_isolates_per_setting(self):
+        self.policy_file({"version": 1, "default": {"compact": 300_000}})
+        self.assertFalse(self.blocks(190_000, sid="a"))
+        self.assertTrue(self.blocks(190_000, sid="b", AW_CONTEXT_BLOCK="100000"))
+        self.assertFalse(self.blocks(190_000, sid="c", AW_CONTEXT_BLOCK="0"))
+        self.assertTrue(self.warns(155_000, sid="d", AW_CONTEXT_BLOCK="x"))  # a bad BLOCK
+        self.assertFalse(self.blocks(190_000, sid="e", AW_CONTEXT_WARN="x"))  # bad WARN is Stop-safe
+
+    def test_policy_no_home_means_no_global_layer(self):
+        self.policy_file({"version": 1, "default": {"warn": 100_000}})
+        self.assertFalse(self.warns(110_000, sid="a", HOME=None, XDG_CONFIG_HOME=None))
+        self.policy_file({"version": 1, "default": {"warn": 100_000}}, "project")
+        self.assertTrue(self.warns(110_000, sid="b", HOME=None, XDG_CONFIG_HOME=None))
+
+    def test_policy_providers_match_the_capability_table(self):
+        guard = wf._guard()
+        self.assertEqual(guard.POLICY_PROVIDERS, tuple(wf.wfgraph.providers.PROVIDERS))
+        self.assertEqual(set(guard.POLICY_DEFAULTS), set(guard.POLICY_RANGES))
+
+    def test_last_usage_returns_tokens_and_model(self):
+        self.write_model(155_000, "m-9")
+        guard = wf._guard()
+        self.assertEqual(guard.last_usage(self.transcript), (155_000, "m-9"))
+        self.assertEqual(guard.context_tokens(self.transcript), 155_000)
+
+
 
 # --------------------------------------------------------------------------- workflow graphs
 
@@ -3209,6 +3338,206 @@ def wf_data(*tasks, **kw):
     d = {"version": 1, "tasks": list(tasks)}
     d.update(kw)
     return d
+
+
+@unittest.skipUnless(shutil.which("git"), "git is required")
+class ContextCommandTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.tmp / "proj"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "one")
+        self.tpath = self.tmp / "sess.jsonl"
+
+    def ctx(self, *argv, env=None):
+        code, out = self.cli("context", "--repo", str(self.repo), *argv, env=env)
+        return code, out, dict(l.split(": ", 1) for l in out.splitlines() if ": " in l
+                               and not l.startswith("why"))
+
+    def put(self, doc, where="global", raw=None):
+        path = (self.home / ".config" / "agent-workflow" if where == "global"
+                else self.repo / ".agent-workflow") / "context.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(raw if raw is not None else json.dumps(doc))
+
+    def state_file(self, key="k"):
+        return self.tmp / "state" / "context" / f"{key}.json"
+
+    def test_resolution_and_sources(self):
+        self.put({"version": 1, "providers": {"codex": {"warn": 120_000, "models": {
+            "gpt-x": {"compact": 250_000}}}}})
+        self.put({"version": 1, "default": {"warn": 100_000, "handoff": 400_000}}, "project")
+        code, out, kv = self.ctx("--provider", "codex", "--model", "gpt-x", "--tokens", "110000")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(kv["model"], "gpt-x")
+        self.assertIn("warn=100000 (project)", kv["thresholds"])
+        self.assertIn("compact=250000 (global)", kv["thresholds"])
+        self.assertIn("handoff=200000 (builtin)", kv["thresholds"])
+        self.assertIn("handoff=400000 (project): weaker than 200000", kv["ignored"])
+        self.assertEqual(kv["strategy"], "continue")
+        self.assertIn("Dry run: observation not recorded", out)
+
+    def test_env_applies_to_claude_only(self):
+        env = dict(self.env, AW_CONTEXT_WARN="90000")
+        _, _, kv = self.ctx("--provider", "claude", "--tokens", "100000", env=env)
+        self.assertIn("warn=90000 (env)", kv["thresholds"])
+        _, _, kv = self.ctx("--provider", "codex", "--tokens", "100000", env=env)
+        self.assertIn("warn=150000 (builtin)", kv["thresholds"])
+
+    def test_unavailable_tokens_exit_0(self):
+        code, out, kv = self.ctx("--provider", "codex")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(kv["tokens"].startswith("unavailable ("))
+        for key in ("idle", "head_drift", "base_drift", "task_switch"):
+            self.assertTrue(kv[key].startswith("unavailable ("), key)
+        self.assertEqual(kv["strategy"], "continue")
+        self.assertIn("pass --tokens", out)
+
+    def test_transcript_reads_tokens_and_model(self):
+        line = json.loads(usage_line(185_000))
+        line["message"]["model"] = "m-7"
+        line["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 600))
+        self.tpath.write_text(json.dumps(line) + "\n")
+        self.put({"version": 1, "providers": {"claude": {"models": {"m-7": {"warn": 111_111}}}}})
+        code, out, kv = self.ctx("--provider", "claude", "--transcript", str(self.tpath))
+        self.assertEqual(code, 1, out)
+        self.assertEqual((kv["tokens"], kv["model"], kv["strategy"]), ("185000", "m-7", "compact"))
+        self.assertIn("warn=111111 (global)", kv["thresholds"])
+        self.assertTrue(kv["idle"].startswith("no (10 minutes"), kv["idle"])
+        self.assertNotIn("usage", out)
+
+    def test_idle_makes_a_fresh_session(self):
+        line = json.loads(usage_line(1_000))
+        line["timestamp"] = "2020-01-01T00:00:00Z"
+        self.tpath.write_text(json.dumps(line) + "\n")
+        code, out, kv = self.ctx("--provider", "claude", "--transcript", str(self.tpath))
+        self.assertEqual((code, kv["strategy"]), (1, "checkpoint_fresh"), out)
+        self.assertIn("why: idle", out)
+
+    def test_exit_1_for_each_pending_strategy(self):
+        self.assertEqual(self.ctx("--provider", "codex", "--tokens", "190000")[2]["strategy"],
+                         "compact")
+        code, _, kv = self.ctx("--provider", "codex", "--tokens", "250000")
+        self.assertEqual((code, kv["strategy"]), (1, "checkpoint_fresh"))
+        code, _, kv = self.ctx("--provider", "antigravity", "--tokens", "190000")
+        self.assertEqual(code, 0 if kv["strategy"] == "continue" else 1)
+        code, _, kv = self.ctx("--provider", "gemini", "--tokens", "190000")
+        self.assertEqual((code, kv["strategy"]), (1, "checkpoint_fresh"))  # no compaction command
+
+    def test_exit_2_cases(self):
+        for argv in (("--provider", "nope", "--tokens", "1"),
+                     ("--provider", "codex", "--tokens", "1", "--transcript", str(self.tpath)),
+                     ("--provider", "codex", "--transcript", str(self.tpath)),
+                     ("--provider", "codex", "--tokens", "1", "--session", "a/b"),
+                     ("--provider", "codex", "--tokens", "1", "--apply"),
+                     ("--provider", "claude", "--transcript", str(self.tmp / "missing"))):
+            self.assertEqual(self.ctx(*argv)[0], 2, argv)
+        self.put(None, raw="{bad")
+        code, out, _ = self.ctx("--provider", "codex", "--tokens", "1")
+        self.assertEqual(code, 2)
+        self.assertIn("context.json", out)
+        self.assertNotIn("{bad", out)  # no file content in the message
+        self.put(None, raw="{}")  # version missing
+        self.assertEqual(self.ctx("--provider", "codex", "--tokens", "1")[0], 2)
+        self.put({"version": 1})
+        self.put(None, "project", raw='{"version": 1, "default": {"warn": 0}}')
+        self.assertEqual(self.ctx("--provider", "codex", "--tokens", "1")[0], 2)
+
+    def test_apply_writes_a_private_state_file_and_dry_run_writes_nothing(self):
+        self.ctx("--provider", "codex", "--tokens", "1000", "--session", "k")
+        self.assertFalse(self.state_file().exists())
+        code, out, _ = self.ctx("--provider", "codex", "--tokens", "1000", "--session", "k",
+                                "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"Recorded: {self.state_file()}", out)
+        self.assertEqual(stat.S_IMODE(self.state_file().stat().st_mode), 0o600)
+        doc = json.loads(self.state_file().read_text())
+        self.assertEqual((doc["tokens"], doc["provider"], doc["branch"], doc["compactions"]),
+                         (1000, "codex", "main", 0))
+        self.state_file().write_text("{nope")
+        code, out, _ = self.ctx("--provider", "codex", "--tokens", "1", "--session", "k")
+        self.assertEqual(code, 2)
+        self.assertIn("remove it", out)
+
+    def test_compaction_is_counted_across_observations(self):
+        args = ("--provider", "codex", "--session", "k", "--apply")
+        self.assertEqual(self.ctx(*args, "--tokens", "185000")[2]["strategy"], "compact")
+        self.assertEqual(self.ctx(*args, "--tokens", "186000")[2]["strategy"], "checkpoint_fresh")
+        code, _, kv = self.ctx(*args, "--tokens", "30000")
+        self.assertEqual((code, kv["compactions"]), (0, "1 of 1"))
+
+    def test_task_switch_head_drift_and_base_drift(self):
+        args = ("--provider", "codex", "--tokens", "1000", "--session", "k")
+        self.ctx(*args, "--apply")
+        code, _, kv = self.ctx(*args)
+        self.assertEqual((code, kv["task_switch"], kv["head_drift"]), (0, "no", "no"))
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "two")  # a fast-forward is fine
+        self.assertEqual(self.ctx(*args)[2]["head_drift"], "no")
+        self.ctx(*args, "--apply")
+        git(self.repo, "checkout", "-q", "--orphan", "other")  # unrelated history, same branch name
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "x")
+        git(self.repo, "branch", "-q", "-M", "main")
+        code, out, kv = self.ctx(*args)
+        self.assertEqual((code, kv["head_drift"], kv["strategy"]), (1, "yes", "checkpoint_fresh"))
+        self.assertIn("why: head_drift", out)
+        git(self.repo, "checkout", "-q", "-b", "elsewhere")
+        code, out, kv = self.ctx(*args)
+        self.assertEqual((code, kv["task_switch"]), (1, "yes"))
+        self.assertIn("why: task_switch", out)
+
+    def test_base_drift_counts_local_commits_behind(self):
+        git(self.repo, "checkout", "-q", "-b", "feature")
+        for i in range(3):
+            git(self.repo, "checkout", "-q", "main")
+            git(self.repo, "commit", "-q", "--allow-empty", "-m", f"m{i}")
+        git(self.repo, "checkout", "-q", "feature")
+        base = ("--provider", "codex", "--tokens", "1000", "--base", "main")
+        code, out, kv = self.ctx(*base)
+        self.assertEqual((code, kv["base_drift"]), (0, "no (3 commits behind main)"), out)
+        self.put({"version": 1, "default": {"base_drift": 4}})
+        self.put({"version": 1, "default": {"base_drift": 2}}, "project")
+        code, out, kv = self.ctx(*base)
+        self.assertEqual((code, kv["base_drift"].startswith("yes")), (1, True), out)
+        self.assertIn("why: base_drift", out)
+        self.assertEqual(self.ctx("--provider", "codex", "--tokens", "1", "--base=-x")[0], 2)
+        for bad in ("-1", "1_000", "0x10", "1.5", ""):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.ctx("--provider", "codex", f"--tokens={bad}")
+
+    def test_quota_transfer_and_fresh(self):
+        usage = self.tmp / "state" / "budget" / "usage.json"
+        usage.parent.mkdir(parents=True)
+        usage.write_text(json.dumps({"authorized": ["codex", "claude"], "providers": {
+            "codex": {"limit": 10, "used": 10}, "claude": {"limit": 10, "used": 1}}}))
+        code, out, kv = self.ctx("--provider", "codex", "--tokens", "1000")
+        self.assertEqual((code, kv["strategy"]), (1, "provider_transfer"), out)
+        self.assertEqual(kv["quota"], "exhausted, alternative claude")
+        usage.write_text(json.dumps({"authorized": ["codex", "claude"], "providers": {
+            "codex": {"limit": 10, "used": 10}, "claude": {"limit": 10, "used": 9}}}))
+        code, out, kv = self.ctx("--provider", "codex", "--tokens", "1000")
+        self.assertEqual((code, kv["strategy"]), (1, "checkpoint_fresh"), out)
+        usage.write_text("{bad")
+        self.assertEqual(self.ctx("--provider", "codex", "--tokens", "1")[0], 2)
+
+    def test_hook_and_cli_resolve_the_same_values(self):
+        self.put({"version": 1, "default": {"warn": 140_000},
+                  "providers": {"claude": {"models": {"m-1": {"compact": 170_000}}}}})
+        self.put({"version": 1, "default": {"warn": 100_000}}, "project")
+        guard = wf._guard()
+        env = {"HOME": str(self.home), "CLAUDE_PROJECT_DIR": str(self.repo)}
+        with mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("XDG_CONFIG_HOME", None)
+            hook = guard.policy_values("m-1")
+        _, _, kv = self.ctx("--provider", "claude", "--model", "m-1", "--tokens", "1")
+        cli = {m[0]: m[1] for m in re.findall(r"(\w+)=(\d+) \(", kv["thresholds"])}
+        self.assertEqual({k: int(v) for k, v in cli.items()}, hook)
+
+    def test_launch_prompts_carry_the_one_session_sentence(self):
+        for text in (wf.START_PROMPT, wf.ISSUE_START_PROMPT, wf.SWITCH_NOTE):
+            self.assertIn("Use this session for this task only: start a fresh one for unrelated "
+                          "work, and pass state between workers through the task record or "
+                          "handoff, not shared chat.", text)
 
 
 class SchedulerStartTests(unittest.TestCase):

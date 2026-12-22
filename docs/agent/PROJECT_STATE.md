@@ -12,6 +12,7 @@ Last updated: 2026-12-22
 - Claude `@`-import detection in `check-global`/`install-global`; trimmed rules and skills (~20% fewer words).
 - Context budget: `install-claude-settings` (context-guard hook, 200k auto-compact window, `opusplan`).
 - `report` (launch counts per profile; tokens and cost `not measured`) and README Measuring: opusplan cache note, context thresholds (#25).
+- Context policy (#58): optional `context.json` thresholds per provider and model for the context-guard hook, and `aw context`, a read-only strategy recommender (continue, compact, fresh session, provider transfer). Rerun `install-claude-settings --apply` to update the installed hook.
 - CI: unit tests and the demo on Python 3.9 and 3.13 (Linux) and 3.12 (macOS).
 
 ## Known issues and risks
