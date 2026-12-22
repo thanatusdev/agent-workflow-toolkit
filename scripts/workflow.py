@@ -2126,7 +2126,7 @@ def _check_context_state(doc) -> dict:
 
     required = set(CONTEXT_STATE_KEYS) - {"tokens"}  # what `advance` always writes
     ok = (isinstance(doc, dict) and required <= set(doc) <= set(CONTEXT_STATE_KEYS)
-          and doc["version"] == 1 and not isinstance(doc["version"], bool)
+          and type(doc["version"]) is int and doc["version"] == 1
           and whole(doc["compactions"], 1000) and whole(doc.get("tokens", 0))
           and whole(doc["observed_at"]) and isinstance(doc["compact_pending"], bool)
           and (doc["branch"] is None or _bounded(doc["branch"]))
@@ -2399,16 +2399,9 @@ def cmd_context(args, env: dict, home: Path) -> int:
     for r in reasons:
         print(f"why: {r}")
     if args.apply:
-        # Branch and head are one baseline. It moves only when both signals confirm the same
-        # session; a fired or unavailable one keeps the recorded pair (a stale session stays
-        # stale until a new session key starts).
-        old = state or {}
-        keep = bool(old) and (signals.get("task_switch") is not False
-                              or signals.get("head_drift") is not False)
-        if keep and (old.get("branch") or old.get("head")):
-            rec_branch, rec_head = old.get("branch"), old.get("head")
-        else:
-            rec_branch, rec_head = branch, head
+        # Branch and head are one baseline (see wfcontext.baseline).
+        rec_branch, rec_head = wfcontext.baseline(state, branch, head, signals.get("task_switch"),
+                                                  signals.get("head_drift"))
         new = wfcontext.advance(state, tokens, values, strategy, now, rec_head, rec_branch,
                                 provider, model)
         try:

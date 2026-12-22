@@ -146,3 +146,21 @@ class HysteresisTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BaselineTests(unittest.TestCase):
+    def test_rules(self):
+        both = {"branch": "main", "head": "A"}
+        b = wc.baseline
+        self.assertEqual(b(both, "x", "B", False, False), ("x", "B"))
+        for ts, hd in ((True, False), (False, True), (None, False), (False, None)):
+            self.assertEqual(b(both, "x", "B", ts, hd), ("main", "A"))
+        self.assertEqual(b(both, None, "B", False, False), ("main", "A"))  # incomplete current
+        self.assertEqual(b(None, "x", None, None, None), ("x", None))
+        self.assertEqual(b({"branch": None, "head": None}, "x", "B", None, None), ("x", "B"))
+        self.assertEqual(b({"branch": None, "head": "A"}, "x", "B", None, False), ("x", "B"))
+        self.assertEqual(b({"branch": None, "head": "A"}, "x", "B", None, True), (None, "A"))
+        self.assertEqual(b({"branch": None, "head": "A"}, None, "B", None, False), (None, "A"))
+        self.assertEqual(b({"branch": "main", "head": None}, "main", "B", False, None), ("main", "B"))
+        self.assertEqual(b({"branch": "main", "head": None}, "o", "B", True, None), ("main", None))
+

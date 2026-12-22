@@ -3844,7 +3844,7 @@ class ContextCommandTests(Base):
         good = json.loads(self.state_file().read_text())
         bads = [{"version": 1, "compact_pending": True}, {"compact_pending": True},
                 {k: v for k, v in good.items() if k != "branch"},
-                dict(good, model="m" * 201), dict(good, version=1.0 + 1)]
+                dict(good, model="m" * 201), dict(good, version=1.0), dict(good, version=2.0)]
         for bad in bads:
             self.state_file().write_text(json.dumps(bad))
             code, out, _ = self.ctx("--provider", "codex", "--tokens", "190000", "--session", "k")
@@ -3900,6 +3900,44 @@ class ContextCommandTests(Base):
         self.assertEqual(guard.last_usage(self.tpath), (1000, None))
         code, out, _ = self.ctx("--provider", "codex", "--model", "m" * 201)
         self.assertEqual(code, 2, out)
+
+    def rec(self):
+        return self.ctx("--provider", "codex", "--tokens", "1000", "--session", "k", "--apply")
+
+    def test_detached_first_record_then_another_branch_is_detected(self):
+        git(self.repo, "checkout", "-q", "--detach")
+        self.rec()
+        git(self.repo, "checkout", "-q", "main")
+        self.assertEqual(self.rec()[0], 0)
+        self.assertEqual(json.loads(self.state_file().read_text())["branch"], "main")
+        git(self.repo, "checkout", "-q", "-b", "other")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "b")
+        code, _, kv = self.rec()
+        self.assertEqual((code, kv["task_switch"]), (1, "yes"))
+
+    def test_unborn_first_record_then_reset_is_detected(self):
+        fresh = self.tmp / "fresh"
+        fresh.mkdir()
+        git(fresh, "init", "-q", "-b", "main")
+        self.repo = fresh
+        self.rec()
+        self.assertIsNone(json.loads(self.state_file().read_text())["head"])
+        git(fresh, "commit", "-q", "--allow-empty", "-m", "a")
+        git(fresh, "commit", "-q", "--allow-empty", "-m", "b")
+        self.assertEqual(self.rec()[0], 0)
+        git(fresh, "reset", "-q", "--hard", "HEAD~1")
+        code, _, kv = self.rec()
+        self.assertEqual((code, kv["head_drift"].split(" ")[0]), (1, "yes"))
+
+    def test_first_record_outside_git_then_inside(self):
+        outside = self.tmp / "nogit"
+        outside.mkdir()
+        args = ("--provider", "codex", "--tokens", "1000", "--session", "k", "--apply")
+        self.assertEqual(self.cli("context", "--repo", str(outside), *args)[0], 0)
+        self.assertEqual(self.rec()[0], 0)
+        st = json.loads(self.state_file().read_text())
+        self.assertEqual(st["branch"], "main")
+        self.assertTrue(st["head"])
 
 
 class SchedulerStartTests(unittest.TestCase):

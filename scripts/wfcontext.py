@@ -94,3 +94,18 @@ def advance(state: dict | None, tokens: int | None, th: dict, strategy: str, now
     if tokens is not None:
         out["tokens"] = tokens
     return out
+
+
+def baseline(old: dict | None, branch: str | None, head: str | None,
+             task_switch: bool | None, head_drift: bool | None) -> tuple[str | None, str | None]:
+    """The (branch, head) pair to record. Never mixes an old value with a new one: the old pair
+    moves to the current one only when every comparison it can make is explicitly False and the
+    current pair is complete (a stale session stays stale); an old record with neither value
+    takes the current ones."""
+    ob, oh = (old or {}).get("branch"), (old or {}).get("head")
+    if not ob and not oh:
+        return branch, head
+    checks = [c for v, c in ((ob, task_switch), (oh, head_drift)) if v]
+    if all(c is False for c in checks) and branch and head:
+        return branch, head
+    return ob, oh
