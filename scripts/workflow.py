@@ -193,6 +193,14 @@ def atomic_write(path: Path, data: bytes, mode: int | None = None) -> None:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
+    try:  # make the rename itself durable; not every platform can open a directory
+        dfd = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
 
 
 def read_target(path: Path, follow_symlinks: bool = False) -> tuple[Path, str | None, int | None]:
@@ -3206,7 +3214,14 @@ def cmd_doctor(args, env: dict, home: Path) -> int:
     return OK  # a missing CLI is a report, not a failure
 
 
-def _launch_task(launch: dict, env: dict) -> dict:
+def _host_key(env: dict) -> str:
+    """Which Orca host a launch went to, as a digest (a pairing code is a secret): a lost launch
+    can only be retried on the host that took it."""
+    raw = "\0".join(env.get(k, "") for k in ("ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE"))
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def _launch_task(launch: dict, env: dict, retry_op: str | None = None) -> dict:
     """Run one launch and parse it; raise LaunchError on any failure. Orca's own error text
     and operation id are kept so a lost reply can be recovered with --retry-launch."""
     P = wfgraph.providers
@@ -3216,7 +3231,8 @@ def _launch_task(launch: dict, env: dict) -> dict:
         err.not_started = True  # nothing ran, so the slot is given back
         raise err
     try:
-        done = subprocess.run([exe, *launch["cmd"][1:]], env=env, capture_output=True,
+        argv = [exe, *launch["cmd"][1:]] + (["--retry-launch", retry_op] if retry_op else [])
+        done = subprocess.run(argv, env=env, capture_output=True,
                               timeout=LAUNCH_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
         raise P.LaunchError(f"orca did not answer within {LAUNCH_TIMEOUT_SECONDS}s", ambiguous=True)
@@ -3230,8 +3246,10 @@ def _launch_task(launch: dict, env: dict) -> dict:
         raise P.LaunchError("orca output is not valid UTF-8", ambiguous=True)
     if done.returncode != 0:
         unreadable = True  # a signal, a crash or an odd reply may follow a dispatch: unknown
+        op = None
         try:
             doc = P.load_json(out)
+            op = P.operation_id(doc)
             detail = P.error_detail(doc)
             unreadable = not P.clear_refusal(doc)  # only an explicit refusal is definite
             if done.returncode < 0:
@@ -3243,7 +3261,7 @@ def _launch_task(launch: dict, env: dict) -> dict:
                                                  .split()) if ch.isprintable())[:200]
             detail = f": {tail}" if tail else ""
         raise P.LaunchError(f"orca exited with status {done.returncode}{detail}",
-                            ambiguous=unreadable)
+                            ambiguous=unreadable, operation_id=op)
     return P.parse_launch(out)
 
 
@@ -3395,7 +3413,40 @@ def _workflow_target(data: dict, args, env: dict) -> Path | None:
     return next(iter(roots.values()), None)
 
 
-def _run_real(data: dict, args, env: dict, home: Path) -> int:
+def _may_retry(recover: dict | None, resumed: dict | None, data: dict, launches: dict,
+               env: dict, changed: set | None = None) -> set:
+    """Recovered tasks that may launch again: a known launch with attempts left. One whose launch
+    is unknown, refused or out of attempts is only settled, never relaunched. A lost launch with an operation id may be replayed
+    and then answered failed, so it counts."""
+    tasks = {t["id"]: t for t in data["tasks"]}
+    return {tid for tid, j in (recover or {}).items()
+            if tid in launches and j.get("state") != "refused"
+            and (j.get("state") == "launched"
+                 or (j.get("operation_id") and j.get("cmd") and j.get("cwd") == str(Path.cwd())
+                     and j.get("host") == _host_key(env)))  # replay only works from where it began
+            and resumed["tasks"][tid]["attempts"] < wfgraph.graph.task_attempts(tasks[tid])
+            or tid in (changed or ())}  # answered done, it reruns: its inputs moved since launch
+
+
+def _task_bases(data: dict, args, env: dict, stored: dict | None = None) -> dict:
+    """tid -> the checkout a task works in (its worktree selector, resolved by Orca), for hashing
+    the files it declares. A task already launched keeps the selector it was launched with, even
+    if --worktree changed since. A selector Orca cannot resolve is left out: the runner's
+    directory."""
+    out, seen = {}, {}
+    for t in data["tasks"]:
+        sel = args.worktree or f"name:{worktree_name(t['id'])}"
+        if stored:
+            sel = ((stored["tasks"].get(t["id"]) or {}).get("launch") or {}).get("selector") or sel
+        if sel not in seen:
+            seen[sel] = _selector_repo(sel, env)
+        if seen[sel]:
+            out[t["id"]] = seen[sel]
+    return out
+
+
+def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict | None = None,
+              recover: dict | None = None, bases: dict | None = None) -> int:
     target = _workflow_target(data, args, env)  # a workflow aimed at another repo uses its budget
     ctx = _budget_ctx(args, env, home, target)
     limit = ctx["eff"]["concurrency"]
@@ -3412,6 +3463,12 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
     # only tasks that will launch are routed: a finished task's fields are never used
     launches = {t["id"]: _task_launch(t, args.worktree, ctx) for t in data["tasks"]
                 if t["id"] in launchable}
+    for t in data["tasks"]:  # a recovered task may be retried; if it cannot be routed any more
+        if t["id"] in (recover or {}):  # (its provider was removed) it is still settled, not retried
+            try:
+                launches[t["id"]] = _task_launch(t, args.worktree, ctx, quiet=True)
+            except Refused:
+                pass
     selector = {i: launches[i]["cmd"][launches[i]["cmd"].index("--worktree") + 1] for i in launches}
     def sendable(c: str) -> bool:
         try:
@@ -3425,8 +3482,14 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
         raise Refused("a launch argument contains a NUL byte or an unpaired surrogate, which "
                       "no process can receive: "
                       + ", ".join(bad) + "; nothing was launched")
+    changed = set()
+    if recover:
+        now_fp = wfgraph.runstore.fingerprints(data, Path.cwd(), bases or {})
+        changed = {i for i, j in recover.items()
+                   if i in launches and j.get("state") == "launched" and j.get("inputs")
+                   and j["inputs"] != now_fp[i]["inputs"]}
     shared = [_visible(f"{a} and {b} ({selector[a]})")
-              for a, b in (_concurrent_pairs(data, launchable, selector)
+              for a, b in (_concurrent_pairs(data, launchable | _may_retry(recover, resumed, data, launches, env, changed), selector)
                            if args.concurrency > 1 else [])]
     if shared:
         raise Refused("tasks that can run at the same time would share one worktree: "
@@ -3437,11 +3500,17 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
     ledger = _read_budget_json(_scope_file(home, env, scope), "budget ledger")
     sim = ledger
     try:  # every first launch must fit before any starts, in the order they will run
-        for tid in _launch_order(data, args.concurrency, launches):
+        resolved = dict(data, tasks=[dict(t, status="done") if t.get("status") == "running" else t
+                                     for t in data["tasks"]])  # recovered before new launches
+        for tid in _launch_order(resolved, args.concurrency, launches):
             sim = _budget_check(ctx, scope, launches[tid]["role"], launches[tid]["agent"], tid,
                                 record=False, ledger=sim)
     except wfbudget.BudgetError as exc:
-        raise Refused(f"budget: {exc}; nothing was launched")
+        if not recover:
+            raise Refused(f"budget: {exc}; nothing was launched")
+        # a resumed run settles its running tasks first (they may fail and retry), so it cannot
+        # know what will launch: each launch is still checked when it is reached
+        print(f"note: budget: {exc}; launches that do not fit are refused when reached")
     if args.apply:
         if not shutil.which("orca", path=env.get("PATH", "")):
             raise Refused("'orca' is not on PATH; nothing was launched")
@@ -3458,21 +3527,133 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
     planned = 0
     unsure: set = set()
     held: dict = {}  # worktree selector -> task whose launch result is unknown
+    stale: set = set()  # answered done though changed since launch: reruns on the next resume
+    spots: dict = {}
+
+    def spot(sel: str) -> str:  # the checkout a selector names: aliases (name:, id:) meet
+        if sel not in spots:
+            spots[sel] = str(_selector_repo(sel, env) or sel)
+        return spots[sel]
     sched = wfgraph.Scheduler(data, args.concurrency)
     tasks = {t["id"]: t for t in data["tasks"]}
     stopped = False
+    state = (resumed or store.new(data)) if store else None
+    if resumed:
+        for tid, e in state["tasks"].items():
+            if tid in sched.attempts:
+                sched.attempts[tid] = e["attempts"]
+    base = Path.cwd()
+    if bases is None:
+        bases = _task_bases(data, args, env) if store else {}
+    if resumed:  # an unknown launch may still be editing its checkout, however it was settled
+        for tid, e in state["tasks"].items():
+            lj = e.get("launch") or {}
+            if tid not in (recover or {}) and lj.get("state") in ("launching", "unknown") \
+                    and lj.get("selector") and e["status"] != "completed":
+                held[spot(lj["selector"])] = tid
+                sched.held.add(tid)
+
+    def persist() -> None:  # the run state follows every scheduler change
+        if store:
+            store.record(state, sched.status, sched.attempts)
+
+    def finish_task(tid: str, ok: bool, retry: bool = True, inputs: str | None = None) -> str:
+        """Record an outcome; a completed task keeps the fingerprint a resume checks. `inputs`
+        is the digest the task was launched with, for one finished after a resume: its inputs
+        may have been edited since, and the agent never saw those edits."""
+        res = sched.finish(tid, ok, retry)
+        if store and res == "done":
+            fp = wfgraph.runstore.fingerprints(data, base, bases)[tid]
+            launched = (state["tasks"][tid].get("launch") or {}).get("inputs")
+            state["tasks"][tid].update(fp, inputs=inputs or launched or fp["inputs"])
+        persist()
+        return res
+
+    def journal(tid: str, **fields) -> None:
+        if store:
+            state["tasks"][tid].setdefault("launch", {}).update(fields)
+            persist()
+
+    def recover_launches() -> bool:
+        """Settle every task a resumed run found running. A launch whose reply was lost is
+        re-issued with the operation id Orca named (same command, same directory); without an
+        id nothing can be retried and a person says how it ended. True when input ended."""
+        for tid in sorted(recover or {}):
+            j = recover[tid]
+            ref, session, unsure_t = j.get("reference"), j.get("session", True), j.get("state") != "launched"
+            if j.get("state") == "refused":  # a definite refusal, saved before the crash: no agent
+                print(f"{tid}: its launch was refused before the run stopped")
+                print(f"{tid}: {finish_task(tid, False, retry=False)}")
+                continue
+            if unsure_t and j.get("operation_id") and j.get("cmd") and j.get("cwd") == str(base) \
+                    and j.get("host") == _host_key(env):
+                print(f"{tid}: re-issuing the lost launch with operation id {j['operation_id']}")
+                try:
+                    got = _launch_task({"cmd": j["cmd"]}, env, retry_op=j["operation_id"])
+                    ref, session, unsure_t = got["reference"], bool(got["session_id"]), False
+                    journal(tid, state="launched", reference=ref, session=session)
+                except wfgraph.providers.LaunchError as exc:
+                    print(f"{tid}: retry failed: {exc}")
+                    journal(tid, state="unknown", operation_id=j["operation_id"])  # keep the original
+            elif unsure_t:
+                print(f"{tid}: its launch result was never recorded"
+                      + ("" if j.get("operation_id") else " and Orca named no operation id")
+                      + ("" if j.get("cwd") in (None, str(base)) else
+                         f" (it started in {_plain(j['cwd'])}, not here)")
+                      + ("" if j.get("host") in (None, _host_key(env)) else
+                         " (it started on another Orca host)")
+                      + ": check `orca agent list`")
+            if unsure_t:
+                if j.get("selector"):
+                    held[spot(j["selector"])] = tid  # an agent may still be editing this checkout
+                sched.held.add(tid)
+            ok = _ask_completion(tid, ref, unsure_t, session)
+            if ok is None:
+                print("end of input: stopping; launched tasks are left running")
+                return True
+            now_inputs = wfgraph.runstore.fingerprints(data, base, bases)[tid]["inputs"]
+            if ok and tid not in launches and j.get("inputs") and j["inputs"] != now_inputs:
+                print(f"{tid}: its definition changed after it was launched and it cannot be "
+                      "routed any more; its work stands as launched, and the next resume refuses it")
+                stale.add(tid)
+            elif ok and j.get("inputs") and j["inputs"] != now_inputs and tid not in changed:
+                # edited after the preflight: a rerun now was never checked against its siblings
+                print(f"{tid}: its definition or inputs changed after it was launched; "
+                      "it will run again on the next resume")
+                stale.add(tid)
+            elif ok and j.get("inputs") and j["inputs"] != now_inputs:
+                # the agent worked from an older definition: its work stands as that, but this
+                # task, as it is defined now, has not run
+                print(f"{tid}: its definition or inputs changed after it was launched; "
+                      "it will run again")
+                sched.defer(tid)  # running -> pending through the scheduler's own bookkeeping
+                sched.attempts[tid] = 0
+                state["tasks"][tid].pop("launch", None)
+                persist()
+                continue
+            print(f"{tid}: {finish_task(tid, ok, retry=not unsure_t and tid in launches, inputs=j.get('inputs'))}")
+        return False
+
+    persist()
+    if recover:
+        stopped = recover_launches()
     while not stopped:
         if args.apply:  # a lowered concurrency limit applies to the next batch, not only the next task
             ctx = _budget_ctx(args, env, home, target)
             sched.cap = min(args.concurrency, ctx["eff"]["concurrency"])
-        batch = sched.ready({i for i in launches if selector[i] in held})
+        skip = {i for i in launches if held and spot(selector[i]) in held
+                or stale.intersection(tasks[i].get("depends_on", []))}  # never on stale work
+        batch = sched.ready(skip)
         if not batch:
             break
         sessions = {}
         isession = {}
         dry = []
         for tid in batch:
-            sched.start(tid)
+            sched.start(tid, skip)
+            if store:
+                state["tasks"][tid].pop("launch", None)  # a new attempt never inherits the last one's
+            persist()
             ln = launches[tid]
             if args.apply:  # mode, limits and quotas may have changed since the preflight
                 ctx = _budget_ctx(args, env, home, target)
@@ -3484,6 +3665,7 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
                 busy = len(sched.running()) + len(sched.held - set(sched.running()))
                 if busy > ctx["eff"]["concurrency"]:  # the limit dropped while this batch started
                     sched.defer(tid)
+                    persist()
                     print(f"note: {tid} waits: concurrency is now {ctx['eff']['concurrency']}")
                     continue
                 fresh = _task_launch(tasks[tid], args.worktree, ctx, quiet=True)
@@ -3503,6 +3685,7 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
             except wfbudget.BudgetError as exc:
                 print(f"{tid}: budget refused the launch: {exc}")
                 print(f"{tid}: {sched.finish(tid, False, retry=False)}")
+                persist()
                 continue
             print("$ " + _visible(" ".join(shlex.quote(c) for c in ln["cmd"])))
             for note in ln["notes"]:
@@ -3511,27 +3694,40 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
             if not args.apply:
                 dry.append(tid)  # a dry run assumes success, after the whole batch has started
                 continue
+            where = _selector_repo(selector[tid], env)  # this attempt's checkout, not the last one's
+            if where:
+                bases[tid] = where
+            else:
+                bases.pop(tid, None)
+            journal(tid, state="launching", cmd=ln["cmd"], selector=selector[tid], cwd=str(base),
+                    host=_host_key(env), attempt=sched.attempts[tid], operation_id=None,
+                    reference=None, inputs=(wfgraph.runstore.fingerprints(data, base, bases)[tid]["inputs"]
+                                            if store else None))
             try:
                 got = _launch_task(ln, env)
                 sessions[tid] = got["reference"]
                 isession[tid] = bool(got["session_id"])
+                journal(tid, state="launched", reference=got["reference"], session=isession[tid])
                 if got["prompt"] == "unconfirmed":
                     print(f"{tid}: warning: orca could not confirm the prompt was delivered; "
                           "check the agent")
             except wfgraph.providers.LaunchError as exc:
+                journal(tid, state="unknown" if exc.ambiguous else "refused",
+                        operation_id=exc.operation_id)
                 if exc.ambiguous:
                     # an agent may be running: keep the task's slot and worktree until a person
                     # says how it ended (check `orca agent list`); never launch it again
                     print(f"{tid}: launch result unknown: {_visible(exc)}")
                     sessions[tid] = None
                     unsure.add(tid)
-                    held[selector[tid]] = tid  # an agent may still be editing this checkout
+                    held[spot(selector[tid])] = tid  # an agent may still be editing this checkout
                     sched.held.add(tid)
                 else:
                     print(f"{tid}: launch failed: {_visible(exc)}")
                     if getattr(exc, "not_started", False):  # orca never ran: give the slot back
                         ledger = _release_slot(ctx, scope, ledger)
                     print(f"{tid}: {sched.finish(tid, False, retry=False)}")
+                    persist()
         for tid in dry:
             sched.finish(tid, True)
         for tid in sorted(sessions):
@@ -3540,15 +3736,22 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
                 print("end of input: stopping; launched tasks are left running")
                 stopped = True
                 break
-            print(f"{tid}: {sched.finish(tid, ok, retry=tid not in unsure)}")
+            print(f"{tid}: {finish_task(tid, ok, retry=tid not in unsure)}")
             # `failed` stops the task blocking others, but an unknown launch may still be
             # running: its worktree stays locked and its slot counted for the rest of the run
     sched.propagate_blocked()
-    stuck = sorted(i for i in launches if sched.status[i] == "pending" and selector[i] in held)
+    persist()
+    stuck = sorted(i for i in launches if sched.status[i] == "pending" and held
+                   and spot(selector[i]) in held)
     if stuck:
         print("not launched (worktree held by an unknown launch: "
-              + ", ".join(sorted({_visible(f"{selector[i]} by {held[selector[i]]}") for i in stuck}))
+              + ", ".join(sorted({_visible(f"{selector[i]} by {held[spot(selector[i])]}") for i in stuck}))
               + "): " + ", ".join(stuck))
+    late = sorted(i for i in launches if sched.status[i] == "pending"
+                  and stale.intersection(tasks[i].get("depends_on", [])))
+    if late:
+        print("not launched (a dependency changed since its launch and runs again on the next "
+              "resume: " + ", ".join(sorted(stale)) + "): " + ", ".join(late))
     if not args.apply:
         print("Dry run: nothing launched. Add --apply to launch (worktrees must exist; "
               "see aw start).")
@@ -3575,12 +3778,38 @@ def cmd_run(args, env: dict, home: Path) -> int:
     data = _load_workflow(args)
     if args.concurrency is not None and args.concurrency < 1:
         raise Refused("--concurrency must be at least 1")
+    if args.mock and getattr(args, "resume", False):
+        raise Refused("--mock and --resume cannot be combined")
     if args.mock:
         args.concurrency = args.concurrency or DEFAULT_CONCURRENCY
     if not args.mock:
         if args.fail:
             raise Refused("--fail only applies to --mock")
-        return _run_real(data, args, env, home)
+        if not args.apply:
+            if getattr(args, "resume", False):
+                raise Refused("--resume needs --apply")
+            return _run_real(data, args, env, home)
+        identity = wfgraph.runstore.file_identity(Path(args.file))
+        if identity is None:
+            raise Refused(f"cannot identify {_plain(args.file)} for the run lock (moved or "
+                          "removed since it was read?)")
+        store = wfgraph.runstore.RunStore(state_dir(home, env) / "runs",
+                                          wfgraph.runstore.run_id(Path(args.file)), atomic_write,
+                                          identity)
+        try:
+            with store.lock():
+                stored = store.load()
+                if not args.resume:
+                    wfgraph.runstore.refuse_unfinished(stored, store.path)
+                    return _run_real(data, args, env, home, store)
+                if stored is None:
+                    raise Refused(f"nothing to resume: no run state for {_plain(args.file)}")
+                bases = _task_bases(data, args, env, stored)
+                status, recover = wfgraph.runstore.reconcile(stored, data, Path.cwd(), bases)
+                seeded = dict(data, tasks=[dict(t, status=status[t["id"]]) for t in data["tasks"]])
+                return _run_real(seeded, args, env, home, store, stored, recover, bases)
+        except wfgraph.runstore.RunStoreError as exc:
+            raise Refused(str(exc))
     ids = {t["id"] for t in data["tasks"]}
     unknown = sorted(set(args.fail) - ids)
     if unknown:
@@ -3599,12 +3828,33 @@ def cmd_run(args, env: dict, home: Path) -> int:
     return OK if all(v == "done" for v in status.values()) else CHANGES
 
 
+def cmd_status(args, env: dict, home: Path) -> int:
+    """Print the stored state of a workflow's last applied run; writes nothing."""
+    R = wfgraph.runstore
+    store = R.RunStore(state_dir(home, env) / "runs", R.run_id(Path(args.file)), atomic_write)
+    try:
+        doc = store.load()
+    except R.RunStoreError as exc:
+        raise Refused(str(exc))
+    if doc is None:
+        print(f"no run state for {_plain(args.file)}")
+        return CHANGES
+    for tid in sorted(doc["tasks"]):
+        t = doc["tasks"][tid]
+        print(f"{_plain(tid)}: {t['status']} (attempts {t['attempts']}"
+              + (", removed from the workflow)" if t.get("removed") else ")"))
+    print("run: " + ", ".join(f"{n} {k}" for k, n in R.summary(doc).items()))
+    return OK if all(t["status"] == "completed" for t in doc["tasks"].values()
+                     if not t.get("removed")) else CHANGES
+
+
 def cmd_workflow(args, env: dict, home: Path) -> int:
     if hasattr(sys.stdout, "reconfigure") and getattr(sys.stdout, "errors", "") == "strict":
         # a name the terminal cannot encode must not crash; only this command, and only when
         # the caller set no policy of its own
         sys.stdout.reconfigure(errors="backslashreplace")
-    return {"validate": cmd_validate, "run": cmd_run, "plan": cmd_plan}[args.wf_cmd](args, env, home)
+    return {"validate": cmd_validate, "run": cmd_run, "plan": cmd_plan,
+            "status": cmd_status}[args.wf_cmd](args, env, home)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3815,6 +4065,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-launches", type=int, metavar="N",
                    help=f"cap on planned launches (default: the file's, else "
                         f"{wfgraph.DEFAULT_MAX_LAUNCHES})")
+    p = common(wfsub.add_parser("status", help="show the stored state of a workflow's last "
+                                               "applied run; writes nothing"), targets=False)
+    p.add_argument("file", help="workflow JSON file")
     p = common(wfsub.add_parser("plan", help="show the launches a run would make; launches "
                                              "nothing"), targets=False)
     p.add_argument("file", help="workflow JSON file")
@@ -3832,6 +4085,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="use a mock provider: no subprocess, no network, no writes")
     p.add_argument("--apply", action="store_true",
                    help="really launch each task with orca (default: dry run)")
+    p.add_argument("--resume", action="store_true",
+                   help="continue the stored run (needs --apply): skip completed tasks whose "
+                        "inputs and outputs are unchanged, settle tasks left running, never "
+                        "launch one twice")
     p.add_argument("--worktree", help="orca worktree selector for every task (default: "
                                       "name:<worktree name of the task ID>)")
     p.add_argument("--concurrency", type=int, metavar="N",
