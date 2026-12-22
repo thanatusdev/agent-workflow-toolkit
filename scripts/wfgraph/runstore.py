@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 import json
 import os
+import time
 import unicodedata
 from pathlib import Path
 
@@ -162,21 +163,43 @@ class RunStore:
     @contextlib.contextmanager
     def _mailbox(self):
         """A short blocking lock around the control file, so a request written while the
-        runner folds one in is never read, saved and then deleted unseen (best effort
-        without fcntl)."""
+        runner folds one in is never read, saved and then deleted unseen. If the lock cannot
+        be taken the operation is refused: an unlocked mailbox could lose a cancel."""
+        path = self.dir / "control.lock"
         try:
-            import fcntl
             self.dir.mkdir(parents=True, exist_ok=True)
-            fh = open(self.dir / "control.lock", "a")
-        except (ImportError, OSError):
-            yield
-            return
-        with fh:
-            fcntl.flock(fh, fcntl.LOCK_EX)
             try:
-                yield
-            finally:
+                import fcntl
+            except ImportError:
+                fcntl = None
+            if fcntl:
+                fh = open(path, "a")
+            else:  # no flock: a lock file created exclusively, stale after 30 s
+                fh = None
+                for _ in range(100):
+                    try:
+                        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+                        break
+                    except FileExistsError:
+                        with contextlib.suppress(OSError):
+                            if time.time() - path.stat().st_mtime > 30:
+                                path.unlink()
+                        time.sleep(0.05)
+                else:
+                    raise OSError(f"{path} stays locked")
+        except OSError as exc:
+            raise RunStoreError(f"cannot lock the control mailbox {path}: {exc}")
+        try:
+            if fcntl:
+                fcntl.flock(fh, fcntl.LOCK_EX)
+            yield
+        finally:
+            if fcntl:
                 fcntl.flock(fh, fcntl.LOCK_UN)
+                fh.close()
+            else:
+                with contextlib.suppress(OSError):
+                    path.unlink()
 
     def request(self, kind: str, reason: str = "") -> None:
         """Ask a live run to pause or cancel: one small atomic file, written without the run
@@ -291,11 +314,20 @@ def clear_pause(doc: dict) -> bool:
     return False
 
 
+def unstopped(entry: dict) -> bool:
+    """A task whose agent may still be editing its checkout though the task is settled: its
+    launch result was unknown, or it timed out or gave no valid answer. Its journal is kept
+    until a person confirms it stopped (mark it done in the graph file, or remove the run)."""
+    return entry.get("status") != "completed" and bool(
+        entry.get("unstopped") or (entry.get("launch") or {}).get("state") in ("launching", "unknown"))
+
+
 def refuse_unfinished(doc: dict | None, path: Path) -> None:
     """A task still `running` in a stored run may have an agent behind it; starting over could
     launch it twice. Resume and reconcile arrive in a later ticket, so refuse for now."""
-    if doc and any(t["status"] == "running" for t in doc["tasks"].values()):
-        raise RunStoreError(f"{path} has tasks still running (an agent may be behind them); "
+    if doc and any(t["status"] == "running" or t.get("unstopped") for t in doc["tasks"].values()):
+        raise RunStoreError(f"{path} has tasks still running or not confirmed stopped (an agent "
+                            "may be behind them); "
                             "check `orca agent list`, then remove the file to start over")
 
 
@@ -361,7 +393,7 @@ def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None,
     for tid in [i for i in doc["tasks"] if i not in in_graph]:
         # a task taken out of the graph leaves the run, unless an agent may still be working on
         # it: that journal stays, so putting the task back never launches it a second time
-        if (doc["tasks"][tid].get("launch") or {}).get("state") not in ("launching", "unknown"):
+        if not unstopped(doc["tasks"][tid]):
             del doc["tasks"][tid]
         else:
             doc["tasks"][tid]["removed"] = True  # kept as a guard only: status ignores it

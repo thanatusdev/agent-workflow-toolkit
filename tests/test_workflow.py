@@ -5386,6 +5386,83 @@ class RunControlTests(ProviderAdapterTests):
                 self.run_apply(path, "")
         self.assertEqual(self.doc()["tasks"]["a"], {"status": "pending", "attempts": 0})
 
+    # ---- round-2 review of #50
+    def test_the_launch_journal_names_a_relative_checkout_absolutely(self):
+        self.in_tmp()
+        self.git_repo("rel")
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "", None, "--worktree", "path:rel")
+        sel = self.doc()["tasks"]["a"]["launch"]["selector"]
+        self.assertEqual(sel, f"path:{Path.cwd() / 'rel'}")
+
+    def test_invalid_replies_stop_the_run_like_a_timeout(self):
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        self.env["AW_PROFILE"] = "deep"
+        code, out = self.run_apply(path, "maybe\n" * 5 + "done\n", None, "--concurrency", "2")
+        doc = self.doc()
+        self.assertEqual((doc["tasks"]["a"]["status"], doc["tasks"]["b"]["status"]), ("failed", "running"))
+
+    def test_an_unconfirmed_agent_survives_graph_edits_and_a_plain_rerun(self):
+        self.in_tmp()
+        d, _ = self.git_repo("held")
+        both = wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex"))
+        path = self.write(both)
+        self.env["AW_PROFILE"] = "deep"
+        self.run_apply(path, "maybe\n" * 5, None, "--worktree", f"path:{d}", "--concurrency", "1")
+        self.assertTrue(self.doc()["tasks"]["a"]["unstopped"])
+        code, out = self.go(["run", path, "--apply"], "done\n")  # a plain rerun starts over
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertEqual(len(self.launches()), 1)
+        Path(path).write_text(json.dumps(wf_data(wf_task("b", provider="codex"))))  # a leaves the graph
+        self.resume(path, "done\n", "--worktree", f"path:{d}", "--concurrency", "1")
+        self.assertEqual(len(self.launches()), 1)  # b never shares a's possibly busy checkout
+        self.assertTrue(self.doc()["tasks"]["a"].get("removed"))
+
+    def test_an_unroutable_recovered_task_can_still_be_answered_badly(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "")
+        Path(path).write_text(json.dumps(wf_data(wf_task("a", provider="codex", model="has whitespace"))))
+        code, out = self.resume(path, "maybe\n" * 5)  # must not raise
+        self.assertNotIn("Traceback", out)
+
+    def test_a_null_checkpoint_does_not_survive_a_missing_checkout(self):
+        self.in_tmp()
+        d, _ = self.git_repo("gone")
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.env["AW_PROFILE"] = "deep"
+        with mock.patch.object(wf, "_verify_done", return_value={"ok": True, "commit": None, "checks": [], "reasons": []}), \
+                mock.patch.object(wf, "_head_of", return_value=None):
+            self.run_apply(path, "done\n", None, "--worktree", f"path:{d}")
+        self.assertEqual(self.doc()["tasks"]["a"]["checkpoint"], {"commit": None})
+        shutil.rmtree(d)
+        code, out = self.resume(path, "", "--worktree", f"path:{d}")
+        self.assertIn("runs again", out)
+
+    def test_a_mailbox_that_cannot_be_locked_refuses_a_request(self):
+        self.in_tmp()
+        path = self.two()
+        self.run_apply(path, "done\n")
+        store = wf._control_store(types.SimpleNamespace(file=path), Path(self.env["HOME"]), self.env)
+        (store.dir / "control.lock").unlink(missing_ok=True)
+        (store.dir / "control.lock").mkdir()
+        with self.assertRaises(wf.wfgraph.runstore.RunStoreError):
+            store.request("cancel", "")
+
+    def test_a_cancel_accepted_during_the_last_wait_is_applied_when_the_wait_times_out(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex", budget={"max_minutes": 1}),
+                                  wf_task("b", provider="codex")))
+        self.env["AW_PROFILE"] = "deep"
+        def wait(*a, **k):
+            store = wf._control_store(types.SimpleNamespace(file=path), Path(self.env["HOME"]), self.env)
+            store.request("cancel", "late")
+            raise wf.AnswerTimeout()
+        with mock.patch.object(wf, "_ask_completion", side_effect=wait):
+            self.run_apply(path, "", None, "--concurrency", "1")
+        self.assertEqual(self.doc()["control"]["state"], "cancelled")
+        self.assertFalse(list((self.tmp / "state" / "runs").glob("*/control.json")))
+
     def test_exhausted_quota_pauses_the_run_before_launching(self):
         self.in_tmp()
         path = self.two()

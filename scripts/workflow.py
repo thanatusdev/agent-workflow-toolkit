@@ -3423,6 +3423,16 @@ def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
     raise BadAnswers()
 
 
+def _absolute_selector(selector: str) -> str:
+    """A `path:` selector made absolute against the current directory, for the launch journal:
+    a resume from another directory must still name the checkout the agent was launched in."""
+    if selector.startswith("path:"):
+        p = Path(selector[5:]).expanduser()
+        if not p.is_absolute():
+            return "path:" + str(Path.cwd() / p)
+    return selector
+
+
 def _head_of(selector: str, env: dict) -> str | None:
     cwd = _selector_repo(selector, env)
     return git(cwd, "rev-parse", "HEAD") if cwd else None
@@ -3770,11 +3780,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     if resumed:  # an unknown launch may still be editing its checkout, however it was settled
         for tid, e in state["tasks"].items():
             lj = e.get("launch") or {}
-            unstopped = e["status"] == "failed" and lj.get("state") == "launched" \
-                and str(e.get("failure") or "").startswith(("timed out", "no valid answer"))
-            if tid not in (recover or {}) and (lj.get("state") in ("launching", "unknown")
-                                               or unstopped) \
-                    and lj.get("selector") and e["status"] != "completed":
+            if tid not in (recover or {}) and wfgraph.runstore.unstopped(e) \
+                    and lj.get("selector"):
                 held[spot(lj["selector"])] = tid
                 sched.held.add(tid)
 
@@ -3816,9 +3823,22 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 wfgraph.runstore.apply_control(state, "pause", reason)
             store.save(state)
 
-    def ask(tid: str, ref, unsure_t: bool, session: bool = True):
+    def unstop(tid: str, sel: str | None) -> None:
+        """The task's agent may still be running: keep its checkout held, now and on resume, and
+        stop asking, since untagged input could let a late reply settle another task."""
+        timedout.add(tid)
+        sel = sel or selector.get(tid)
+        if sel:
+            held[spot(sel)] = tid
+            sched.held.add(tid)
+        if store:
+            state["tasks"][tid]["unstopped"] = True
+        tainted.append(tid)
+
+    def ask(tid: str, ref, unsure_t: bool, session: bool = True, sel: str | None = None):
         """_ask_completion with the task's own time limit. A task that outlives it fails without
-        a retry: this toolkit cannot stop an agent, so it may still be editing the checkout."""
+        a retry: this toolkit cannot stop an agent, so it may still be editing the checkout
+        (`sel` is the one it was launched in, when that is not today's routing)."""
         mins = (tasks[tid].get("budget") or {}).get("max_minutes")
         try:
             return _ask_completion(tid, ref, unsure_t, session, limit=mins * 60 if mins else None)
@@ -3827,20 +3847,13 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                   "failed and not retried; its agent may still be running, so its worktree "
                   "stays locked (check `orca agent list`)")
             why[tid] = f"timed out after {mins} minute(s)"
-            timedout.add(tid)
-            held[spot(selector[tid])] = tid
-            sched.held.add(tid)
-            tainted.append(tid)  # a late reply to it may still arrive and be misread
-            return False
         except BadAnswers:
             print(f"{tid}: {MAX_BAD_ANSWERS} answers that were neither 'done' nor 'failed': "
                   "counted as failed and not retried; its agent may still be running, so its "
                   "worktree stays locked (check `orca agent list`)")
             why[tid] = "no valid answer"
-            timedout.add(tid)
-            held[spot(selector[tid])] = tid
-            sched.held.add(tid)
-            return False
+        unstop(tid, sel)
+        return False
 
     def journal(tid: str, **fields) -> None:
         if store:
@@ -3929,7 +3942,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 if j.get("selector"):
                     held[spot(j["selector"])] = tid  # an agent may still be editing this checkout
                 sched.held.add(tid)
-            ok = ask(tid, ref, unsure_t, session)
+            ok = ask(tid, ref, unsure_t, session, j.get("selector"))
             if ok is None:
                 print("end of input: stopping; launched tasks are left running")
                 return True
@@ -4046,7 +4059,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 bases[tid] = where
             else:
                 bases.pop(tid, None)
-            journal(tid, state="launching", cmd=ln["cmd"], selector=selector[tid], cwd=str(base),
+            journal(tid, state="launching", cmd=ln["cmd"], selector=_absolute_selector(selector[tid]),
+                    cwd=str(base),
                     host=_host_key(env), attempt=sched.attempts[tid], operation_id=None,
                     reference=None, inputs=(wfgraph.runstore.fingerprints(data, base, bases)[tid]["inputs"]
                                             if store else None))
@@ -4103,6 +4117,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 break
             # `failed` stops the task blocking others, but an unknown launch may still be
             # running: its worktree stays locked and its slot counted for the rest of the run
+    if store and args.apply:
+        control()  # a request that arrived during the last wait is applied, not left queued
     sched.propagate_blocked()
     persist()
     stuck = sorted(i for i in launches if sched.status[i] == "pending" and held
@@ -4198,13 +4214,16 @@ def cmd_run(args, env: dict, home: Path) -> int:
                 bases = _task_bases(data, args, env, stored)
                 lost = {tid for tid, e in stored["tasks"].items()
                         if e.get("status") == "completed"
-                        and (e.get("checkpoint") or {}).get("commit")
+                        and isinstance(e.get("checkpoint"), dict)
                         and not (tid in bases
-                                 and _commit_in(e["checkpoint"]["commit"], bases[tid]))}
+                                 and (not e["checkpoint"].get("commit")
+                                      or _commit_in(e["checkpoint"]["commit"], bases[tid])))}
                 for tid in sorted(lost):
-                    print(f"{_plain(tid)}: its checkpoint commit "
-                          f"{stored['tasks'][tid]['checkpoint']['commit'][:12]} is not in its "
-                          "checkout any more: it runs again")
+                    commit = stored["tasks"][tid]["checkpoint"].get("commit")
+                    print(f"{_plain(tid)}: " + (
+                        f"its checkpoint commit {commit[:12]} is not in its checkout any more"
+                        if commit else "its checkout is gone, so its checkpoint cannot be verified")
+                          + ": it runs again")
                 status, recover = R.reconcile(stored, data, Path.cwd(), bases, lost)
                 seeded = dict(data, tasks=[dict(t, status=status[t["id"]]) for t in data["tasks"]])
                 return _run_real(seeded, args, env, home, store, stored, recover, bases)
