@@ -14,6 +14,7 @@ import contextlib
 import copy
 import datetime as dt
 import difflib
+import errno
 import hashlib
 import json
 import os
@@ -2170,16 +2171,24 @@ def cmd_exec(args, env: dict, home: Path) -> int:
                 tmp.unlink()
             tmp = None
 
+    def write_all(data: bytes) -> None:
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            if n <= 0:
+                raise OSError(errno.EIO, "short write")
+            view = view[n:]
+
     def write(text: str) -> None:
         nonlocal written, capped
         if fd is None or capped:
             return
-        data = text.encode("utf-8")
+        data = (text if text.endswith("\n") else text + "\n").encode("utf-8")
         if written + len(data) > args.artifact_cap:
             capped = True
             return
         try:
-            os.write(fd, data)  # short writes on a regular file are not expected
+            write_all(data)
             written += len(data)
         except OSError as exc:
             fail(exc)
@@ -2189,29 +2198,36 @@ def cmd_exec(args, env: dict, home: Path) -> int:
                                    "\n", "\\n").encode("utf-8"))  # exactly one line
     n_lines = 0
     interrupted = False
-    try:
-        for raw in iter(lambda: proc.stdout.readline(wfspill.READ_CHUNK), b""):
-            line = wfspill.sanitize(raw)
-            n_lines += 1
-            total_bytes += len(line.encode("utf-8"))
-            exc_excerpt.add(line)
-            if buf is not None:
-                buf.append(line)
-                buf_bytes += len(line.encode("utf-8"))
-                if n_lines > args.max_lines or buf_bytes > args.max_bytes:
-                    try:
-                        fd, tmp = _open_spool(adir, name)
-                        os.write(fd, header.encode("utf-8"))
-                    except OSError as exc:
-                        fail(exc)
-                    else:
-                        for b in buf:
-                            write(b)
-                        buf = None
-            else:
-                write(line)
-    except KeyboardInterrupt:
-        interrupted = True
+    done = False
+    while not done:
+        try:
+            for raw in iter(lambda: wfspill.read_line(proc.stdout), b""):
+                line = wfspill.sanitize(raw)
+                if not raw.endswith(b"\n"):  # an unterminated last line stays so, inline
+                    line = line[:-1]
+                n_lines += 1
+                total_bytes += len(line.encode("utf-8"))
+                exc_excerpt.add(line)
+                if buf is not None:
+                    buf.append(line)
+                    buf_bytes += len(line.encode("utf-8"))
+                    if n_lines > args.max_lines or buf_bytes > args.max_bytes:
+                        try:
+                            fd, tmp = _open_spool(adir, name)
+                            write_all(header.encode("utf-8"))
+                        except OSError as exc:
+                            fail(exc)
+                        else:
+                            for b in buf:
+                                write(b)
+                            buf = None
+                else:
+                    write(line)
+            done = True
+        except KeyboardInterrupt:  # keep draining so the child cannot block on a full pipe
+            if interrupted:
+                proc.terminate()  # a second interrupt asks the child to stop
+            interrupted = True
     code = proc.wait()
     if proc.stdout:
         proc.stdout.close()
@@ -2231,7 +2247,7 @@ def cmd_exec(args, env: dict, home: Path) -> int:
     path = None
     if fd is not None:
         try:
-            os.write(fd, (trailer + cap_note + "\n").encode("utf-8"))
+            write_all((trailer + cap_note + "\n").encode("utf-8"))
             os.fsync(fd)
             os.close(fd)
             fd = None
@@ -2258,8 +2274,9 @@ def _resolve_artifact(arg: str, adir: Path) -> Path:
         raise Refused(f"no artifacts directory at {adir}; nothing has been saved yet")
     if "/" in arg or os.sep in arg:
         cand = Path(arg).expanduser()
-        if Path(os.path.realpath(cand.parent)) != Path(os.path.realpath(adir)):
-            raise Refused(f"{arg} is not inside {adir}")
+        parent = os.path.abspath(cand.parent)
+        if ".." in cand.parts or parent not in (os.path.abspath(adir), os.path.realpath(adir)):
+            raise Refused(f"{arg} is not directly inside {adir}")
     else:
         if wfspill.bare_artifact_name(arg) is None:
             raise Refused(f"{arg!r} is not an artifact name")

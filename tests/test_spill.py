@@ -116,7 +116,7 @@ class Oversized(SpillBase):
         code, out = self.run_aw("exec", "--", "git", "--no-pager", "diff")
         self.assertEqual(code, 0)
         for i in range(50):
-            self.assertIn(f"diff --git a/f{i}.txt b/f{i}.txt", out)
+            self.assertIn(f"  f{i}.txt\n", out)
         self.assertIn("50 files changed", out)
         self.assertEqual(wfspill.detect_mode(["git", "diff"]), "diff")
 
@@ -284,6 +284,88 @@ class OtherCases(SpillBase):
     def test_command_flags_are_not_parsed(self):
         code, out = self.run_aw("exec", "--", PY, "-c", "print(1)", "--mode", "nope")
         self.assertEqual((code, out), (0, "1\n"))
+
+
+class ReviewRegressions(SpillBase):
+    def test_short_writes_are_completed(self):
+        real = os.write
+
+        def slow(fd, data):
+            return real(fd, bytes(data)[:3])
+        with mock.patch("os.write", side_effect=slow):
+            code, out = self.exec("for i in range(500): print('row', i)")
+        (log,) = self.logs()
+        rows = log.read_text().splitlines()
+        self.assertEqual(rows[1:501], [f"row {i}" for i in range(500)])
+        self.assertNotIn("WARNING", out)
+
+    def test_zero_write_is_a_capture_failure(self):
+        with mock.patch("os.write", return_value=0):
+            code, out = self.exec("for i in range(500): print('row', i)\nraise SystemExit(7)")
+        self.assertEqual(code, 7)
+        self.assertIn("NOT saved", out)
+        self.assertEqual(self.logs(), [])
+
+    def test_match_past_the_cut_stays_visible(self):
+        body = ("for i in range(500): print('ok', i)\n"
+                "print(' ' * 300 + 'error: missed')\n"
+                "for i in range(500): print('ok', i)\n")
+        _, out = self.exec(body, mode="build")
+        self.assertIn("error: missed", out)
+
+    def test_plain_search_counts(self):
+        body = "for i in range(300): print('a.txt:match'); print('b.txt:match')\n"
+        _, out = self.exec(body, mode="search")
+        self.assertRegex(out, r"300 a\.txt")
+        self.assertRegex(out, r"300 b\.txt")
+
+    def test_inspect_cap_is_in_bytes(self):
+        self.art.mkdir(parents=True, mode=0o700)
+        (self.art / "u-1.log").write_text("".join("\u00e9" * 1500 + "\n" for _ in range(100)),
+                                          encoding="utf-8")
+        _, out = self.run_aw("inspect", "u-1", "--lines", "1:100")
+        self.assertLessEqual(len(out.encode("utf-8")), wfspill.INSPECT_MAX_BYTES)
+        self.assertIn("cut at 64 KiB", out)
+
+    def test_long_line_and_unterminated_output(self):
+        code, out = self.exec("import sys;sys.stdout.write('x')")
+        self.assertEqual(out, "x")
+        code, out = self.exec("print('y' * 200000)\nfor i in range(300): print(i)")
+        (log,) = self.logs()
+        rows = log.read_text().splitlines()
+        self.assertEqual(len(rows), 1 + 301 + 1)
+        self.assertIn("…[+", rows[1])
+        self.assertIn("301 lines", rows[-1])
+
+    def test_parent_components_refused(self):
+        self.exec("for i in range(500): print(i)")
+        (log,) = self.logs()
+        code, out = self.run_aw("inspect", f"{self.art}/../artifacts/{log.name}")
+        self.assertEqual(code, 2)
+        link = self.tmp / "alias"
+        link.symlink_to(self.art)
+        self.assertEqual(self.run_aw("inspect", f"{link}/{log.name}")[0], 2)
+        self.assertEqual(self.run_aw("inspect", str(log), "--lines", "1:1")[0], 0)
+
+    @unittest.skipIf(os.name != "posix", "POSIX signals")
+    def test_interrupt_drains_the_pipe(self):
+        import signal
+        import threading
+        body = ("import signal,sys,time\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                "time.sleep(0.5)\nfor i in range(20000): print('x' * 100)\nsys.exit(5)")
+        timer = threading.Timer(0.2, lambda: os.kill(os.getpid(), signal.SIGINT))
+        timer.start()
+        self.addCleanup(timer.cancel)
+        code, out = self.exec(body)
+        self.assertEqual(code, 5)
+        self.assertIn("20000 lines", self.logs()[0].read_text())
+
+    def test_diff_lists_every_file_or_counts_the_rest(self):
+        body = "for i in range(450): print('diff --git a/f%d b/f%d' % (i, i)); print('@@ -1 +1 @@')"
+        _, out = self.exec(body, mode="diff")
+        self.assertIn("450 files changed, 450 hunks", out)
+        self.assertIn("  f399\n", out)
+        self.assertIn("50 more changed files not shown", out)
 
 
 class Pure(unittest.TestCase):

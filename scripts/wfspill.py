@@ -31,13 +31,17 @@ _BARE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 PRESETS = {
     "test": r"FAIL|ERROR|Traceback|AssertionError|panicked|failed",
     "build": r"error[:\[]|warning:|fatal|undefined reference",
-    "diff": r"^diff --git",
+    "diff": r"(?!)",  # diff lists the changed files instead
     "lint": r"^[^\s:]+:\d+(?::\d+)?:",
     "log": r"ERROR|WARN|FATAL|Exception",
-    "search": r"(?!)",  # search reports per-file counts instead
+    "search": r"^(?:rg|grep|ag|egrep): ",  # tool errors; matches are counted per file
 }
-PRESETS["generic"] = "|".join(f"(?:{v})" for k, v in PRESETS.items() if k != "search")
-_SEARCH_FILE = re.compile(r"^([^:\n]+):\d+:")
+PRESETS["generic"] = "|".join(f"(?:{v})" for k, v in PRESETS.items()
+                              if k not in ("search", "diff"))
+_SEARCH_FILE = re.compile(r"^([^\s:][^\s:]*):")
+_DIFF_FILE = re.compile(r"^diff --git a/(.*?) b/")
+MAX_FILES_SHOWN = 400
+MAX_PHYSICAL_LINE = 65536
 _BASE_MODES = {"rg": "search", "grep": "search", "egrep": "search", "ag": "search",
                "pytest": "test", "jest": "test", "vitest": "test", "make": "build",
                "tsc": "build", "gcc": "build", "g++": "build", "clang": "build",
@@ -78,12 +82,38 @@ def sanitize(raw: bytes) -> str:
     return _CTRL.sub("", _ANSI.sub("", text)) + "\n"
 
 
+def read_line(fh) -> bytes:
+    """One physical line from a binary stream, at most MAX_PHYSICAL_LINE bytes kept; the rest of
+    a longer line is read and replaced by a marker. A line without a final newline stays so."""
+    first = fh.readline(MAX_PHYSICAL_LINE)
+    if not first or first.endswith(b"\n") or len(first) < MAX_PHYSICAL_LINE:
+        return first
+    dropped, last = 0, first
+    while not last.endswith(b"\n"):
+        last = fh.readline(MAX_PHYSICAL_LINE)
+        if not last:
+            break
+        dropped += len(last)
+    nl = b"\n" if last.endswith(b"\n") else b""
+    return first + f"…[+{dropped} bytes]".encode() + nl
+
+
 def cut(line: str, width: int, marker: str = "…[+{} chars]") -> str:
     """A line (no newline) cut to width with a marker for what was dropped."""
     line = line.rstrip("\n")
     if len(line) <= width:
         return line
     return line[:width] + marker.format(len(line) - width)
+
+
+def cut_around(line: str, rx, width: int = EXCERPT_LINE) -> str:
+    """Like cut, but a match past the cut stays visible."""
+    line = line.rstrip("\n")
+    m = rx.search(line)
+    if len(line) <= width or m is None or m.start() < width - 20:
+        return cut(line, width)
+    lo = max(0, m.start() - 20)
+    return "…" + cut(line[lo:], width - 1)
 
 
 def artifact_name(stamp: str, argv0: str, rand: str) -> str:
@@ -112,6 +142,7 @@ class Excerpt:
         self.total = 0
         self.hunks = 0
         self.changed = 0
+        self.changed_files: list[str] = []
         self.files: dict[str, int] = {}
         self.more_files = 0
 
@@ -123,14 +154,17 @@ class Excerpt:
             self.head.append((n, text))
         else:
             self.tail.append((n, text))
-            if self.mode != "search" and self.rx.search(line):
+            if self.rx.search(line):
                 self.diag_total += 1
                 if len(self.diag) < self.diag_cap:
-                    self.diag.append((n, text))
+                    self.diag.append((n, cut_around(line, self.rx)))
         if self.mode == "diff" and line.startswith("@@"):
             self.hunks += 1
         elif self.mode == "diff" and line.startswith("diff --git"):
             self.changed += 1
+            if len(self.changed_files) < MAX_FILES_SHOWN:
+                m = _DIFF_FILE.match(line)
+                self.changed_files.append(cut(m.group(1) if m else line, EXCERPT_LINE))
         elif self.mode == "search":
             m = _SEARCH_FILE.match(line)
             if m:
@@ -147,10 +181,16 @@ class Excerpt:
         if omitted > 0:
             out.append(f"… {omitted} lines omitted …")
         diag = [(n, t) for n, t in self.diag if n not in shown_tail]
-        if diag or self.mode in ("diff", "search"):
-            out.append(f"--- {self.mode} summary ---")
         if self.mode == "diff":
-            out.append(f"{self.changed} files changed, {self.hunks} hunks")
+            out.append(f"--- diff summary: {self.changed} files changed, {self.hunks} hunks ---")
+            out += [f"  {f}" for f in self.changed_files]
+            if self.changed > len(self.changed_files):
+                hint = f"aw inspect {artifact_id} --grep '^diff --git'" if artifact_id \
+                    else "rerun with --max-lines larger"
+                out.append(f"{self.changed - len(self.changed_files)} more changed files not "
+                           f"shown; {hint}")
+        elif diag or self.files:
+            out.append(f"--- {self.mode} summary ---")
         if self.mode == "search":
             for name, c in sorted(self.files.items(), key=lambda kv: (-kv[1], kv[0]))[:DIAG]:
                 out.append(f"{c:6d} {name}")
@@ -211,10 +251,11 @@ def inspect_lines(lines, span: tuple[int, int | None] | None, grep: str | None,
         if truncated or (rx is not None and matches > max_matches):
             continue
         row = f"{n}: {cut(line, INSPECT_LINE)}"
-        if size + len(row) + 1 > INSPECT_MAX_BYTES:
+        rb = len(row.encode("utf-8")) + 1
+        if size + rb > INSPECT_MAX_BYTES - 256:  # leaves room for the notices
             truncated = True
             continue
-        size += len(row) + 1
+        size += rb
         out.append(row)
     if rx is not None and matches > len(out):
         notes.append(f"{matches - len(out)} more matches not shown "
