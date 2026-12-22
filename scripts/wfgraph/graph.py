@@ -34,7 +34,7 @@ EFFORTS = ("low", "medium", "high")
 ALLOWED_COMMANDS = ("python3", "pytest", "make", "npm", "ruff", "mypy", "cargo", "go", "node")
 # Flags that make an interpreter run code written in the graph itself. A validation command may
 # only run code that is in the repository (a script, a test runner), never code from the plan.
-INLINE_CODE_FLAGS = {"python3": re.compile(r"-[A-Za-z]*[cm]|--command"),
+INLINE_CODE_FLAGS = {"python3": re.compile(r"-[A-Za-z]*c|--command"),
                      "node": re.compile(r"-[A-Za-z]*[ep]|--eval|--print|--input-type.*")}
 DEFAULT_MAX_LAUNCHES = 10
 MAX_PATH_CHARS, MAX_PATH_PARTS = 1024, 64  # bounds the ancestor keys ownership builds
