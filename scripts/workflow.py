@@ -3398,7 +3398,11 @@ def _audit_problems(task: dict, cwd: Path) -> list[str]:
     problems = []
     for f in merged:
         v = verdicts.get(f["id"], {}) if isinstance(verdicts, dict) else {}
-        f = wfgraph.verify.reconcile(f, v if isinstance(v, dict) else {})
+        try:
+            f = wfgraph.verify.reconcile(f, v if isinstance(v, dict) else {})
+        except ValueError as exc:
+            problems.append(f"finding {f['id']}: invalid verdict: {exc}")
+            continue
         print(f"  finding {f['id']} {f['severity']} {_visible(f['file'])}:{f['line']} "
               f"{f['status']}{' (conflict)' if f['conflict'] else ''}")
         if f["severity"] in ("P0", "P1") and f["status"] != "refuted":
@@ -3406,23 +3410,31 @@ def _audit_problems(task: dict, cwd: Path) -> list[str]:
     return problems
 
 
-def _verify_done(task: dict, commit: str | None, selector: str, env: dict) -> dict | None:
+def _verify_done(task: dict, commit: str | None, selector: str, env: dict) -> dict:
     """A worker's 'done' is a claim: check the worktree is clean, run the task's validation
     commands for real, compare the reported commit with HEAD (read before and after), and read an
-    auditor's findings. Prints what was checked. Returns the evidence to record, or None."""
+    auditor's findings. Prints what was checked. Returns the evidence to record: {"ok", "commit",
+    "checks" (real exit codes, also when they failed), "reasons"}."""
     if not (commit or task.get("validation") or task.get("files") or task.get("outputs")):
-        return {"commit": None, "checks": []}
+        return {"ok": True, "commit": None, "checks": [], "reasons": []}
     tid = task["id"]
+
+    def fail(why, head=None, checks=()):
+        print(f"{tid}: not verified: {_visible(why)}")
+        return {"ok": False, "commit": head, "checks": list(checks), "reasons": [why]}
+
     cwd = _selector_repo(selector, env)
     head = git(cwd, "rev-parse", "HEAD") if cwd else None
     if cwd is None or not head:
-        print(f"{tid}: cannot verify: worktree {_visible(selector)} not found")
-        return None
-    if git(cwd, "status", "--porcelain", "--untracked-files=all"):
-        print(f"{tid}: not verified: the worktree has uncommitted changes, so checks would not "
-              "vouch for the commit")
-        return None
+        return fail(f"cannot verify: worktree {selector} not found")
+    dirty = git(cwd, "status", "--porcelain", "--untracked-files=all")
+    if dirty is None:  # a failed status is not a clean tree
+        return fail("cannot read the worktree's git status", head)
+    if dirty:
+        return fail("the worktree has uncommitted changes, so checks would not vouch for the "
+                    "commit", head)
     res = wfgraph.verify.complete(task, {"success": True, "commit": commit}, head, cwd=cwd)
+    checks = [{"argv": r["argv"], "exit_code": r["exit_code"]} for r in res["results"]]
     for r in res["results"]:
         print(f"  check {_visible(' '.join(r['argv']))}: exit {r['exit_code']}")
         if r["exit_code"] != 0 and r["output"]:
@@ -3430,15 +3442,13 @@ def _verify_done(task: dict, commit: str | None, selector: str, env: dict) -> di
     reasons = list(res["reasons"])
     if not reasons and task.get("role") == "auditor":
         reasons += _audit_problems(task, cwd)
-    if not reasons and (git(cwd, "rev-parse", "HEAD") != head
-                        or git(cwd, "status", "--porcelain", "--untracked-files=all")):
-        reasons.append("the worktree changed while the checks ran")
+    if not reasons:
+        after = git(cwd, "status", "--porcelain", "--untracked-files=all")
+        if git(cwd, "rev-parse", "HEAD") != head or after is None or after:
+            reasons.append("the worktree changed while the checks ran")
     for why in reasons:
         print(f"{tid}: not verified: {_visible(why)}")
-    if reasons:
-        return None
-    return {"commit": head, "checks": [{"argv": r["argv"], "exit_code": r["exit_code"]}
-                                       for r in res["results"]]}
+    return {"ok": not reasons, "commit": head, "checks": checks, "reasons": reasons}
 
 
 def _verified_file(home: Path, env: dict, scope: str) -> Path:
@@ -3449,16 +3459,25 @@ def _read_verified(home: Path, env: dict, scope: str) -> dict:
     return _read_budget_json(_verified_file(home, env, scope), "verification record")
 
 
-def _stale_upstream(data: dict, args, env: dict, record: dict) -> list[str]:
-    """Done tasks whose branch moved since their verified commit: their dependents must re-run."""
-    out = []
+def _record_state(data: dict, args, env: dict, record: dict) -> tuple[list[str], list[str]]:
+    """Compare the verification record with the branches. Returns (restored, stale): a task the
+    graph lists as pending with a passed record is done again (an earlier run finished it);
+    a task whose branch moved since its record is stale and its dependents must re-run. The moved task's record advances to the new commit, so the
+    same move never triggers a second re-run."""
+    restored, stale = [], []
     for t in data["tasks"]:
         rec = record.get(t["id"])
-        if t.get("status") == "done" and isinstance(rec, dict) and rec.get("commit"):
-            head = _head_of(args.worktree or f"name:{worktree_name(t['id'])}", env)
-            if head and head != rec["commit"]:
-                out.append(t["id"])
-    return out
+        if not (isinstance(rec, dict) and rec.get("ok") and rec.get("commit")):
+            continue  # a task with no verified commit has nothing to compare: it runs again
+        head = _head_of(args.worktree or f"name:{worktree_name(t['id'])}", env)
+        if not head:
+            continue
+        if t.get("status", "pending") == "pending":
+            restored.append(t["id"])  # an earlier run finished it
+        if head != rec["commit"]:
+            stale.append(t["id"])
+            rec["commit"] = head
+    return restored, stale
 
 
 def _release_slot(ctx: dict, scope: str, ledger: dict) -> dict:
@@ -3518,7 +3537,12 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
     unknown = sorted(set(args.changed) - {t["id"] for t in data["tasks"]})
     if unknown:
         raise Refused("--changed names unknown task(s): " + ", ".join(map(repr, unknown)))
-    stale = _stale_upstream(data, args, env, record)
+    restored, stale = _record_state(data, args, env, record)
+    for t in data["tasks"]:
+        if t["id"] in restored:  # finished and verified by an earlier run
+            t["status"] = "done"
+    if restored:
+        print("already verified at their branch's commit: " + ", ".join(sorted(restored)))
     changed = sorted(set(args.changed) | set(stale))
     if changed:  # an upstream commit changed: only its dependents run again
         reset = wfgraph.Scheduler(data, 1).invalidate(changed)
@@ -3528,6 +3552,8 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
                 record.pop(t["id"], None)
         if stale:
             print("branch moved since verification: " + ", ".join(stale))
+            if args.apply:  # advance the baseline so one move re-runs its dependents once
+                _write_budget_json(_verified_file(home, env, scope), record)
         print("re-running dependents of " + ", ".join(changed) + ": " + (", ".join(reset) or "none"))
     target = _workflow_target(data, args, env)  # a workflow aimed at another repo uses its budget
     ctx = _budget_ctx(args, env, home, target)
@@ -3675,7 +3701,7 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
             ok, evidence = bool(ok), None
             if ok:
                 evidence = _verify_done(tasks[tid], commit, selector[tid], env)
-                ok = evidence is not None
+                ok = evidence["ok"]
             if ok and wfgraph.verify.review_required(tasks[tid]):
                 rev = _ask_review(tid, selector[tid], launches[tid]["agent"],
                                   evidence.get("commit") or _head_of(selector[tid], env))
@@ -3684,13 +3710,16 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
                     stopped = True
                     break
                 ok = bool(rev)
+                if ok and evidence.get("commit") and _head_of(selector[tid], env) != evidence["commit"]:
+                    print(f"{tid}: not verified: the branch moved during the review")
+                    ok = False
                 if ok:
                     evidence["review"] = rev
-            if args.apply:  # durable evidence: the next run compares branches against it
-                if ok and evidence.get("commit"):
-                    record[tid] = evidence
-                else:
-                    record.pop(tid, None)
+            if args.apply and evidence is not None:  # durable evidence, failed checks included
+                record[tid] = dict(evidence, ok=ok)
+                _write_budget_json(_verified_file(home, env, scope), record)
+            elif args.apply:
+                record.pop(tid, None)
                 _write_budget_json(_verified_file(home, env, scope), record)
             print(f"{tid}: {sched.finish(tid, ok, retry=tid not in unsure)}")
             # `failed` stops the task blocking others, but an unknown launch may still be

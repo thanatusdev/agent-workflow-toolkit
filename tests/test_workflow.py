@@ -2831,6 +2831,9 @@ class ProviderAdapterTests(Base):
         return subprocess.run(["git", "-C", str(d), "rev-parse", "HEAD"], check=True,
                               capture_output=True, text=True).stdout.strip()
 
+    def forget(self):  # a new run of the same graph file with no earlier verification
+        shutil.rmtree(self.tmp / "state" / "verified", ignore_errors=True)
+
     PASS, FAIL = "pass.py", "fail.py"
     FILES = {"pass.py": "pass\n", "fail.py": "raise SystemExit(17)\n"}
 
@@ -2851,10 +2854,12 @@ class ProviderAdapterTests(Base):
                                    "--worktree", f"path:{d}")
         self.assertEqual(code, 0, out)
         self.assertIn("check python3 pass.py: exit 0", out)
+        self.forget()
         code, out = self.run_apply(self.write(wf_data(t())), "done 1234567\n", None,
                                    "--worktree", f"path:{d}")
         self.assertEqual(code, wf.CHANGES, out)
         self.assertIn("not the branch head", out)
+        self.forget()
         code, out = self.run_apply(self.write(wf_data(t())), "done\n", None,
                                    "--worktree", f"path:{d}")  # files owned: a commit is required
         self.assertIn("no commit reported", out)
@@ -2925,23 +2930,59 @@ class ProviderAdapterTests(Base):
 
     def test_a_moved_upstream_branch_reruns_only_its_dependents_without_a_flag(self):
         d, head = self.git_repo(files=self.FILES)
-        path = self.write(wf_data(wf_task("a", provider="codex", files=["x"]),
-                                  wf_task("b", ["a"], provider="codex"),
-                                  wf_task("x", provider="codex")))
+        v = [["python3", "pass.py"]]
+        path = self.write(wf_data(wf_task("a", provider="codex", validation=v),
+                                  wf_task("b", ["a"], provider="codex", validation=v),
+                                  wf_task("x", provider="codex", validation=v)))
         wt = ("--worktree", f"path:{d}", "--concurrency", "1")
-        code, out = self.run_apply(path, f"done {head[:9]}\ndone\ndone\n", None, *wt)
+        code, out = self.run_apply(path, "done\ndone\ndone\n", None, *wt)
         self.assertEqual(code, 0, out)
         self.assertEqual(len(self.launches()), 3)
-        done = json.loads(Path(path).read_text())
-        for t in done["tasks"]:
-            t["status"] = "done"
-        Path(path).write_text(json.dumps(done))
-        code, out = self.run_apply(path, "", None, *wt)
-        self.assertEqual(len(self.launches()), 3)  # nothing moved, nothing re-runs
-        subprocess.run(["git", "-C", str(d), "commit", "-q", "--allow-empty", "-m", "y"], check=True)
+        code, out = self.run_apply(path, "", None, *wt)  # the graph still says pending
+        self.assertEqual(len(self.launches()), 3, out)  # verified at the same commit: nothing re-runs
+        self.assertIn("already verified", out)
+        rec = next((self.tmp / "state" / "verified").glob("*.json"))
+        doc = json.loads(rec.read_text())
+        doc["a"]["commit"] = "0" * 40  # a's branch moved since it was verified
+        rec.write_text(json.dumps(doc))
         code, out = self.run_apply(path, "done\n", None, *wt)
         self.assertIn("branch moved since verification", out)
         self.assertIn("re-running dependents of a: b", out)
+        self.assertEqual(len(self.launches()), 4)
+        code, out = self.run_apply(path, "", None, *wt)  # the same move does not re-run b again
+        self.assertEqual(len(self.launches()), 4, out)
+
+    def test_failed_checks_are_recorded_and_a_bad_verdict_fails_the_task(self):
+        d, head = self.git_repo("f1", self.FILES)
+        path = self.write(wf_data(wf_task("a", provider="codex", validation=[["python3", "fail.py"]])))
+        self.run_apply(path, "done\n", None, "--worktree", f"path:{d}")
+        rec = next((self.tmp / "state" / "verified").glob("*.json"))
+        a = json.loads(rec.read_text())["a"]
+        self.assertEqual((a["ok"], a["checks"][0]["exit_code"]), (False, 17))
+        d, h = self.git_repo("f2", {"f.json": json.dumps({"findings": [{
+            "file": "a.py", "line": 1, "severity": "P1", "evidence": "e", "failure_scenario": "s"}]}),
+            "v.json": '{"x": {"claude": "maybe"}}'})
+        fid = wf.wfgraph.verify.merge_findings({"auditor": json.loads((d / "f.json").read_text())["findings"]})[0]["id"]
+        (d / "v.json").write_text(json.dumps({fid: {"claude": "maybe"}}))
+        subprocess.run(["git", "-C", str(d), "commit", "-qam", "v"], check=True)
+        path = self.write(wf_data(wf_task("a", provider="codex", role="auditor",
+                                          outputs=["f.json", "v.json"])))
+        code, out = self.run_apply(path, f"done {self.head(d)[:9]}\n", None, "--worktree", f"path:{d}")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("invalid verdict", out)
+
+    def test_a_git_status_error_is_not_a_clean_checkout(self):
+        d, head = self.git_repo("g1", self.FILES)
+        real = wf.git
+
+        def fake_git(cwd, *argv):
+            return None if argv[:1] == ("status",) else real(cwd, *argv)
+        path = self.write(wf_data(wf_task("a", provider="codex", validation=[["python3", "pass.py"]])))
+        with mock.patch.object(wf, "git", side_effect=fake_git):
+            code, out = self.run_apply(path, "done\n", None, "--worktree", f"path:{d}")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("git status", out)
+        self.assertNotIn("check python3", out)
 
     def test_changed_reruns_only_the_dependents_of_the_changed_task(self):
         path = self.write(wf_data(
