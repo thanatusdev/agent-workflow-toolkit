@@ -29,11 +29,12 @@ _CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _BARE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 PRESETS = {
-    "test": r"FAIL|ERROR|Traceback|AssertionError|panicked|failed",
-    "build": r"error[:\[]|warning:|fatal|undefined reference",
+    "test": r"FAIL|ERROR|Traceback|AssertionError|panicked|failed|Warning\b|warning:"
+            r"|^[^\s:]+:\d+:\d+: ",
+    "build": r"error[:\[]|warning:|fatal|undefined reference|^[^\s:]+:\d+:\d+: ",
     "diff": r"(?!)",  # diff lists the changed files instead
     "lint": r"^[^\s:]+:\d+(?::\d+)?:",
-    "log": r"ERROR|WARN|FATAL|Exception",
+    "log": r"ERROR|WARN|FATAL|Exception|Warning\b",
     "search": r"^(?:rg|grep|ag|egrep): ",  # tool errors; matches are counted per file
 }
 PRESETS["generic"] = "|".join(f"(?:{v})" for k, v in PRESETS.items()

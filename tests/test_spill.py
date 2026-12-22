@@ -632,6 +632,19 @@ class FourthReview(SpillBase):
         code, out = self.exec(body, "--artifact-cap", "10000", mode="build")
         self.assertIn("not fully scanned", out)
 
+    def test_middle_diagnostics_reach_the_excerpt(self):
+        cases = [("build", "./main.go:2:9: undefined: missing"),
+                 ("test", "/x/t.py:3: RuntimeWarning: coroutine was never awaited"),
+                 ("test", "./a_test.go:4:2: undefined: foo"),
+                 ("log", "UserWarning: something odd")]
+        for mode, diag in cases:
+            body = ("for i in range(225): print('row', i)\nprint(%r)\n"
+                    "for i in range(225): print('end', i)\nraise SystemExit(1)" % diag)
+            code, out = self.exec(body, mode=mode)
+            self.assertEqual(code, 1)
+            self.assertIn(diag, out, mode)
+            self.assertLess(len(out.splitlines()), 150, mode)
+
 
 class Invariants(SpillBase):
     """Property-style checks over random outputs, chunkings and limits."""
