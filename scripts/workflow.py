@@ -3363,8 +3363,9 @@ def _ask_review(tid: str, selector: str, agent: str, head: str | None,
         text = "; ".join([task.get("objective", "")] + [f"acceptance: {a}" for a in task.get("acceptance", [])])
         scope = f" --base <base> --scope {shlex.quote(text)}"
     while True:
-        print(f"{tid} is high risk: run an independent review (aw review {tid} <agent> "
-              f"--worktree {_visible(selector)}{_visible(scope)}), then type 'approved <reviewer> <commit>' or "
+        where = f"from that worktree: aw review {tid} <agent>{_visible(scope)}" if scope else \
+            f"aw review {tid} <agent> --worktree {_visible(selector)}"  # a gated review refuses --worktree
+        print(f"{tid} is high risk: run an independent review ({where}), then type 'approved <reviewer> <commit>' or "
               "'rejected':", flush=True)
         line = sys.stdin.readline()
         if not line:
@@ -3383,10 +3384,20 @@ def _ask_review(tid: str, selector: str, agent: str, head: str | None,
             return {"reviewer": reviewer, "commit": sha or None}
 
 
+def _log_evidence(path: Path, tid: str, entry: dict) -> None:
+    """Append one entry to the evidence log, re-reading it first so an overlapping run's entries
+    survive. Audit trail only: never used to skip or restore a task."""
+    log = _read_budget_json(path, "evidence log")
+    log = {k: v if isinstance(v, list) else [v] for k, v in log.items()}  # older logs held one entry
+    log.setdefault(tid, []).append(entry)
+    _write_budget_json(path, log)
+
+
 def _audit_problems(task: dict, cwd: Path, peers: dict | None = None) -> list[str]:
     """An auditor's first output is its findings file ({"findings": [...]}), its optional second a
     verifier's verdicts ({finding id: {verifier: confirmed|refuted}}). Equivalent findings are
-    merged; a P0/P1 finding that no independent verifier refuted fails the task."""
+    merged; a P0/P1 finding that no independent verifier refuted fails the task. Only verdicts of
+    tasks already done count, so a reporter's verifier must run before it (upstream of it)."""
     def load(rel):
         try:
             return json.loads((cwd / rel).read_text(encoding="utf-8"))
@@ -3608,8 +3619,7 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
     sched = wfgraph.Scheduler(data, args.concurrency)
     tasks = {t["id"]: t for t in data["tasks"]}
     stopped = False
-    record = _read_budget_json(_verified_file(home, env, scope), "evidence log")  # audit trail only: never used to skip or restore a task
-    record = {k: v if isinstance(v, list) else [v] for k, v in record.items()}  # older logs held one entry
+    _read_budget_json(_verified_file(home, env, scope), "evidence log")  # refuse an unreadable log before launching
     while not stopped:
         if args.apply:  # a lowered concurrency limit applies to the next batch, not only the next task
             ctx = _budget_ctx(args, env, home, target)
@@ -3714,8 +3724,8 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
                     rev = _ask_review(tid, selector[tid], launches[tid]["agent"], head0, tasks[tid])
                 if rev is None:
                     if args.apply:  # the passed checks are real results: keep them
-                        record.setdefault(tid, []).append(dict(evidence, ok=False, review="no answer"))
-                        _write_budget_json(_verified_file(home, env, scope), record)
+                        _log_evidence(_verified_file(home, env, scope), tid,
+                                      dict(evidence, ok=False, review="no answer"))
                     print("end of input: stopping; launched tasks are left running")
                     stopped = True
                     break
@@ -3726,8 +3736,7 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
                 if ok:
                     evidence["review"] = rev
             if args.apply and evidence is not None:  # durable evidence, failed checks included
-                record.setdefault(tid, []).append(dict(evidence, ok=ok))
-                _write_budget_json(_verified_file(home, env, scope), record)
+                _log_evidence(_verified_file(home, env, scope), tid, dict(evidence, ok=ok))
             print(f"{tid}: {sched.finish(tid, ok, retry=tid not in unsure)}")
             # `failed` stops the task blocking others, but an unknown launch may still be
             # running: its worktree stays locked and its slot counted for the rest of the run
@@ -3769,6 +3778,8 @@ def cmd_run(args, env: dict, home: Path) -> int:
         if args.fail:
             raise Refused("--fail only applies to --mock")
         return _run_real(data, args, env, home)
+    if args.changed:
+        raise Refused("--changed does not apply to --mock")
     ids = {t["id"] for t in data["tasks"]}
     unknown = sorted(set(args.fail) - ids)
     if unknown:

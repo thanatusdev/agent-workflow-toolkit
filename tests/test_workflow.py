@@ -2951,11 +2951,21 @@ class ProviderAdapterTests(Base):
         self.assertTrue(wf._audit_problems(t2, d, {"a1": (t1, d)}))
         self.assertTrue(wf._audit_problems(t1, d, {"a2": (t2, d)}))
 
+    def test_mock_refuses_changed_and_validation_cannot_read_stdin(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        code, out = self.cli("workflow", "run", path, "--mock", "--changed", "a")
+        self.assertEqual(code, wf.REFUSED, out)
+        d, _ = self.git_repo("sin", {"rd.py": "import sys\nsys.exit(0 if sys.stdin.read() == '' else 3)\n"})
+        with mock.patch.object(sys, "stdin", io.StringIO("queued\n")):
+            r = wf.wfgraph.verify.run_command(["python3", "rd.py"], cwd=d)
+        self.assertEqual(r["exit_code"], 0)
+
     def test_the_review_hint_carries_a_graph_tasks_assignment(self):
         task = {"objective": "write notes", "acceptance": ["it builds"]}
         with mock.patch.object(sys, "stdin", io.StringIO("")), contextlib.redirect_stdout(io.StringIO()) as o:
             self.assertIsNone(wf._ask_review("api", "path:/x", "codex", "abc", task))
         self.assertIn("--scope", o.getvalue())
+        self.assertNotIn("--worktree", o.getvalue())
         self.assertIn("write notes", o.getvalue())
 
     def test_the_evidence_log_keeps_every_run_and_a_review_eof(self):

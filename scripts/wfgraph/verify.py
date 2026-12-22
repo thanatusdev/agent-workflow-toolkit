@@ -31,7 +31,7 @@ def run_command(argv: list[str], cwd=None, timeout: int = TIMEOUT) -> dict:
         raise ValueError(f"command {argv[:1]} is outside the allowlist")
     try:
         proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                shell=False, start_new_session=True)  # own group: kill it all
+                                stdin=subprocess.DEVNULL, shell=False, start_new_session=True)  # own group: kill it all
     except OSError as exc:
         return {"argv": list(argv), "exit_code": None, "output": f"could not start: {exc}"}
     timed_out = threading.Event()
