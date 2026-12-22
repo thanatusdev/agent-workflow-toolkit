@@ -1836,6 +1836,35 @@ def _role_route(role: str, flag_preset: str | None, layers: list, agent: str | N
     return r
 
 
+def _role_defaults(args, role: str, top: Path | None, home: Path, env: dict) -> str | None:
+    """Fill args.agent/model/effort from the configured role (routing.json), CLI flags winning.
+    None, with args untouched, when the role is not configured or the named agent is not the
+    configured provider (a different agent keeps today's provider defaults). An invalid file is
+    refused either way. Returns the route line to print."""
+    layers, _ = _routing_layers(top, home, env)
+    base = _role_route(role, None, layers, None, None, None)
+    if not wfroles.configured(role, base["preset"], layers):
+        return None
+    if args.agent is not None and args.agent != base["agent"]:
+        return None
+    r = _role_route(role, None, layers, args.agent, args.model, args.effort)
+    status = effort_status(r)
+    args.agent = r["agent"]
+    args.model = args.model or r["model"]
+    if not args.effort and status == "passed":
+        args.effort = r["effort"]
+    return (f"Role {role} (preset {r['preset']}, {r['preset_source']}): {r['agent']}, "
+            f"model {r['model'] or 'default'}, effort {r['effort'] or 'default'} ({status}); "
+            f"overridden: {', '.join(r['overridden']) or 'none'}")
+
+
+def _need_agent(args, cmd: str) -> None:
+    if args.agent is None:
+        raise Refused(f"name the agent (aw {cmd} <ID> <agent>), or set the "
+                      f"{'reviewer' if cmd == 'review' else 'implementer'} role in routing.json "
+                      "(see aw profiles)")
+
+
 SIGNAL_FLAGS = ("ambiguity", "components", "dependencies", "risk", "public_interface", "failures")
 
 
@@ -1890,6 +1919,8 @@ def cmd_route(args, env: dict, home: Path) -> int:
     print("effort_passed: " + ("yes" if status == "passed" else "no, " + status.split(", ", 1)[1]))
     src = r["sources"]
     print(f"sources: agent={src['agent']}, model={src['model']}, effort={src['effort']}")
+    print("configured: " + ("yes" if wfroles.configured(r["role"], r["preset"], layers)
+                            else "no"))
     print("config: " + (_visible(", ".join(str(f) for f in found)) if found else "none"))
     print(f"escalated: {'yes' if r['escalated'] else 'no'}")
     print(f"overridden: {', '.join(r['overridden']) or 'none'}")
@@ -2588,6 +2619,15 @@ def cmd_start(args, env: dict, home: Path) -> int:
         raise Refused("--role and --kind are two ways to route; give one")
     if args.preset is not None and args.role is None:
         raise Refused("--preset needs --role")
+    here = Path(args.repo).expanduser().resolve()
+    stop = git_toplevel(here)
+    top = Path(stop) if stop else None
+    if args.kind is None and args.role is None and not args.agent and not args.request \
+            and args.agent_opt is None:
+        layers, _ = _routing_layers(top, home, env)  # an invalid file is refused here
+        pre = _role_route("implementer", None, layers, None, None, None)["preset"]
+        if wfroles.configured("implementer", pre, layers):
+            args.role = "implementer"  # no words at all: unambiguous
     if args.kind is not None or args.role is not None:  # the agent comes from the route unless --agent is given
         args.request = ([args.agent] if args.agent else []) + args.request
         args.agent = args.agent_opt
@@ -2599,7 +2639,6 @@ def cmd_start(args, env: dict, home: Path) -> int:
     n = issue_number(args.task_id)
     if not n:
         check_task_id(args.task_id)
-    here = Path(args.repo).expanduser().resolve()
     common = git(here, "rev-parse", "--path-format=absolute", "--git-common-dir")
     if not common:
         raise Refused(f"{here} is not inside a git repository")
@@ -2624,8 +2663,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
                       f"effort {r['effort'] or 'default'} ({status}); {r['mode']}; "
                       f"overridden: {', '.join(r['overridden']) or 'none'}")
     elif args.role is not None:
-        top = git_toplevel(here)
-        layers, _ = _routing_layers(Path(top) if top else None, home, env)
+        layers, _ = _routing_layers(top, home, env)
         r = _role_route(args.role, args.preset, layers, args.agent, args.model, args.effort)
         if args.agent is None:
             alt = _prefer_agent(_budget_ctx(args, env, home, repo), r["agent"],
@@ -2640,7 +2678,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
                       f"effort {r['effort'] or 'default'} ({status}); "
                       f"overridden: {', '.join(r['overridden']) or 'none'}")
     else:
-        route_line = None
+        route_line = _role_defaults(args, "implementer", top, home, env)
         args.model = args.model or START_MODELS.get(args.agent)
     dropped = _degrade(args)
     cmd = ["orca", "worktree", "create", "--repo", f"path:{repo}", "--name", name,
@@ -2720,7 +2758,8 @@ def _selector_repo(selector: str | None, env: dict | None = None,
 
 
 def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str = "",
-              ctx: dict | None = None) -> int:
+              ctx: dict | None = None, role_line: str | None = None,
+              cfg_role: str | None = None) -> int:
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
     # the budget and ledger are the target repo's; with a context already printed, that context's
     # repo is the target, so one launch never mixes two lookups
@@ -2728,6 +2767,10 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
         selector, env, strict=not args.dry_run)
     shown = Path(ctx["target"]) if ctx and ctx.get("target") else target  # the prompt's checkout
     root = Path(git_toplevel(shown or Path.cwd()) or ".")
+    if cfg_role:  # the project layer is the launch target's repository, else the cwd's
+        tl = git_toplevel(target) if target else None
+        role_line = _role_defaults(args, cfg_role, Path(tl) if tl else _cwd_top(), home, env)
+        _need_agent(args, "switch")
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
     supervised = role == "reviewer" and any(env.get(v) for v in ORCA_SESSION_ENVS)
     dropped = _degrade(args)
@@ -2736,6 +2779,8 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
     reserve = _budget_gate(args, env, home, _task_scope(args.task_id, target),
                            "reviewer" if role == "reviewer" else "implementer", args.agent,
                            args.task_id, target, ctx)
+    if role_line:
+        print(role_line)
     if preamble:
         print(preamble)  # after the budget summary, which comes first
     for line in dropped:
@@ -2787,7 +2832,7 @@ def _unlink_quietly(path: str) -> None:
 
 
 def cmd_switch(args, env: dict, home: Path) -> int:
-    return _relaunch(args, env, "takeover", SWITCH_NOTE, home,
+    return _relaunch(args, env, "takeover", SWITCH_NOTE, home, cfg_role="implementer", preamble=
                      "Before switching: the current agent has written its handoff (task-handoff "
                      "skill) and has stopped, so two agents never edit the same worktree.")
 
@@ -3147,6 +3192,9 @@ def cmd_review(args, env: dict, home: Path) -> int:
     gated = bool(_task_has_review_state(args, home, env) or args.base or args.check)
     ctx = _budget_ctx(args, env, home, None if gated else _selector_repo(
         args.worktree or f"name:{worktree_name(args.task_id)}", env, strict=not args.dry_run))
+    tl = git_toplevel(Path(ctx["target"])) if ctx.get("target") else None
+    args.role_line = _role_defaults(args, "reviewer", Path(tl) if tl else _cwd_top(), home, env)
+    _need_agent(args, "review")
     _budget_header(ctx, [args.agent])  # before any gate, CI or launch output
     args.budget_ctx = ctx
     # A task with review state, or one asked to start under the gate (--base or --check), is
@@ -3185,7 +3233,7 @@ def _cmd_review(args, env: dict, gate_note: str, gate_head: str | None, home: Pa
             _head_unchanged(Path(git_toplevel(Path.cwd()) or "."), gate_head)
         args.budget_ctx = _fresh_ctx(args, env, home, args.budget_ctx)
         return _relaunch(args, env, "reviewer", REVIEW_NOTE + gate_note, home,
-                         ctx=args.budget_ctx)
+                         ctx=args.budget_ctx, role_line=args.role_line)
     if not args.pr:
         raise Refused("--after-ci needs --pr REF (owner/repo#N, the pull request URL or its number)")
     # refuse bad launch options before a long CI wait
@@ -3205,7 +3253,8 @@ def _cmd_review(args, env: dict, gate_note: str, gate_head: str | None, home: Pa
     args.budget_ctx = _fresh_ctx(args, env, home, args.budget_ctx)  # the wait may have been long
     note = (REVIEW_NOTE + f"\nCI passed on commit {sha}. Review that commit: check it out and "
             "confirm `git rev-parse HEAD` equals it before reading the diff." + gate_note)
-    return _relaunch(args, env, "reviewer", note, home, ctx=args.budget_ctx)
+    return _relaunch(args, env, "reviewer", note, home, ctx=args.budget_ctx,
+                     role_line=args.role_line)
 
 
 # --------------------------------------------------------------------------- extra skills
@@ -5073,8 +5122,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     def launch_args(p):
         p.add_argument("task_id")
-        p.add_argument("agent", help="an id from 'orca agent installed', e.g. claude, codex, "
-                                     "antigravity")
+        p.add_argument("agent", nargs="?", help="an id from 'orca agent installed', e.g. claude, "
+                                                "codex, antigravity (omit when routing.json sets "
+                                                "the role)")
+        p.set_defaults(launch_parser=p)
         p.add_argument("--model", help="provider model id (see 'orca agent models')")
         p.add_argument("--effort", help="reasoning effort for --model")
         p.add_argument("--dry-run", action="store_true", help="print the orca command only")
@@ -5302,15 +5353,21 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         # words after it are left over; re-read `start` with its own intermixed parser. Words
         # after a "--" are literal request words (intermixed parsing would drop that marker).
         raw = list(sys.argv[1:] if argv is None else argv)
-        if args.cmd != "start" or raw[0] != "start":
+        if args.cmd not in ("start", "review", "switch") or raw[0] != args.cmd:
             ap.error("unrecognized arguments: " + " ".join(extra))
-        rest = raw[1:]
-        head, tail = (rest[:rest.index("--")], rest[rest.index("--") + 1:]) \
-            if "--" in rest else (rest, [])
-        ns = args.start_parser.parse_intermixed_args(head, namespace=argparse.Namespace(cmd="start"))
-        words = ([] if ns.agent is None else [ns.agent]) + ns.request + tail
-        ns.agent, ns.request = (words[0], words[1:]) if ns.kind is None and ns.role is None and words else (None, words)
-        args = ns
+        if args.cmd != "start":  # review, switch: the optional agent word came after an option
+            args = args.launch_parser.parse_intermixed_args(
+                raw[1:], namespace=argparse.Namespace(cmd=args.cmd))
+        else:
+            rest = raw[1:]
+            head, tail = (rest[:rest.index("--")], rest[rest.index("--") + 1:]) \
+                if "--" in rest else (rest, [])
+            ns = args.start_parser.parse_intermixed_args(
+                head, namespace=argparse.Namespace(cmd="start"))
+            words = ([] if ns.agent is None else [ns.agent]) + ns.request + tail
+            ns.agent, ns.request = ((words[0], words[1:]) if ns.kind is None
+                                    and ns.role is None and words else (None, words))
+            args = ns
     env = dict(os.environ) if env is None else env
     home = Path(args.home).expanduser() if args.home else Path(env.get("HOME") or Path.home())
     if args.cmd == "plan-global":

@@ -327,15 +327,22 @@ Optional JSON files set how many review rounds each complexity gets and the stag
 - Claude Code, Codex, Gemini CLI and Antigravity all go through the same `aw review-gate`/`review-record`, so one file covers them. The project file reaches a new worktree only if it is committed (an untracked file is not copied); the global one stays on the host.
 
 ### Routing config
-Optional JSON files change the role presets. Order, lowest first: the built-in preset table, global `~/.config/agent-workflow/routing.json` (`$XDG_CONFIG_HOME` if set), project `<repo root>/.agent-workflow/routing.json`, then `--agent`, `--model` and `--effort`; the winner is chosen per field, and `sources:` in `aw route` output names it. `preset` is chosen the same way (`--preset`, project, global, `balanced`).
+Optional JSON files change the role presets. Order, lowest first: the built-in preset table, global `~/.config/agent-workflow/routing.json` (`$XDG_CONFIG_HOME` if set), project `<repo root>/.agent-workflow/routing.json`, then `--agent`, `--model` and `--effort`; the winner is chosen per field, and `sources:` in `aw route` output names it. `preset` is chosen the same way (`--preset`, project, global, `balanced`). A top-level `roles` object (same entry shape as `presets.<p>.<role>`) applies under every preset, so a writer/reviewer choice survives `--preset`; per field, highest first: flag, project `presets.<active>.<role>`, project `roles.<role>`, global `presets.<active>.<role>`, global `roles.<role>`, built-in.
 ```json
 {"version": 1, "preset": "balanced",
  "presets": {"custom": {"implementer": {"provider": "claude", "model": "claude-sonnet-5-5", "effort": "medium"},
                         "reviewer": {"effort": "high"}}}}
 ```
-- Keys: `version` (the integer 1), `preset`, `presets.<eco|balanced|deep|custom>.<role>` with `provider` (claude, codex, antigravity, gemini), `model` and `effort` (a token without whitespace, or `null` for the provider default). A role that changes `provider` drops the built-in model and effort unless it sets its own. Unknown keys, wrong types, duplicate keys, invalid JSON, a non-regular file or a file over 64 KB are refused (exit 2) naming the file and key.
+Who writes and who reviews, in any direction (here Codex writes, Claude reviews), for every project:
+```json
+{"version": 1, "roles": {
+  "implementer": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "medium"},
+  "reviewer": {"provider": "claude", "model": "claude-opus-5-5", "effort": "high"}}}
+```
+- Keys: `version` (the integer 1), `preset`, `roles.<role>`, `presets.<eco|balanced|deep|custom>.<role>` with `provider` (claude, codex, antigravity, gemini), `model` and `effort` (a token without whitespace, or `null` for the provider default). A role that changes `provider` drops the built-in model and effort unless it sets its own. Unknown keys, wrong types, duplicate keys, invalid JSON, a non-regular file or a file over 64 KB are refused (exit 2) naming the file and key.
 - `aw profiles` lists the presets and the effective table (`from`: preset, global or project). `aw profiles --use deep` is a dry run; `--apply` writes `preset` to the global file (`--project`: the project file), backs it up (`aw backups`, `aw restore <id> --apply` undoes it, also removing a directory it created) and rewrites the file as indented JSON with its key order kept. It refuses a symlink or hard link.
-- Presets pick *which model*; budget `--profile` (also eco, balanced, deep) limits *how many launches*. They are independent. `aw route <kind>`, `aw start --kind` and `workflow run` use the fixed table and never read this file.
+- Presets pick *which model*; budget `--profile` (also eco, balanced, deep) limits *how many launches*. They are independent. `aw route <kind>`, `aw start --kind` and `workflow run` use the fixed table and never read this file (so graph `implementer`/`reviewer` tasks do not follow it either).
+- A role is *configured* when a config layer (not the built-in table) sets it for the active preset; `aw route --role R` prints `configured: yes|no`. Only then do `aw review <ID>` (role `reviewer`), `aw switch <ID>` (`implementer`) and `aw start <ID>` with no agent or words (`implementer`) default to it, printing a `Role ...` line. Flags win; naming a different agent than the configured provider keeps that provider's defaults. A missing file, or one that only sets `preset`, leaves every command as before, and without an agent and no configured role `aw review`/`aw switch` refuse (exit 2). An invalid `routing.json` in either layer refuses `review`, `switch` and non-`--kind` `start` before anything launches: correct the file or move it aside.
 
 ## Tests and demo
 ```sh

@@ -59,10 +59,10 @@ def validate(doc, where: str) -> dict:
     """Strict schema check of one routing.json document; returns it, or raises RolesError."""
     if not isinstance(doc, dict):
         raise RolesError(f"{where}: must be a JSON object")
-    unknown = sorted(set(doc) - {"version", "preset", "presets"})
+    unknown = sorted(set(doc) - {"version", "preset", "presets", "roles"})
     if unknown:
         raise RolesError(f"{where}: unknown key(s) {unknown}; allowed: "
-                         "['preset', 'presets', 'version']")
+                         "['preset', 'presets', 'roles', 'version']")
     if "version" in doc and (type(doc["version"]) is not int or doc["version"] != 1):
         raise RolesError(f"{where}: version must be the integer 1")
     if "preset" in doc and doc["preset"] not in PRESETS:
@@ -70,13 +70,16 @@ def validate(doc, where: str) -> dict:
     presets = doc.get("presets", {})
     if not isinstance(presets, dict):
         raise RolesError(f"{where}: presets must be an object")
-    for pname, roles in presets.items():
-        if pname not in PRESETS:
-            raise RolesError(f"{where}: presets.{_k(pname)}: unknown preset; use {list(PRESETS)}")
+    groups = [(f"presets.{_k(pname)}", pname, roles) for pname, roles in presets.items()]
+    if "roles" in doc:
+        groups.append(("roles", None, doc["roles"]))
+    for base, pname, roles in groups:
+        if pname is not None and pname not in PRESETS:
+            raise RolesError(f"{where}: {base}: unknown preset; use {list(PRESETS)}")
         if not isinstance(roles, dict):
-            raise RolesError(f"{where}: presets.{_k(pname)} must be an object")
+            raise RolesError(f"{where}: {base} must be an object")
         for role, entry in roles.items():
-            path = f"presets.{_k(pname)}.{_k(role)}"
+            path = f"{base}.{_k(role)}"
             if role not in ROLES:
                 raise RolesError(f"{where}: {path}: unknown role; use {list(ROLES)}")
             if not isinstance(entry, dict) or not entry:
@@ -121,6 +124,19 @@ def _apply(cur: dict, src: dict, entry: dict, source: str) -> None:
             src[field] = source
 
 
+def _entries(doc, role: str, preset: str) -> list:
+    """One layer's entries for a role, lowest precedence first: roles.<r>, presets.<p>.<r>."""
+    doc = doc or {}
+    found = [(doc.get("roles") or {}).get(role), ((doc.get("presets") or {}).get(preset) or {})
+             .get(role)]
+    return [e for e in found if e]
+
+
+def configured(role: str, preset: str, layers: list) -> bool:
+    """True when a config layer (not the built-in table) sets the role for this preset."""
+    return any(_entries(doc, role, preset) for _, doc in layers)
+
+
 def resolve(role: str, preset: str, layers: list, agent: str | None = None,
             model: str | None = None, effort: str | None = None) -> dict:
     """Built-in row, then each layer (lowest first), then the flags; per field."""
@@ -132,8 +148,7 @@ def resolve(role: str, preset: str, layers: list, agent: str | None = None,
     cur = {"agent": provider, "model": mdl, "effort": eff}
     src = {"agent": "preset", "model": "preset", "effort": "preset"}
     for source, doc in layers:
-        entry = ((doc or {}).get("presets", {}).get(preset, {})).get(role)
-        if entry:
+        for entry in _entries(doc, role, preset):
             _apply(cur, src, entry, source)
     over = [n for n, v in (("agent", agent), ("model", model), ("effort", effort))
             if v is not None]

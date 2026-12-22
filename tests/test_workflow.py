@@ -1392,6 +1392,120 @@ class RoleStartTests(RoutingBase):
             self.assertIn(want, out)
 
 
+class ConfiguredRoleTests(RoleStartTests):
+    """#57 addendum: review, switch and plain start default to the configured roles."""
+    ROLES = {"roles": {
+        "implementer": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "medium"},
+        "reviewer": {"provider": "claude", "model": "claude-opus-5-5", "effort": "high"}}}
+
+    def dry(self, *argv):
+        code, out = self.cli(*argv, "--dry-run")
+        return code, out
+
+    def opts(self, out):
+        line = [l for l in out.splitlines() if l.startswith("$ orca")][-1]
+        return {k: v for k, v in re.findall(r"--(agent|model|effort) (\S+)", line)}
+
+    def test_unconfigured_commands_are_unchanged(self):
+        want = {c: self.dry(*c) for c in (("review", "57", "codex"), ("switch", "57", "codex"),
+                                          ("start", "57", "codex", "x"),
+                                          ("start", "57", "claude", "x"))}
+        self.put(self.gfile, {"preset": "deep"})
+        for c, res in want.items():
+            self.assertEqual(self.dry(*c), res, c)
+            self.assertEqual(res[0], wf.OK)
+            self.assertNotIn("Role ", res[1])
+        self.assertEqual(self.opts(want[("start", "57", "claude", "x")][1])["model"], "opusplan")
+
+    def test_configured_roles_fill_missing_agent(self):
+        self.put(self.gfile, self.ROLES)
+        code, out = self.dry("review", "57")
+        self.assertEqual((code, self.opts(out)), (wf.OK, {
+            "agent": "claude", "model": "claude-opus-5-5", "effort": "high"}), out)
+        self.assertIn("Role reviewer (preset balanced, default): claude", out)
+        for argv in (("switch", "57"), ("start", "57")):
+            code, out = self.dry(*argv)
+            self.assertEqual((code, self.opts(out)), (wf.OK, {
+                "agent": "codex", "model": "gpt-6.2-sol", "effort": "medium"}), out)
+
+    def test_reverse_direction(self):
+        self.put(self.gfile, {"roles": {"implementer": {"provider": "claude", "model": "m1"},
+                                        "reviewer": {"provider": "codex", "model": "m2"}}})
+        self.assertEqual(self.opts(self.dry("review", "57")[1])["agent"], "codex")
+        self.assertEqual(self.opts(self.dry("switch", "57")[1])["agent"], "claude")
+
+    def test_cli_wins(self):
+        self.put(self.gfile, self.ROLES)
+        out = self.dry("review", "57", "codex")[1]
+        self.assertEqual(self.opts(out), {"agent": "codex"})
+        out = self.dry("review", "57", "claude", "--effort", "low")[1]
+        self.assertEqual(self.opts(out), {"agent": "claude", "model": "claude-opus-5-5",
+                                          "effort": "low"})
+        out = self.dry("start", "57", "claude", "x")[1]  # not the implementer's provider
+        self.assertEqual(self.opts(out)["model"], "opusplan")
+
+    def test_agent_after_an_option_still_parses(self):
+        for cmd in ("review", "switch"):
+            code, out = self.cli(cmd, "57", "--dry-run", "codex")
+            self.assertEqual((code, self.opts(out)["agent"]), (wf.OK, "codex"), out)
+
+    def test_project_layers_override_global(self):
+        self.put(self.gfile, self.ROLES)
+        self.put(self.pfile, {"roles": {"reviewer": {"model": "p-roles"}},
+                              "presets": {"balanced": {"reviewer": {"model": "p-preset"}}}})
+        self.assertEqual(self.opts(self.dry("review", "57")[1])["model"], "p-preset")
+        self.put(self.pfile, {"roles": {"reviewer": {"model": "p-roles"}}})
+        self.assertEqual(self.opts(self.dry("review", "57")[1])["model"], "p-roles")
+
+    def test_roles_survive_a_preset(self):
+        self.put(self.gfile, {**self.ROLES, "preset": "deep"})
+        self.assertEqual(self.opts(self.dry("switch", "57")[1])["agent"], "codex")
+
+    def test_missing_agent_and_nothing_configured(self):
+        for cmd in ("review", "switch"):
+            code, out = self.dry(cmd, "57")
+            self.assertEqual(code, wf.REFUSED)
+            self.assertIn("name the agent", out)
+        self.put(self.gfile, {"preset": "deep"})
+        self.assertEqual(self.dry("review", "57")[0], wf.REFUSED)
+        with self.assertRaises(SystemExit):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.dry("start", "57")
+
+    def test_invalid_config_refuses_before_launch(self):
+        for path in (self.gfile, self.pfile):
+            self.put(path, '{"roles": {"nope": {"model": "x"}}}')
+            for argv in (("review", "57", "codex"), ("switch", "57", "codex"),
+                         ("start", "57", "codex", "x"), ("start", "57")):
+                code, out = self.dry(*argv)
+                self.assertEqual(code, wf.REFUSED, argv)
+                self.assertIn(str(path), out)
+            if self.log.exists():  # only `worktree show` lookups, never a launch
+                self.assertNotIn("--prompt", self.log.read_text())
+            plan = self.tmp / "plan.json"
+            plan.write_text(json.dumps(wf_data(wf_task("a", role="reviewer"))))
+            self.assertEqual(self.cli("route", "fix")[0], wf.OK)
+            self.assertEqual(self.dry("start", "57", "--kind", "fix")[0], wf.OK)
+            self.assertEqual(self.cli("workflow", "plan", str(plan))[0], wf.OK)
+            path.unlink()
+
+    def test_supervised_review_passes_the_configured_model(self):
+        self.put(self.gfile, self.ROLES)
+        env = {**self.env, "ORCA_TERMINAL_HANDLE": "term_1"}
+        code, out = self.cli("review", "57", "--dry-run", env=env)
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("worker-start", out)
+        self.assertIn("--agent claude --model claude-opus-5-5 --effort high", out)
+
+    def test_route_reports_configured(self):
+        self.assertEqual(self.kv("--role", "reviewer")[1]["configured"], "no")
+        self.put(self.gfile, {"preset": "deep"})
+        self.assertEqual(self.kv("--role", "reviewer")[1]["configured"], "no")
+        self.put(self.gfile, self.ROLES)
+        self.assertEqual(self.kv("--role", "reviewer")[1]["configured"], "yes")
+        self.assertEqual(self.kv("--role", "planner")[1]["configured"], "no")
+
+
 class ProfilesTests(RoutingBase):
     def test_lists_presets_and_the_effective_table(self):
         code, out = self.cli("profiles")

@@ -46,6 +46,15 @@ class ValidateTests(unittest.TestCase):
         self.assertIs(wr.validate(doc, "f.json"), doc)
         wr.validate({}, "f.json")
 
+    def test_roles_block(self):
+        wr.validate({"roles": {"reviewer": {"provider": "claude", "effort": None}}}, "f.json")
+        self.bad({"roles": []}, "roles must be an object")
+        self.bad({"roles": {"nope": {"model": "x"}}}, "roles.nope: unknown role")
+        self.bad({"roles": {"reviewer": {}}}, "roles.reviewer must be a non-empty object")
+        self.bad({"roles": {"reviewer": {"foo": 1}}}, "unknown key")
+        self.bad({"roles": {"reviewer": {"provider": "x"}}}, "roles.reviewer.provider")
+        self.bad({"roles": {"reviewer": {"model": "a b"}}}, "roles.reviewer.model")
+
     def test_rules(self):
         self.bad([], "JSON object")
         self.bad({"x": 1}, "unknown key")
@@ -82,6 +91,32 @@ class ResolveTests(unittest.TestCase):
         self.assertEqual((r["effort"], r["sources"]["effort"], r["overridden"]), ("max", "flag", ["effort"]))
         r = wr.resolve("reviewer", "balanced", [("global", g)])
         self.assertEqual((r["effort"], r["sources"]["effort"]), ("low", "global"))
+
+    def test_roles_block_applies_to_every_preset_and_precedence(self):
+        g = {"roles": {"reviewer": {"provider": "claude", "model": "g-roles"}},
+             "presets": {"balanced": {"reviewer": {"model": "g-preset"}}}}
+        p = {"roles": {"reviewer": {"model": "p-roles"}}}
+        pp = {"roles": {"reviewer": {"model": "p-roles"}},
+              "presets": {"balanced": {"reviewer": {"model": "p-preset"}}}}
+        for preset in ("eco", "deep"):
+            self.assertEqual(wr.resolve("reviewer", preset, [("global", g)])["model"], "g-roles")
+        self.assertEqual(wr.resolve("reviewer", "balanced", [("global", g)])["model"], "g-preset")
+        self.assertEqual(wr.resolve("reviewer", "balanced", [("global", g), ("project", p)])
+                         ["model"], "p-roles")
+        self.assertEqual(wr.resolve("reviewer", "balanced", [("global", g), ("project", pp)])
+                         ["model"], "p-preset")
+        self.assertEqual(wr.resolve("reviewer", "balanced", [("global", g), ("project", pp)],
+                                    model="m")["model"], "m")
+
+    def test_configured_ignores_builtin_rows_and_other_presets(self):
+        self.assertFalse(wr.configured("reviewer", "balanced", []))
+        self.assertFalse(wr.configured("reviewer", "balanced", [("global", {"preset": "deep"})]))
+        eco = {"presets": {"eco": {"reviewer": {"effort": "low"}}}}
+        self.assertFalse(wr.configured("reviewer", "balanced", [("global", eco)]))
+        self.assertTrue(wr.configured("reviewer", "eco", [("global", eco)]))
+        roles = {"roles": {"reviewer": {"effort": "low"}}}
+        self.assertTrue(wr.configured("reviewer", "deep", [("project", roles)]))
+        self.assertFalse(wr.configured("planner", "deep", [("project", roles)]))
 
     def test_other_presets_layers_are_ignored(self):
         g = {"presets": {"eco": {"reviewer": {"effort": "low"}}}}
