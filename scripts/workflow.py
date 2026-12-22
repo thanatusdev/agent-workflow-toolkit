@@ -3527,6 +3527,13 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     planned = 0
     unsure: set = set()
     held: dict = {}  # worktree selector -> task whose launch result is unknown
+    stale: set = set()  # answered done though changed since launch: reruns on the next resume
+    spots: dict = {}
+
+    def spot(sel: str) -> str:  # the checkout a selector names: aliases (name:, id:) meet
+        if sel not in spots:
+            spots[sel] = str(_selector_repo(sel, env) or sel)
+        return spots[sel]
     sched = wfgraph.Scheduler(data, args.concurrency)
     tasks = {t["id"]: t for t in data["tasks"]}
     stopped = False
@@ -3543,7 +3550,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             lj = e.get("launch") or {}
             if tid not in (recover or {}) and lj.get("state") in ("launching", "unknown") \
                     and lj.get("selector") and e["status"] != "completed":
-                held[lj["selector"]] = tid
+                held[spot(lj["selector"])] = tid
                 sched.held.add(tid)
 
     def persist() -> None:  # the run state follows every scheduler change
@@ -3598,7 +3605,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                       + ": check `orca agent list`")
             if unsure_t:
                 if j.get("selector"):
-                    held[j["selector"]] = tid  # an agent may still be editing this checkout
+                    held[spot(j["selector"])] = tid  # an agent may still be editing this checkout
                 sched.held.add(tid)
             ok = _ask_completion(tid, ref, unsure_t, session)
             if ok is None:
@@ -3608,10 +3615,12 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             if ok and tid not in launches and j.get("inputs") and j["inputs"] != now_inputs:
                 print(f"{tid}: its definition changed after it was launched and it cannot be "
                       "routed any more; its work stands as launched, and the next resume refuses it")
+                stale.add(tid)
             elif ok and j.get("inputs") and j["inputs"] != now_inputs and tid not in changed:
                 # edited after the preflight: a rerun now was never checked against its siblings
                 print(f"{tid}: its definition or inputs changed after it was launched; "
                       "it will run again on the next resume")
+                stale.add(tid)
             elif ok and j.get("inputs") and j["inputs"] != now_inputs:
                 # the agent worked from an older definition: its work stands as that, but this
                 # task, as it is defined now, has not run
@@ -3632,14 +3641,16 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         if args.apply:  # a lowered concurrency limit applies to the next batch, not only the next task
             ctx = _budget_ctx(args, env, home, target)
             sched.cap = min(args.concurrency, ctx["eff"]["concurrency"])
-        batch = sched.ready({i for i in launches if selector[i] in held})
+        skip = {i for i in launches if held and spot(selector[i]) in held
+                or stale.intersection(tasks[i].get("depends_on", []))}  # never on stale work
+        batch = sched.ready(skip)
         if not batch:
             break
         sessions = {}
         isession = {}
         dry = []
         for tid in batch:
-            sched.start(tid)
+            sched.start(tid, skip)
             if store:
                 state["tasks"][tid].pop("launch", None)  # a new attempt never inherits the last one's
             persist()
@@ -3709,7 +3720,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                     print(f"{tid}: launch result unknown: {_visible(exc)}")
                     sessions[tid] = None
                     unsure.add(tid)
-                    held[selector[tid]] = tid  # an agent may still be editing this checkout
+                    held[spot(selector[tid])] = tid  # an agent may still be editing this checkout
                     sched.held.add(tid)
                 else:
                     print(f"{tid}: launch failed: {_visible(exc)}")
@@ -3730,11 +3741,17 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             # running: its worktree stays locked and its slot counted for the rest of the run
     sched.propagate_blocked()
     persist()
-    stuck = sorted(i for i in launches if sched.status[i] == "pending" and selector[i] in held)
+    stuck = sorted(i for i in launches if sched.status[i] == "pending" and held
+                   and spot(selector[i]) in held)
     if stuck:
         print("not launched (worktree held by an unknown launch: "
-              + ", ".join(sorted({_visible(f"{selector[i]} by {held[selector[i]]}") for i in stuck}))
+              + ", ".join(sorted({_visible(f"{selector[i]} by {held[spot(selector[i])]}") for i in stuck}))
               + "): " + ", ".join(stuck))
+    late = sorted(i for i in launches if sched.status[i] == "pending"
+                  and stale.intersection(tasks[i].get("depends_on", [])))
+    if late:
+        print("not launched (a dependency changed since its launch and runs again on the next "
+              "resume: " + ", ".join(sorted(stale)) + "): " + ", ".join(late))
     if not args.apply:
         print("Dry run: nothing launched. Add --apply to launch (worktrees must exist; "
               "see aw start).")

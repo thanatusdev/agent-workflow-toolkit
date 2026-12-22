@@ -2373,6 +2373,17 @@ def wf_data(*tasks, **kw):
     return d
 
 
+class SchedulerStartTests(unittest.TestCase):
+    def test_start_honours_the_skip_ready_used(self):
+        s = wf.wfgraph.Scheduler(wf_data(wf_task("21"), wf_task("h"), wf_task("z")), 2)
+        s.start("h")
+        s.held.add("h")
+        s.finish("h", False, retry=False)
+        self.assertEqual(s.ready({"21"}), ["z"])
+        s.start("z", {"21"})
+        self.assertEqual(s.status["z"], "running")
+
+
 class WorkflowValidateTests(Base):
     def errors(self, data, **kw):
         return wf.wfgraph.validate(data, **kw)
@@ -3390,6 +3401,86 @@ class ProviderAdapterTests(Base):
             wf_task("a", provider="codex", objective="edited", model="two words"))))
         code, out = self.resume(path, "done\n")
         self.assertIn("cannot be routed", out)
+
+    def test_f1_replayed_edited_producer_holds_its_consumer(self):
+        self.in_tmp()
+        data = lambda obj: wf_data(wf_task("a", provider="codex", objective=obj),
+                                   wf_task("b", ["a"], provider="codex"))
+        path = self.write(data("do a"))
+        self.run_apply(path, "")  # a launched, input ends
+        f = self.state_file()
+        doc = json.loads(f.read_text())
+        doc["tasks"]["a"]["launch"].update(state="unknown", operation_id="op-1")
+        f.write_text(json.dumps(doc))
+        Path(path).write_text(json.dumps(data("edited")))
+        code, out = self.resume(path, "done\ndone\n")
+        self.assertFalse(any("do b" in x or "Task b" in x for x in self.launches()), out)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.cli("workflow", "status", path)[0], 1)
+        code, out = self.resume(path, "done\ndone\n")  # next resume: a again, then b
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.launches()), 4, out)
+
+    def test_f2_late_doc_edit_holds_the_consumer(self):
+        self.in_tmp()
+        (self.tmp / "spec.md").write_text("one")
+        data = wf_data(wf_task("a", provider="codex", docs=["spec.md"]),
+                       wf_task("b", ["a"], provider="codex"))
+        path = self.write(data)
+        self.run_apply(path, "")
+        self.fake("orca", f'if [ "$2" = installed ]; then echo two > "{self.tmp}/spec.md"; '
+                          f'/bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'/bin/cat "{self.reply}"')
+        code, out = self.resume(path, "done\ndone\n")
+        self.assertEqual(len(self.launches()), 1, out)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.cli("workflow", "status", path)[0], 1)
+
+    def test_f2_unroutable_producer_holds_the_consumer(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex"),
+                                  wf_task("b", ["a"], provider="codex")))
+        self.run_apply(path, "")
+        Path(path).write_text(json.dumps(wf_data(
+            wf_task("a", provider="codex", objective="edited", model="two words"),
+            wf_task("b", ["a"], provider="codex"))))
+        code, out = self.resume(path, "done\ndone\n")
+        self.assertEqual(len(self.launches()), 1, out)
+        self.assertEqual(code, 1, out)
+
+    def test_f3_held_alias_does_not_crash_an_independent_start(self):
+        self.in_tmp()
+        show = ('[ "$2" = show ] && { d="$PWD/wt/$(printf %s "$4" | tr : _)"; mkdir -p "$d"; '
+                'printf \'{"result": {"worktree": {"path": "%s"}}}\' "$d"; exit 0; }')
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{show}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'case "$*" in *UNSURE*) printf "connection reset"; exit 3;; esac\n'
+                          f'/bin/cat "{self.reply}"')
+        path = self.write(wf_data(wf_task("issue-21", provider="codex", objective="UNSURE")))
+        self.run_apply(path, "", None, "--concurrency", "1")
+        Path(path).write_text(json.dumps(wf_data(
+            wf_task("issue-21", provider="codex", objective="UNSURE"),
+            wf_task("21", provider="codex"), wf_task("z", provider="codex"))))
+        code, out = self.resume(path, "failed\ndone\n", "--concurrency", "2")
+        self.assertNotIn("Traceback", out)
+        self.assertNotIn("not ready", out)
+        self.assertTrue(any("worktree name:issue-21" not in x for x in self.launches()[1:]), out)
+        self.assertIn("not launched", out)
+
+    def test_f4_unknown_launch_held_by_name_holds_its_id_alias(self):
+        self.in_tmp()
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'case "$*" in *UNSURE*) printf "connection reset"; exit 3;; esac\n'
+                          f'/bin/cat "{self.reply}"')
+        path = self.write(wf_data(wf_task("a", provider="codex", objective="UNSURE")))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        Path(path).write_text(json.dumps(wf_data(
+            wf_task("a", provider="codex", objective="UNSURE"), wf_task("b", provider="codex"))))
+        code, out = self.resume(path, "failed\ndone\n", "--concurrency", "2", "--worktree", "id:w1")
+        self.assertEqual(len(self.launches()), 1, out)  # b shares a's checkout: not launched
+        self.assertIn("not launched", out)
 
     def test_resume_needs_a_stored_run_and_apply(self):
         path = self.write(wf_data(wf_task("a", provider="codex")))
