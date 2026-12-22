@@ -3751,14 +3751,14 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     # only tasks that will launch are routed: a finished task's fields are never used
     by_id = {t["id"]: t for t in data["tasks"]}
     # a resumed run's producers stay where they ran, whatever --worktree says now
-    where = {i: (e.get("launch") or {}).get("selector")
+    producers = {i: (e.get("launch") or {}).get("selector")
              for i, e in ((resumed or {}).get("tasks") or {}).items()}
-    launches = {t["id"]: _task_launch(t, args.worktree, ctx, by_id=by_id, where=where)
+    launches = {t["id"]: _task_launch(t, args.worktree, ctx, by_id=by_id, where=producers)
                 for t in data["tasks"] if t["id"] in launchable}
     for t in data["tasks"]:  # a recovered task may be retried; if it cannot be routed any more
         if t["id"] in (recover or {}):  # (its provider was removed) it is still settled, not retried
             try:
-                launches[t["id"]] = _task_launch(t, args.worktree, ctx, quiet=True, by_id=by_id, where=where)
+                launches[t["id"]] = _task_launch(t, args.worktree, ctx, quiet=True, by_id=by_id, where=producers)
             except Refused:
                 pass
     selector = {i: launches[i]["cmd"][launches[i]["cmd"].index("--worktree") + 1] for i in launches}
@@ -4090,7 +4090,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                     persist()
                     print(f"note: {tid} waits: concurrency is now {ctx['eff']['concurrency']}")
                     continue
-                fresh = _task_launch(tasks[tid], args.worktree, ctx, quiet=True, by_id=tasks, where=where)
+                fresh = _task_launch(tasks[tid], args.worktree, ctx, quiet=True, by_id=tasks, where=producers)
                 if fresh["agent"] != ln["agent"]:
                     inst = _orca_installed(env, selector[tid])
                     if inst is not None and fresh["agent"] not in inst:
