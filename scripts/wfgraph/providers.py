@@ -26,7 +26,8 @@ PROVIDERS = {
     "antigravity": ("agy", "antigravity"),
     "gemini": ("gemini", "gemini"),
 }
-# Capabilities that only work through Orca: without it they become manual.
+# Capabilities that go through Orca: they follow Orca's agent list, and without Orca they become
+# manual. The others follow the CLI on this machine's PATH (`cancel` takes either).
 ORCA_BOUND = ("launch", "model", "effort")
 
 _LAUNCH = ("supported", "orca agent launch (not probed); a terminal launch returns a handle "
@@ -109,7 +110,9 @@ ORCA_TABLE = {
                               "lost launch)"),
     "subagents": ("supported", "orca orchestration worker-start (review inside an Orca session)"),
     "hooks": ("manual", "orca agent hooks status|on|off"),
-    "permissions": ("unavailable", "no agent permission command"),
+    "permissions": ("manual", "orca orchestration deny answers a worker's permission prompt, and "
+                              "approve does where the user lets coordinators approve; the "
+                              "toolkit calls neither"),
 }
 
 
@@ -122,26 +125,36 @@ MODEL_PROVIDERS = _supporting("model")
 EFFORT_PROVIDERS = _supporting("effort")
 
 
-def describe(provider: str, cli_found: bool, orca_found: bool) -> dict[str, dict[str, str]]:
-    """Capability -> {level, note} for one provider on this host. A missing CLI makes everything
-    unavailable; a missing orca makes what goes through it manual (the command is printed, not
-    run)."""
+def describe(provider: str, cli_found: bool,
+             orca_listed: bool | None) -> dict[str, dict[str, str]]:
+    """Capability -> {level, note} for one provider on this host. `cli_found` (the CLI is on the
+    local PATH) and `orca_listed` (Orca lists the agent; None: Orca's list cannot be had) are
+    separate states, since Orca may list a custom or remote agent, or leave out a disabled one.
+    ORCA_BOUND follows Orca's list, and is manual for a local CLI when there is no list."""
     if provider not in PROVIDERS:
         raise ValueError(f"unknown provider {provider!r}")
+    exe = PROVIDERS[provider][0]
     out = {}
     for cap in CAPABILITIES:
         level, note = TABLE[provider][cap]
-        if not cli_found:
-            level, note = "unavailable", f"{PROVIDERS[provider][0]} is not available"
-        elif not orca_found and cap in ORCA_BOUND and level == "supported":
-            level, note = "manual", "Orca is not usable: run the printed command yourself"
+        if cap == "cancel" and orca_listed:
+            pass
+        elif cap in ORCA_BOUND and orca_listed is not None:
+            if not orca_listed:
+                level, note = "unavailable", "Orca does not list this agent"
+        elif not cli_found:
+            level, note = "unavailable", f"{exe} is not on PATH"
+        elif cap == "cancel":
+            note = f"interrupt or close the terminal `{exe}` runs in; the toolkit stops no agent"
+        elif cap in ORCA_BOUND and level == "supported":
+            level, note = "manual", f"Orca is not usable: start `{exe}` yourself and choose there"
         out[cap] = {"level": level, "note": note}
     return out
 
 
-def capabilities(provider: str, cli_found: bool, orca_found: bool) -> dict[str, str]:
+def capabilities(provider: str, cli_found: bool, orca_listed: bool | None) -> dict[str, str]:
     """`describe`, levels only."""
-    return {c: v["level"] for c, v in describe(provider, cli_found, orca_found).items()}
+    return {c: v["level"] for c, v in describe(provider, cli_found, orca_listed).items()}
 
 
 def describe_orca(found: bool, readable: bool) -> dict[str, dict[str, str]]:
@@ -153,7 +166,7 @@ def describe_orca(found: bool, readable: bool) -> dict[str, dict[str, str]]:
         if not found:
             level, note = "unavailable", "orca is not on PATH"
         elif not readable and level == "supported":
-            level, note = "manual", "`orca agent installed` failed: run the command yourself"
+            level, note = "manual", f"`orca agent installed` failed: by hand, {note}"
         out[cap] = {"level": level, "note": note}
     return out
 

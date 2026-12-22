@@ -3236,18 +3236,15 @@ def _doctor_report(env: dict) -> dict:
     `orca agent installed` only; a missing CLI or Orca is part of the report, never an error."""
     P = wfgraph.providers
     host = _host_state(env)
-    listed = _orca_installed(env)  # authoritative when readable: custom commands, disabled agents
+    listed = _orca_installed(env)  # knows custom commands, disabled agents and remote hosts
     usable = bool(host["orca"]) and listed is not None
     providers = {}
     for prov, (exe, orca_id) in P.PROVIDERS.items():
         path = host["cli"][prov]
-        if listed is not None:
-            ok, detail = orca_id in listed, (f"orca lists {orca_id}" if orca_id in listed
-                                             else "orca does not list it")
-        else:
-            ok, detail = bool(path), str(path) if path else f"{exe} not on PATH"
-        providers[prov] = {"available": ok, "detail": detail, "executable": exe, "path": path,
-                           "orca_agent": orca_id, "capabilities": P.describe(prov, ok, usable)}
+        in_orca = orca_id in listed if usable else None
+        providers[prov] = {"installed": bool(path), "orca_listed": in_orca, "executable": exe,
+                           "path": path, "orca_agent": orca_id,
+                           "capabilities": P.describe(prov, bool(path), in_orca)}
     return {"schema": "agent-workflow/doctor", "version": DOCTOR_SCHEMA_VERSION,
             "orca": {"path": host["orca"], "agent_list_readable": listed is not None,
                      "capabilities": P.describe_orca(bool(host["orca"]), usable)},
@@ -3270,8 +3267,10 @@ def cmd_doctor(args, env: dict, home: Path) -> int:
         print("orca: `orca agent installed` failed, so launching is reported as manual")
     table(orca["capabilities"])
     for prov, info in report["providers"].items():
-        state = "available" if info["available"] else "unavailable"
-        print(_visible(f"{prov}: {state} ({info['detail']})"))
+        local = info["path"] or f"{info['executable']} not on PATH"
+        listed = {True: "orca lists it", False: "orca does not list it",
+                  None: "no orca agent list"}[info["orca_listed"]]
+        print(_visible(f"{prov}: {local}; {listed}"))
         table(info["capabilities"])
     return OK  # a missing CLI is a report, not a failure
 
