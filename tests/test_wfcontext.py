@@ -144,10 +144,6 @@ class HysteresisTests(unittest.TestCase):
                          1234)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class BaselineTests(unittest.TestCase):
     def test_rules(self):
         both = {"branch": "main", "head": "A"}
@@ -164,3 +160,6 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(b({"branch": "main", "head": None}, "main", "B", False, None), ("main", "B"))
         self.assertEqual(b({"branch": "main", "head": None}, "o", "B", True, None), ("main", None))
 
+
+if __name__ == "__main__":
+    unittest.main()
