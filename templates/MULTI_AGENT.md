@@ -7,7 +7,7 @@ This is a manual policy. Nothing here is automated or required. One agent finish
 |---|---|---|
 | Narrow and routine (rename, small fix, docs, config tweak with tests) | light model or low effort, used where the results are good enough | one agent |
 | Ordinary feature or bug work | medium-capability model | one agent; a reviewer if the risk is medium |
-| Ambiguous architecture, security, concurrency, data migration | high effort | planner then implementer, plus an independent reviewer |
+| Ambiguous architecture, security, concurrency, data migration | strongest model to plan, medium to implement | planner then implementer in separate sessions (Claude: `opus`, then `sonnet`), plus an independent reviewer |
 
 - Escalate the effort or the model after a failed approach or a newly found material risk. Don't escalate by default.
 - Starting preferences, which are advisory: Antigravity (Gemini models) for discovery and content; Claude for complex implementation; Codex for focused implementation and review. Any provider can take over, depending on the task and on availability.
