@@ -3408,6 +3408,28 @@ class ProviderAdapterTests(Base):
         doc = json.loads(self.state_file().read_text())
         self.assertIsNotNone(doc["tasks"]["a"]["outputs"]["out.txt"])  # read in wa, not wb
 
+    @mock.patch.object(wf, "_verify_done", lambda *a, **k: {"ok": True, "checks": []})  # no real commits
+    def test_resume_with_another_worktree_names_the_producer_checkout(self):
+        self.in_tmp()
+        a, b = self.tmp / "wa", self.tmp / "wb"
+        for d in (a, b):
+            subprocess.run(["git", "init", "-q", str(d)], check=True)
+        (a / "out.txt").write_text("x")
+        show = ('[ "$2" = show ] && { case "$*" in */wa|*name:wa*) d="%s";; *) d="%s";; esac; '
+                'printf \'{"result": {"worktree": {"path": "%%s"}}}\' "$d"; exit 0; }') % (a, b)
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{show}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'/bin/cat "{self.reply}"')
+        path = self.write(wf_data(wf_task("a", provider="codex", outputs=["out.txt"]),
+                                  wf_task("b", ["a"], provider="codex")))
+        self.run_apply(path, "", None, "--worktree", "name:wa")
+        code, out = self.resume(path, "done\ndone\n", "--worktree", "name:wb")
+        self.assertEqual(code, 0, out)
+        launch_b = [l for l in self.log.read_text().split("LAUNCH ") if "Workflow task b" in l]
+        self.assertEqual(len(launch_b), 1)
+        self.assertIn("--worktree name:wb", launch_b[0])
+        self.assertIn(f"a (out.txt; in path:{a.resolve()})", launch_b[0])
+
     def two_checkouts(self):
         a, b = self.tmp / "wa", self.tmp / "wb"
         for d in (a, b):
