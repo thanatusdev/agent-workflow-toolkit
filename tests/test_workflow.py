@@ -3408,6 +3408,28 @@ class ProviderAdapterTests(Base):
         doc = json.loads(self.state_file().read_text())
         self.assertIsNotNone(doc["tasks"]["a"]["outputs"]["out.txt"])  # read in wa, not wb
 
+    @mock.patch.object(wf, "_verify_done", lambda *a, **k: {"ok": True, "checks": []})  # no real commits
+    def test_resume_with_another_worktree_names_the_producer_checkout(self):
+        self.in_tmp()
+        a, b = self.tmp / "wa", self.tmp / "wb"
+        for d in (a, b):
+            subprocess.run(["git", "init", "-q", str(d)], check=True)
+        (a / "out.txt").write_text("x")
+        show = ('[ "$2" = show ] && { case "$*" in */wa|*name:wa*) d="%s";; *) d="%s";; esac; '
+                'printf \'{"result": {"worktree": {"path": "%%s"}}}\' "$d"; exit 0; }') % (a, b)
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{show}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'/bin/cat "{self.reply}"')
+        path = self.write(wf_data(wf_task("a", provider="codex", outputs=["out.txt"]),
+                                  wf_task("b", ["a"], provider="codex")))
+        self.run_apply(path, "", None, "--worktree", "name:wa")
+        code, out = self.resume(path, "done\ndone\n", "--worktree", "name:wb")
+        self.assertEqual(code, 0, out)
+        launch_b = [l for l in self.log.read_text().split("LAUNCH ") if "Workflow task b" in l]
+        self.assertEqual(len(launch_b), 1)
+        self.assertIn("--worktree name:wb", launch_b[0])
+        self.assertIn(f"a (out.txt; in path:{a.resolve()})", launch_b[0])
+
     def two_checkouts(self):
         a, b = self.tmp / "wa", self.tmp / "wb"
         for d in (a, b):
@@ -3983,6 +4005,35 @@ class ProviderAdapterTests(Base):
     def test_prompt_keeps_validation_argument_boundaries(self):
         t = wf_task("a", validation=[["python3", "scripts/check files.py", "a b"]])
         self.assertIn("python3 'scripts/check files.py' 'a b'", wf._task_prompt(t))
+
+    def test_prompt_holds_only_the_task_and_its_dependencies_outputs(self):
+        a = wf_task("a", files=["a.py"], outputs=["a.out"], objective="SECRET-A-OBJECTIVE",
+                    acceptance=["SECRET-A-ACCEPT"])
+        x = wf_task("x", outputs=["x.out"], objective="SECRET-X-OBJECTIVE")  # not a dependency
+        b = wf_task("b", ["a"], files=["b.py"], docs=["d.md"], objective="do b",
+                    acceptance=["works"], validation=[["python3", "t.py"]], provider="codex")
+        c = wf_task("c", ["b"], outputs=["c.out"])
+        by_id = {t["id"]: t for t in (a, x, b, c)}
+        prompt = wf._task_prompt(b, by_id)
+        self.assertEqual(prompt.splitlines(), [
+            "Workflow task b: do b", "Files you own: b.py", "Read first: d.md",
+            "Acceptance: works", "Validation: python3 t.py",
+            "Outputs of your dependencies: a (a.out; in worktree name:" + wf.worktree_name("a") + ")",
+            "Follow AGENTS.md. Don't push or merge. Say clearly when you are done."])
+        for leak in ("SECRET", "x.out", "c.out", "a.py", "do c", "do x"):
+            self.assertNotIn(leak, prompt)
+        # a task without dependencies or a graph lists no dependency line
+        self.assertNotIn("dependencies", wf._task_prompt(a, by_id))
+        self.assertNotIn("dependencies", wf._task_prompt(b))
+        # one shared checkout: the dependency's outputs are right here, no worktree named
+        self.assertIn("a (a.out)", wf._task_prompt(b, by_id, "path:/shared"))
+
+    def test_launch_command_carries_the_selective_prompt(self):
+        a = wf_task("a", outputs=["a.out"])
+        b = wf_task("b", ["a"], provider="codex")
+        launch = wf._task_launch(b, None, by_id={"a": a, "b": b})
+        self.assertIn(wf._task_prompt(b, {"a": a, "b": b}), launch["cmd"])
+        self.assertIn("a (a.out; in worktree", launch["cmd"][launch["cmd"].index("--prompt") + 1])
 
     def test_plan_counts_only_launches_it_prints(self):
         out = self.cli("workflow", "plan", self.write(wf_data(wf_task("a", status="done"))))[1]

@@ -3157,7 +3157,12 @@ ROLE_KINDS = {"planner": "plan", "implementer": "feature", "reviewer": "review",
 LAUNCH_TIMEOUT_SECONDS = 120
 
 
-def _task_prompt(t: dict) -> str:
+def _task_prompt(t: dict, by_id: dict | None = None, worktree: str | None = None,
+                 where: dict | None = None) -> str:
+    """A worker sees only its own task, the AGENTS.md pointer and the output paths of its direct
+    dependencies, each with the checkout that holds them (its own worktree unless one shared
+    `worktree` is given; `where` maps a task to the checkout a resumed run already journaled
+    for it, which wins over today's mapping). Never other tasks, run state or other outputs (a test pins this)."""
     lines = [f"Workflow task {t['id']}: {t['objective']}"]
     for label, key in (("Files you own", "files"), ("Read first", "docs"),
                        ("Write", "outputs"), ("Acceptance", "acceptance")):
@@ -3166,12 +3171,22 @@ def _task_prompt(t: dict) -> str:
     if t.get("validation"):
         lines.append("Validation: " + "; ".join(" ".join(shlex.quote(x) for x in a)
                                                     for a in t["validation"]))
+    def place(d: str) -> str:
+        if where and where.get(d):
+            return f"; in {where[d]}"
+        return "" if worktree else f"; in worktree name:{worktree_name(d)}"
+    given = [f"{d} ({', '.join(by_id[d]['outputs'])}" + place(d) + ")"
+             for d in t.get("depends_on", [])
+             if by_id and d in by_id and by_id[d].get("outputs")]
+    if given:
+        lines.append("Outputs of your dependencies: " + "; ".join(given))
     lines.append("Follow AGENTS.md. Don't push or merge. Say clearly when you are done.")
     return "\n".join(lines)
 
 
 def _task_launch(t: dict, worktree: str | None, ctx: dict | None = None,
-                 quiet: bool = False) -> dict:
+                 quiet: bool = False, by_id: dict | None = None,
+                 where: dict | None = None) -> dict:
     """What to launch for one task: the route for its role, with the task's own choices over it.
     Effort reaches orca only where the route says it does; otherwise it is dropped and noted."""
     kind = ROLE_KINDS.get(t.get("role"), "feature")
@@ -3192,7 +3207,7 @@ def _task_launch(t: dict, worktree: str | None, ctx: dict | None = None,
         effort = None
         if r["effort"]:
             notes.append("effort " + status.replace("not passed, ", "not passed: "))
-    cmd = _launch_cmd(selector, r["agent"], r["model"], effort, _task_prompt(t), json_out=True)
+    cmd = _launch_cmd(selector, r["agent"], r["model"], effort, _task_prompt(t, by_id, worktree, where), json_out=True)
     return {"id": t["id"], "agent": r["agent"], "cmd": cmd, "notes": notes,
             "role": TASK_BUDGET_ROLES.get(t.get("role"), "implementer")}
 
@@ -3734,12 +3749,16 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     probe.propagate_blocked()  # tasks behind an already-failed dependency never launch
     launchable = {i for i, st in probe.status.items() if st == "pending"}
     # only tasks that will launch are routed: a finished task's fields are never used
-    launches = {t["id"]: _task_launch(t, args.worktree, ctx) for t in data["tasks"]
-                if t["id"] in launchable}
+    by_id = {t["id"]: t for t in data["tasks"]}
+    # a resumed run's producers stay where they ran, whatever --worktree says now
+    producers = {i: (e.get("launch") or {}).get("selector")
+             for i, e in ((resumed or {}).get("tasks") or {}).items()}
+    launches = {t["id"]: _task_launch(t, args.worktree, ctx, by_id=by_id, where=producers)
+                for t in data["tasks"] if t["id"] in launchable}
     for t in data["tasks"]:  # a recovered task may be retried; if it cannot be routed any more
         if t["id"] in (recover or {}):  # (its provider was removed) it is still settled, not retried
             try:
-                launches[t["id"]] = _task_launch(t, args.worktree, ctx, quiet=True)
+                launches[t["id"]] = _task_launch(t, args.worktree, ctx, quiet=True, by_id=by_id, where=producers)
             except Refused:
                 pass
     selector = {i: launches[i]["cmd"][launches[i]["cmd"].index("--worktree") + 1] for i in launches}
@@ -4071,7 +4090,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                     persist()
                     print(f"note: {tid} waits: concurrency is now {ctx['eff']['concurrency']}")
                     continue
-                fresh = _task_launch(tasks[tid], args.worktree, ctx, quiet=True)
+                fresh = _task_launch(tasks[tid], args.worktree, ctx, quiet=True, by_id=tasks, where=producers)
                 if fresh["agent"] != ln["agent"]:
                     inst = _orca_installed(env, selector[tid])
                     if inst is not None and fresh["agent"] not in inst:
