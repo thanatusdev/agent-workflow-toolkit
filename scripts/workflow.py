@@ -36,6 +36,7 @@ sys.dont_write_bytecode = True  # importing the package must not write __pycache
 try:
     import wfbudget  # noqa: E402
     import wfcontext  # noqa: E402
+    import wfowner  # noqa: E402
     import wfreport  # noqa: E402
     import wfspill  # noqa: E402
     import wfgraph  # noqa: E402
@@ -3391,6 +3392,173 @@ def wait_for_ci(env: dict, ref: str, timeout: float, required: list[str] | None 
             raise Refused(f"CI had not finished after {int(timeout // 60)} minutes; "
                           "rerun aw review --after-ci")
         time.sleep(max(0, min(CI_POLL_SECONDS, timeout - elapsed)))
+
+
+# --------------------------------------------------------------------------- ownership
+# One record per task under <state dir>/owners/ (scripts/wfowner.py). Runtime state like the
+# budget ledger: no backup and no restore, since restoring could revive a stale lease. Every
+# read-modify-write holds the registry lock; it is never held across the orca call.
+OWNER_MAX = 64 * 1024
+HANDOFF_MAX = 64 * 1024
+FINGERPRINT_CAP = 256 * 1024 * 1024
+GIT_STAMP_TIMEOUT = 30
+
+
+def _owners_dir(home: Path, env: dict) -> Path:
+    return state_dir(home, env) / "owners"
+
+
+def _owner_file(home: Path, env: dict, scope: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_.@-]", "_", scope).lstrip(".") or "task"
+    return _owners_dir(home, env) / f"{safe}.json"
+
+
+def _owner_unreadable(path, reason) -> Refused:
+    return Refused(f"ownership record {_visible(path)} is unreadable ({_visible(reason)}), so aw "
+                   "cannot tell who is writing. Inspect it; remove it only if no agent is "
+                   "writing in that task's worktree.")
+
+
+def _read_owner(path: Path) -> dict | None:
+    """The validated record, None when there is none; anything else is refused (R8)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _owner_unreadable(path, exc.strerror or "cannot open") from None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > OWNER_MAX:
+                raise _owner_unreadable(path, "not a regular file of at most 64 KiB")
+            data = fh.read(OWNER_MAX + 1)
+    except OSError as exc:
+        raise _owner_unreadable(path, exc.strerror or "cannot read") from None
+    try:
+        return wfowner.check(wfgraph.providers.load_json(data.decode("utf-8")))
+    except (ValueError, UnicodeDecodeError) as exc:  # Invalid is a ValueError
+        raise _owner_unreadable(path, str(exc)[:200]) from None
+
+
+def _write_owner(path: Path, doc: dict) -> None:
+    """Validate, then write: the tool never writes what its own reader rejects."""
+    try:
+        wfowner.check(doc)
+        data = (json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode()
+    except ValueError as exc:
+        raise Refused(f"internal: refusing to write an invalid ownership record ({exc})")
+    if len(data) > OWNER_MAX:
+        raise Refused("internal: ownership record is too large to write")
+    _ensure_owners_dir(path.parent)
+    atomic_write(path, data, 0o600)
+
+
+def _ensure_owners_dir(d: Path) -> None:
+    if d.is_symlink():
+        raise Refused(f"{_visible(d)} is a symlink; remove it")
+    d.parent.mkdir(parents=True, exist_ok=True)
+    d.mkdir(mode=0o700, exist_ok=True)
+    if not d.is_dir():
+        raise Refused(f"{_visible(d)} is not a directory")
+
+
+@contextlib.contextmanager
+def _owner_lock(home: Path, env: dict):
+    d = _owners_dir(home, env)
+    _ensure_owners_dir(d)
+    with _locked(d / "registry"):
+        yield
+
+
+def _unlink_owner(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _worktree_identity(path) -> tuple[str, str]:
+    """(top, key) of the checkout containing `path`: top is git's toplevel, key the device and
+    inode of top, so symlinks, subdirectories and case variants of one checkout meet. Nested
+    repos and submodules have their own toplevel, so they are separate. Device numbers can
+    change when a volume is remounted."""
+    top = _git_text(Path(path), "rev-parse", "--show-toplevel")
+    if not top:
+        raise Refused(f"cannot read the worktree state of {_visible(path)} (not a git "
+                      "checkout); nothing was recorded or launched.")
+    try:
+        st = os.stat(top)
+    except OSError as exc:
+        raise Refused(f"cannot read the worktree state of {_visible(top)} ({exc.strerror}); "
+                      "nothing was recorded or launched.") from None
+    return top, f"{st.st_dev}:{st.st_ino}"
+
+
+def _stamp_git(top: str, *argv: str) -> bytes:
+    def fail(why):
+        return Refused(f"cannot read the worktree state of {_visible(top)} ({why}); nothing was "
+                       "recorded or launched.")
+    try:
+        r = subprocess.run(["git", "-C", top, "--no-optional-locks", *argv], capture_output=True,
+                           timeout=GIT_STAMP_TIMEOUT, env={**os.environ, **GIT_LOCAL_ENV})
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise fail(type(exc).__name__) from None
+    if r.returncode != 0:
+        raise fail(f"git {argv[0]} exited {r.returncode}")
+    if len(r.stdout) > FINGERPRINT_CAP:
+        raise fail("too much uncommitted content to fingerprint")
+    return r.stdout
+
+
+def _worktree_stamp(top: str, exclude: str | None = None) -> dict:
+    """Branch, HEAD and an uncommitted-changes fingerprint, from read-only git calls (no index
+    lock). `exclude` is a path (relative to top) left out, so writing the handoff file does not
+    change the state it describes. Any failure refuses (fail closed)."""
+    spec = ["--", ".", *([f":(exclude,literal){exclude}"] if exclude else [])]
+    branch = _bounded(_stamp_git(top, "branch", "--show-current").decode("utf-8", "replace").strip())
+    head = _stamp_git(top, "rev-parse", "--verify", "-q", "HEAD").decode("ascii", "replace").strip()
+    if not re.fullmatch(HEAD_PATTERN, head):
+        raise Refused(f"cannot read the worktree state of {_visible(top)} (no commit yet); "
+                      "nothing was recorded or launched.")
+    status = _stamp_git(top, "status", "--porcelain=v1", "-z", "--untracked-files=all", *spec)
+    if not status:
+        return {"branch": branch, "head": head, "dirty": False, "fingerprint": None}
+    h = hashlib.sha256(status)
+    h.update(b"\0diff\0")
+    h.update(_stamp_git(top, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color",
+                        "HEAD", *spec))
+    seen, entries = 0, status.split(b"\0")
+    i = 0
+    while i < len(entries):
+        e = entries[i]
+        i += 1
+        if len(e) < 4:
+            continue
+        if e[0:1] in b"RC" or e[1:2] in b"RC":
+            i += 1  # the rename's original path
+        if e[:2] != b"??":
+            continue
+        rel = e[3:]
+        h.update(b"\0untracked\0" + rel + b"\0")
+        p = os.path.join(top.encode("utf-8", "surrogateescape"), rel)
+        try:
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                h.update(os.readlink(p))
+            elif stat.S_ISREG(st.st_mode):
+                seen += st.st_size
+                if seen > FINGERPRINT_CAP:
+                    raise Refused(f"cannot read the worktree state of {_visible(top)} (too much "
+                                  "untracked content to fingerprint); nothing was recorded or "
+                                  "launched.")
+                with open(p, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(chunk)
+        except OSError as exc:
+            raise Refused(f"cannot read the worktree state of {_visible(top)} "
+                          f"({exc.strerror}); nothing was recorded or launched.") from None
+    return {"branch": branch, "head": head, "dirty": True, "fingerprint": h.hexdigest()[:16]}
 
 
 # --------------------------------------------------------------------------- bounded review
