@@ -431,12 +431,29 @@ def _existing_ancestor(path: Path) -> Path:
     return path
 
 
+def _physical(path: Path, what: str = "target") -> Path:
+    """The one identity of a path: its parent resolved through symlinks, then its own name. A
+    `..` that follows a component not yet created cannot be resolved, so it is refused."""
+    path = Path(path)
+    if path.name in ("", ".", ".."):
+        raise Refused(f"cannot determine the {what} {path}; nothing was changed")
+    anc = _existing_ancestor(path.parent)
+    rest = path.parent.parts[len(anc.parts):] if path.parent.parts[:len(anc.parts)] == anc.parts \
+        else None
+    if rest is None or ".." in rest:
+        raise Refused(f"cannot determine the {what} {path}; nothing was changed")
+    return Path(os.path.realpath(anc), *rest, path.name)
+
+
 def write_with_backup(changes: list[dict], home: Path, env: dict, command: str) -> Path:
     """changes: {name, path, old (bytes|None), new (bytes|None = delete), mode, prune?}.
 
     Missing parent directories of new files are created (and removed again on rollback).
     `prune` names a directory to remove after a delete if that left it empty.
     """
+    changes = [{**c, "path": _physical(c["path"]),
+                **({"prune": _physical(c["prune"], "prune path")} if c.get("prune") else {})}
+               for c in changes]  # one physical identity for the write, manifest and prune
     for c in changes:
         if not os.access(_existing_ancestor(c["path"].parent), os.W_OK) or (
                 c["path"].exists() and not os.access(c["path"], os.W_OK)):
@@ -448,11 +465,11 @@ def write_with_backup(changes: list[dict], home: Path, env: dict, command: str) 
         if c["old"] is not None:
             backup = f"{c['name']}-{c['path'].name}"
             (bdir / backup).write_bytes(c["old"])
-        entry = {"target": c["name"], "path": os.path.abspath(c["path"]), "existed": c["old"] is not None,
+        entry = {"target": c["name"], "path": str(c["path"]), "existed": c["old"] is not None,
                  "backup": backup, "mode": c["mode"], "sha256_before": sha256_bytes(c["old"]),
                  "sha256_after": sha256_bytes(c["new"])}
         if c.get("prune"):
-            entry["prune"] = os.path.abspath(c["prune"])
+            entry["prune"] = str(c["prune"])
         entries.append(entry)
     manifest = {"toolkit_version": TOOLKIT_VERSION, "command": command,
                 "created_at": dt.datetime.now(dt.timezone.utc).isoformat(), "entries": entries}
@@ -1795,6 +1812,8 @@ def _read_routing_config(path: Path) -> dict | None:
             raise Refused(f"{path}: larger than {ROUTING_MAX_BYTES} bytes")
         doc = wfgraph.providers.load_json(raw.decode("utf-8"))
     except FileNotFoundError:
+        if os.path.islink(path):  # a link to nothing is a broken setting, not an absent file
+            raise Refused(f"{path}: a symlink to a missing file") from None
         return None
     except (OSError, ValueError) as exc:  # bad UTF-8, bad JSON, duplicate keys, too deep
         raise Refused(f"{path}: cannot read as JSON: {exc}") from None
@@ -1851,8 +1870,7 @@ def _role_defaults(args, role: str, top: Path | None, home: Path, env: dict) -> 
     status = effort_status(r)
     args.agent = r["agent"]
     args.model = args.model or r["model"]
-    if not args.effort and status == "passed":
-        args.effort = r["effort"]
+    args.effort = r["effort"] if status == "passed" else None  # advisory effort is dropped
     return (f"Role {role} (preset {r['preset']}, {r['preset_source']}): {r['agent']}, "
             f"model {r['model'] or 'default'}, effort {r['effort'] or 'default'} ({status}); "
             f"overridden: {', '.join(r['overridden']) or 'none'}")
@@ -1940,12 +1958,13 @@ def cmd_profiles(args, env: dict, home: Path) -> int:
         print("config: " + (_visible(", ".join(str(f) for f in found)) if found else "none"))
         shown = args.preset or active
         print(f"showing: {shown}")
-        print(f"{'role':<14} {'agent':<12} {'model':<19} {'effort':<7} from")
+        print(f"{'role':<14} {'agent':<12} {'model':<19} {'effort':<7} {'from':<8} configured")
         for role in wfroles.ROLES:
             r = wfroles.resolve(role, shown, layers)
             origin = sorted(set(r["sources"].values()), key=("preset", "global", "project").index)[-1]
             print(f"{role:<14} {r['agent']:<12} {r['model'] or 'default':<19} "
-                  f"{r['effort'] or 'default':<7} {origin}")
+                  f"{r['effort'] or 'default':<7} {origin:<8} "
+                  f"{'yes' if wfroles.configured(role, shown, layers) else 'no'}")
         return OK
     if args.preset:
         raise Refused("--preset shows a preset; --use selects one")
@@ -2679,7 +2698,8 @@ def cmd_start(args, env: dict, home: Path) -> int:
                       f"overridden: {', '.join(r['overridden']) or 'none'}")
     else:
         route_line = _role_defaults(args, "implementer", top, home, env)
-        args.model = args.model or START_MODELS.get(args.agent)
+        if route_line is None:  # the legacy default only when no configured role applies
+            args.model = args.model or START_MODELS.get(args.agent)
     dropped = _degrade(args)
     cmd = ["orca", "worktree", "create", "--repo", f"path:{repo}", "--name", name,
            "--branch", branch]
@@ -3192,7 +3212,9 @@ def cmd_review(args, env: dict, home: Path) -> int:
     gated = bool(_task_has_review_state(args, home, env) or args.base or args.check)
     ctx = _budget_ctx(args, env, home, None if gated else _selector_repo(
         args.worktree or f"name:{worktree_name(args.task_id)}", env, strict=not args.dry_run))
-    tl = git_toplevel(Path(ctx["target"])) if ctx.get("target") else None
+    # a supervised review runs in the current checkout, so its project layer is that one
+    supervised = not args.worktree and any(env.get(v) for v in ORCA_SESSION_ENVS)
+    tl = git_toplevel(Path(ctx["target"])) if ctx.get("target") and not supervised else None
     args.role_line = _role_defaults(args, "reviewer", Path(tl) if tl else _cwd_top(), home, env)
     _need_agent(args, "review")
     _budget_header(ctx, [args.agent])  # before any gate, CI or launch output

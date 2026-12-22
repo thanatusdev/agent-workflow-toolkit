@@ -31,8 +31,8 @@ $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply
   task-handoff: install (1 file)
   task-sizing: install (1 file)
 
-Applied to 2 file(s) and 4 skill(s). Backup id: 20261222T212106Z
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261222T212106Z --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261222T213428Z
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261222T213428Z --apply
 [exit 0]
 
 $ workflow.py check-global --home <tmp>/home --targets claude,codex
@@ -109,8 +109,8 @@ $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply --
   task-handoff: no change (already current)
   task-sizing: update in place (1 file changed)
 
-Applied to 1 skill(s). Backup id: 20261222T212107Z
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261222T212107Z --apply
+Applied to 1 skill(s). Backup id: 20261222T213429Z
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261222T213429Z --apply
 [exit 0]
 
 ### Precedence problem: a Codex override file hides AGENTS.md
@@ -134,20 +134,20 @@ $ workflow.py uninstall-global --home <tmp>/home --targets claude,codex --apply
   task-handoff: remove the files agent-workflow installed
   task-sizing: remove the files agent-workflow installed
 
-Applied to 2 file(s) and 4 skill(s). Backup id: 20261222T212107Z-1
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261222T212107Z-1 --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261222T213429Z-1
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261222T213429Z-1 --apply
 [exit 0]
 --- CLAUDE.md after uninstall ---
 # My personal preferences
 Use British spelling.
 
 $ workflow.py backups --home <tmp>/home
-20261222T212106Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
-20261222T212107Z  install-global  <tmp>/home/.agents/skills/task-sizing/SKILL.md
-20261222T212107Z-1  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
+20261222T213428Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
+20261222T213429Z  install-global  <tmp>/home/.agents/skills/task-sizing/SKILL.md
+20261222T213429Z-1  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
 [exit 0]
 
-$ workflow.py restore 20261222T212107Z-1 --home <tmp>/home --apply
+$ workflow.py restore 20261222T213429Z-1 --home <tmp>/home --apply
 <tmp>/home/.claude/CLAUDE.md: restore previous content
 <tmp>/home/.codex/AGENTS.md: restore previous content
 <tmp>/home/.claude/skills/task-handoff/SKILL.md: restore previous content
@@ -159,7 +159,7 @@ $ workflow.py restore 20261222T212107Z-1 --home <tmp>/home --apply
 <tmp>/home/.agents/skills/task-sizing/SKILL.md: restore previous content
 <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json: restore previous content
 
-Restored. The state before this restore is saved as backup 20261222T212107Z-2.
+Restored. The state before this restore is saved as backup 20261222T213429Z-2.
 [exit 0]
 --- CLAUDE.md after restore (first 4 lines) ---
 # My personal preferences
@@ -236,7 +236,7 @@ Dry run: nothing downloaded. --apply runs the command(s) above: npx fetches skil
 $ workflow.py new-task <tmp>/new-repo T-1 --home <tmp>/home --apply
   create docs/agent/tasks/T-1/TASK.md
   create docs/agent/tasks/T-1/HANDOFF.md
-  base 7de6ec1, branch feat/T-1
+  base bded770, branch feat/T-1
 
 Created. Commit these files on the task's branch.
 [exit 0]
@@ -354,17 +354,17 @@ presets: eco, balanced, deep, custom
 active preset: balanced (default)
 config: none
 showing: balanced
-role           agent        model               effort  from
-default        codex        gpt-6.2-sol         medium  preset
-smol           codex        gpt-6.2-sol         low     preset
-planner        claude       claude-sonnet-5-5   medium  preset
-scout          antigravity  gemini-4-neon       medium  preset
-implementer    codex        gpt-6.2-sol         medium  preset
-reviewer       codex        gpt-6.2-sol         high    preset
-verifier       codex        gpt-6.2-sol         medium  preset
-reconciler     claude       claude-sonnet-5-5   medium  preset
-documentation  antigravity  gemini-4-hydrogen   low     preset
-deep           claude       claude-opus-5-5     high    preset
+role           agent        model               effort  from     configured
+default        codex        gpt-6.2-sol         medium  preset   no
+smol           codex        gpt-6.2-sol         low     preset   no
+planner        claude       claude-sonnet-5-5   medium  preset   no
+scout          antigravity  gemini-4-neon       medium  preset   no
+implementer    codex        gpt-6.2-sol         medium  preset   no
+reviewer       codex        gpt-6.2-sol         high    preset   no
+verifier       codex        gpt-6.2-sol         medium  preset   no
+reconciler     claude       claude-sonnet-5-5   medium  preset   no
+documentation  antigravity  gemini-4-hydrogen   low     preset   no
+deep           claude       claude-opus-5-5     high    preset   no
 [exit 0]
 
 $ workflow.py profiles --home <tmp>/home --use eco
@@ -374,7 +374,7 @@ Dry run: nothing written. Add --apply.
 
 $ workflow.py profiles --home <tmp>/home --use eco --apply
 would set: preset -> eco in <tmp>/home/.config/agent-workflow/routing.json
-backup: 20261222T212110Z (undo with: restore 20261222T212110Z --apply)
+backup: 20261222T213432Z (undo with: restore 20261222T213432Z --apply)
 [exit 0]
 
 --- A project routing.json sets who writes and who reviews ---
@@ -582,17 +582,17 @@ $ workflow.py exec --mode test -- python3 -c import sys; [print('FAIL: test_x' i
 2999: ok 2997
 3000: ok 2998
 3001: ok 2999
-[aw exec] exit 1; full output: <tmp>/state/artifacts/20261222T212113Z-python3-6a4978.log
+[aw exec] exit 1; full output: <tmp>/state/artifacts/20261222T213435Z-python3-caabe8.log
 [exit 1]
 
-$ workflow.py inspect 20261222T212113Z-python3-6a4978 --lines 1500:1503
+$ workflow.py inspect 20261222T213435Z-python3-caabe8 --lines 1500:1503
 1500: ok 1498
 1501: ok 1499
 1502: FAIL: test_x
 1503: ok 1501
 [exit 0]
 
-$ workflow.py inspect 20261222T212113Z-python3-6a4978 --grep FAIL --max-matches 5
-1: [aw exec] python3 -c 'import sys; [print('"'"'FAIL: test_x'"'"' if i == 1500 else '"'"'ok %d'"'"' % i) for i in range(3000)]; sys.exit(1)'; cwd <tmp>; started 2026-12-22T21:21:13Z
+$ workflow.py inspect 20261222T213435Z-python3-caabe8 --grep FAIL --max-matches 5
+1: [aw exec] python3 -c 'import sys; [print('"'"'FAIL: test_x'"'"' if i == 1500 else '"'"'ok %d'"'"' % i) for i in range(3000)]; sys.exit(1)'; cwd <tmp>; started 2026-12-22T21:34:35Z
 1502: FAIL: test_x
 [exit 0]

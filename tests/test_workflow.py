@@ -1489,6 +1489,58 @@ class ConfiguredRoleTests(RoleStartTests):
             self.assertEqual(self.cli("workflow", "plan", str(plan))[0], wf.OK)
             path.unlink()
 
+    def test_second_review_supervised_review_uses_the_current_checkouts_config(self):
+        other = self.tmp / "other"
+        other.mkdir()
+        git(other, "init", "-q", "-b", "main")
+        self.put(other / ".agent-workflow" / "routing.json",
+                 {"roles": {"reviewer": {"provider": "codex", "model": "other-model"}}})
+        self.put(self.pfile, '{"roles": {"nope": {}}}')  # invalid: the current checkout
+        orca = self.bin / "orca"
+        orca.write_text('#!/bin/sh\n[ "$2" = show ] && { printf \'{"result": {"worktree": '
+                        '{"path": "%s"}}}\' "' + str(other) + '"; exit 0; }\nexit 0\n')
+        orca.chmod(0o755)
+        env = {**self.env, "ORCA_TERMINAL_HANDLE": "term_1"}
+        code, out = self.cli("review", "57", "--dry-run", env=env)
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn(str(self.pfile), out)
+
+    def test_second_review_matching_claude_role_without_model_adds_no_legacy_model(self):
+        self.put(self.gfile, {"roles": {"implementer": {"provider": "claude", "model": None}}})
+        out = self.dry("start", "57", "claude", "x")[1]
+        self.assertEqual(self.opts(out), {"agent": "claude"}, out)
+        self.put(self.gfile, {"preset": "deep"})  # not configured: legacy default stays
+        self.assertEqual(self.opts(self.dry("start", "57", "claude", "x")[1])["model"],
+                         "opusplan")
+
+    def test_second_review_advisory_effort_is_dropped_after_merging_cli(self):
+        self.put(self.gfile, {"roles": {"reviewer": {"provider": "claude", "model": None},
+                                        "implementer": {"provider": "claude", "model": None}}})
+        for cmd in ("review", "switch"):
+            code, out = self.dry(cmd, "57", "--effort", "high")
+            self.assertEqual(code, wf.OK, out)
+            self.assertEqual(self.opts(out), {"agent": "claude"}, out)
+            self.assertIn("not passed", out)
+
+    def test_second_review_dangling_routing_symlink_is_refused(self):
+        for path in (self.gfile, self.pfile):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(self.tmp / "nowhere.json")
+            for argv in (("review", "57", "codex"), ("switch", "57", "codex"),
+                         ("start", "57", "codex", "x")):
+                code, out = self.dry(*argv)
+                self.assertEqual(code, wf.REFUSED, argv)
+                self.assertIn("symlink to a missing file", out)
+            path.unlink()
+
+    def test_second_review_profiles_marks_configured_roles(self):
+        self.put(self.gfile, self.ROLES)
+        out = self.cli("profiles")[1]
+        rows = {l.split()[0]: l.split()[-1] for l in out.splitlines()
+                if l.split() and l.split()[0] in wfroles.ROLES}
+        self.assertEqual((rows["reviewer"], rows["implementer"], rows["planner"]),
+                         ("yes", "yes", "no"))
+
     def test_supervised_review_passes_the_configured_model(self):
         self.put(self.gfile, self.ROLES)
         env = {**self.env, "ORCA_TERMINAL_HANDLE": "term_1"}
@@ -1628,6 +1680,52 @@ class ProfilesTests(RoutingBase):
                              wf.OK)
         self.assertEqual((a / "h/.config/agent-workflow/routing.json").read_text(), "{}")
         self.assertEqual((b / "h/.config/agent-workflow/routing.json").read_text(), "{}")
+
+    def test_second_review_symlink_then_dotdot_uses_one_physical_identity(self):
+        actual = self.tmp / "actual"
+        (actual / "child").mkdir(parents=True)
+        (self.tmp / "link").symlink_to(actual / "child")
+        phys = actual / "config" / "agent-workflow" / "routing.json"
+        lexical = self.tmp / "config" / "agent-workflow" / "routing.json"
+        for f in (phys, lexical):  # byte-identical decoys
+            self.put(f, '{"preset": "eco"}')
+        env = {**self.env, "XDG_CONFIG_HOME": f"{self.tmp}/link/../config"}
+        code, out = self.cli("profiles", "--use", "deep", "--apply", env=env)
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(json.loads(phys.read_text())["preset"], "deep")
+        self.assertEqual(lexical.read_text(), '{"preset": "eco"}')
+        bid = re.search(r"backup: (\S+)", out).group(1)
+        manifest = json.loads((wf.state_dir(self.home, self.env) / "backups" / bid /
+                               "manifest.json").read_text())
+        self.assertEqual([e["path"] for e in manifest["entries"]],
+                         [str(Path(os.path.realpath(phys)))])
+        code, out = self.cli("restore", bid, env=env)  # dry run names the physical file
+        self.assertIn(str(Path(os.path.realpath(phys))), out)
+        self.assertNotIn(str(lexical), out)
+        self.assertEqual(self.cli("restore", bid, "--apply", env=env)[0], wf.OK)
+        self.assertEqual(phys.read_text(), '{"preset": "eco"}')
+        self.assertEqual(lexical.read_text(), '{"preset": "eco"}')
+
+    def test_second_review_created_file_restore_deletes_only_the_physical_one(self):
+        actual = self.tmp / "actual"
+        (actual / "child").mkdir(parents=True)
+        (self.tmp / "link").symlink_to(actual / "child")
+        lexical = self.tmp / "config" / "agent-workflow" / "routing.json"
+        self.put(lexical, "{}")
+        env = {**self.env, "XDG_CONFIG_HOME": f"{self.tmp}/link/../config"}
+        code, out = self.cli("profiles", "--use", "deep", "--apply", env=env)
+        self.assertEqual(code, wf.OK, out)
+        bid = re.search(r"backup: (\S+)", out).group(1)
+        self.assertEqual(self.cli("restore", bid, "--apply", env=env)[0], wf.OK)
+        self.assertEqual(lexical.read_text(), "{}")
+        self.assertFalse((actual / "config" / "agent-workflow" / "routing.json").exists())
+
+    def test_second_review_an_unresolvable_dotdot_is_refused(self):
+        env = {**self.env, "XDG_CONFIG_HOME": f"{self.tmp}/missing/../config"}
+        code, out = self.cli("profiles", "--use", "deep", "--apply", env=env)
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("cannot determine", out)
+        self.assertFalse((self.tmp / "config").exists())
 
     def test_review_fixes_manifest_write_failure_changes_nothing(self):
         self.put(self.gfile, {"preset": "eco"})

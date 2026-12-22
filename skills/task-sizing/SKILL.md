@@ -5,12 +5,12 @@ description: Size a coding task before starting it, as small (just do it), norma
 
 # Task sizing
 
-Pick the lightest safe lane, say lane and reason in one line, act. Skip for questions and reviews that change no code.
+Pick the lightest safe lane, say lane and reason in one line, act. Skip for questions and no-code reviews.
 
 ## 1. Classify
 - **Risky** if any of: security, auth, permissions, data or migrations, money, concurrency, a public interface or schema, unclear requirements.
 - **Normal** (at least) if: several code areas, more than one session, likely to change hands, or "done" isn't one checkable line.
-- Otherwise **small**. When torn, take the higher lane; if unsure about risk, ask one question.
+- Otherwise **small**. When torn, take the higher lane; if unsure of risk, ask one question.
 
 ## 2. Find the tracker
 - **GitHub**: repo has `docs/agents/issue-tracker.md`; use it for `gh`. The record is an issue (`#42`, URL or branch `issue/42`).
@@ -27,7 +27,7 @@ Do it, run the AGENTS.md checks, no record. Close a named issue from the PR (`Cl
 2. **Existing work.** If a `## Handoff` comment or `docs/agent/tasks/<ID>/` exists, take over with the task-handoff skill. Else (local) copy the `TASK.md`/`HANDOFF.md` templates into `docs/agent/tasks/<ID>/`, filling `{{...}}` (`{{BASE}}` is the current HEAD, `{{DATE}}` is `YYYY-MM-DD`).
 3. **Branch.** One task per branch (`issue/<n>` on GitHub). On the default branch, ask before creating a branch or worktree.
 4. **Claim and fill.** GitHub: `gh issue edit <n> --add-assignee @me`. Local: in `TASK.md` set Status `in progress`, Owner (agent and model), Risk, scope, expected files, constraints, criteria, validation, context; resolve each `TODO(agent-workflow)`, listing leftovers as open questions.
-5. Show the user the objective, scope and criteria; implement, ticking criteria off and updating scope.
+5. Show the user the objective, scope and criteria; implement, ticking criteria off.
 6. Before stopping, write the handoff (task-handoff).
 
 ## 5. Risky
@@ -36,7 +36,7 @@ Do it, run the AGENTS.md checks, no record. Close a named issue from the PR (`Cl
 3. Plan before code (approach, invariants, failure modes, how criteria are checked); ask blocking questions.
    - **GitHub**: a spec issue (to-spec skill if available), split into tickets (to-tickets skill if available): thin vertical slices, each verifiable alone, one session, as sub-issues with blocked-by links. Show the breakdown, wait for a yes to publish, then work the frontier (open, unblocked, unassigned), each as in Normal.
    - **Local**: put the plan in the Notes of `TASK.md`.
-4. Launch agents without asking. Planner: every risky task, its own session writing that plan. Each role's agent, model and effort: `aw route --role <role>` if `configured: yes`, else planner Claude `opus`, implementer `sonnet`. Reviewer: after implementation and the handoff, before merge, and after fixes; prefer another provider. Say role, provider and why in one line, via `aw review <ID>`, `aw start <ID> --role <role>` or `aw switch <ID>`; else `orca agent launch` or `worker-start` passing those plus `--worktree name:<worktree>` and `--prompt`, else a prompt to paste into a new session. Never covers pushing, merging or publishing.
+4. Launch agents without asking. Planner: every risky task, its own session writing that plan. Per role: `aw route --role <role>` if `configured: yes`, else planner `claude --model opus`, implementer `claude --model sonnet`. Reviewer: after implementation and the handoff, before merge, after fixes; prefer another provider. Say role, provider and why in one line, via `aw review <ID> <agent>`, `aw start <ID> <agent> --model <m>` or `aw switch <ID> <agent>` (`aw start <ID> --role <role>` if `configured: yes`); else `orca agent launch --agent <a> --model <m> --worktree name:<worktree> --prompt "<prompt>"` (`worker-start`: `--spec-file`), else a prompt to paste. Never covers pushing, merging or publishing.
    Use `docs/agent/MULTI_AGENT.md`'s prompt, else below. `<ID>` is the task ID or `#<n>`; `<TASK>` is `docs/agent/tasks/<ID>/TASK.md` or `GitHub issue #<n> (gh issue view <n> --comments)`; `<REPORT>` is `docs/agent/tasks/<ID>/HANDOFF.md` or a `## Handoff` comment on issue #<n>.
 5. A second agent sees only committed work and published issues: commit on the task branch (ask first if required), write the handoff.
 
