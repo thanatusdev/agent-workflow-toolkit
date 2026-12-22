@@ -94,10 +94,11 @@ class Scheduler:
         self.propagate_blocked()
         return self._ready_within(skip)
 
-    def start(self, tid: str) -> None:
+    def start(self, tid: str, skip: frozenset | set = frozenset()) -> None:
+        """Start a task `ready(skip)` returned; pass the same `skip`."""
         self.propagate_blocked()
-        if tid not in self._ready or (self._free() < len(self._ready)
-                                      and tid not in self._ready_within(frozenset())):
+        cand = self._ready - skip if skip else self._ready
+        if tid not in cand or (self._free() < len(cand) and tid not in self._ready_within(skip)):
             raise ValueError(f"task {tid} is not ready")
         self._set(tid, "running")
         self.attempts[tid] += 1

@@ -71,9 +71,10 @@ class LaunchError(Exception):
     already be running (the reply was lost, unparseable or its prompt undelivered), so the
     task keeps its slot and worktree until a person says how it ended."""
 
-    def __init__(self, message: str, ambiguous: bool = False):
+    def __init__(self, message: str, ambiguous: bool = False, operation_id: str | None = None):
         super().__init__(message)
         self.ambiguous = ambiguous
+        self.operation_id = operation_id  # Orca's id for a lost launch, for --retry-launch
 
 
 def _no_duplicates(pairs: list) -> dict:
@@ -102,6 +103,24 @@ LAUNCH_KINDS = ("structured", "terminal")  # outcome.kind values of Orca 1.4.314
 
 
 def parse_launch(stdout: str) -> dict:
+    """`_parse_launch`, with the operation id Orca named (if any) kept on a LaunchError."""
+    try:
+        return _parse_launch(stdout)
+    except LaunchError as exc:
+        if exc.operation_id is None:
+            try:
+                exc.operation_id = operation_id(load_json(stdout))
+            except ValueError:
+                pass
+        raise
+
+
+def operation_id(doc) -> str | None:
+    """The operationId in an orca JSON reply, or None."""
+    return _find(doc, "operationId") if isinstance(doc, dict) else None
+
+
+def _parse_launch(stdout: str) -> dict:
     """Parse `orca agent launch --json`: {"ok": true, "result": {...}}. Anything else raises
     LaunchError, whose message carries Orca's error text and operation id when it gave them.
     Returns {"session_id", "reference", "kind", "prompt"}: `reference` is the chat session id,

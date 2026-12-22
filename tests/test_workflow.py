@@ -2373,6 +2373,17 @@ def wf_data(*tasks, **kw):
     return d
 
 
+class SchedulerStartTests(unittest.TestCase):
+    def test_start_honours_the_skip_ready_used(self):
+        s = wf.wfgraph.Scheduler(wf_data(wf_task("21"), wf_task("h"), wf_task("z")), 2)
+        s.start("h")
+        s.held.add("h")
+        s.finish("h", False, retry=False)
+        self.assertEqual(s.ready({"21"}), ["z"])
+        s.start("z", {"21"})
+        self.assertEqual(s.status["z"], "running")
+
+
 class WorkflowValidateTests(Base):
     def errors(self, data, **kw):
         return wf.wfgraph.validate(data, **kw)
@@ -2668,6 +2679,9 @@ class WorkflowSchedulerTests(Base):
         self.assertEqual(s.running(), [])
         self.assertEqual(s.ready(), ["a", "b"])
         self.assertEqual(s.attempts["a"], 0)
+        s.start("a")  # a deferred task can launch again
+        self.assertEqual(s.running(), ["a"])
+        self.assertEqual(s.attempts["a"], 1)
 
     def test_ready_sorted_and_capped(self):
         s = wf.wfgraph.Scheduler(wf_data(*(wf_task(i) for i in "dbca")), cap=3)
@@ -2809,6 +2823,7 @@ class ProviderAdapterTests(Base):
         return str(p)
 
     def run_apply(self, path, answers, env=None, *extra):
+        shutil.rmtree(self.tmp / "state" / "runs", ignore_errors=True)  # each call is a fresh run
         with mock.patch.object(sys, "stdin", io.StringIO(answers)):
             return self.cli("workflow", "run", path, "--apply", *extra, env=env)
 
@@ -3056,6 +3071,700 @@ class ProviderAdapterTests(Base):
         self.assertIn("Workflow task b", self.launches()[0])
         code, out = self.run_apply(path, "", None, "--changed", "zz")
         self.assertEqual(code, wf.REFUSED, out)
+    def state_file(self):
+        files = list((self.tmp / "state" / "runs").glob("*/state.json"))
+        self.assertEqual(len(files), 1)
+        return files[0]
+
+    def test_applied_run_is_stored_and_status_reports_it(self):
+        path = self.write(wf_data(wf_task("a", provider="codex"),
+                                  wf_task("b", ["a"], provider="claude")))
+        code, out = self.cli("workflow", "status", path)
+        self.assertEqual(code, 1)
+        self.assertIn("no run state", out)
+        self.assertEqual(self.run_apply(path, "done\ndone\n")[0], 0)
+        doc = json.loads(self.state_file().read_text())
+        self.assertEqual(doc["version"], 1)
+        self.assertEqual({t: v["status"] for t, v in doc["tasks"].items()},
+                         {"a": "completed", "b": "completed"})
+        self.assertEqual(stat.S_IMODE(self.state_file().stat().st_mode), 0o600)
+        code, out = self.cli("workflow", "status", path)
+        self.assertEqual(code, 0, out)
+        self.assertIn("a: completed (attempts 1)", out)
+        self.assertIn("run: 2 completed", out)
+        self.assertEqual(list(self.state_file().parent.glob("*.tmp")), [])
+
+    def test_dry_run_and_mock_write_no_state(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.cli("workflow", "run", path)
+        self.cli("workflow", "run", path, "--mock")
+        self.assertFalse((self.tmp / "state" / "runs").exists())
+
+    def test_second_runner_is_refused_by_the_lock(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        R = wf.wfgraph.runstore
+        store = R.RunStore(self.tmp / "state" / "runs", R.run_id(Path(path)), wf.atomic_write,
+                           R.file_identity(Path(path)))
+        with store.lock():
+            code, out = self.cli("workflow", "run", path, "--apply")
+            with self.assertRaises(R.RunStoreError):
+                with store.lock():
+                    pass
+        self.assertEqual(code, 2)
+        self.assertIn("locked by another runner", out)
+        self.assertEqual(self.launches(), [])
+        with store.lock():  # released on exit
+            pass
+
+    def test_failed_task_is_stored_and_status_exits_one(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.assertEqual(self.run_apply(path, "failed\n")[0], 1)
+        self.assertEqual(json.loads(self.state_file().read_text())["tasks"]["a"]["status"],
+                         "failed")
+        code, out = self.cli("workflow", "status", path)
+        self.assertEqual(code, 1)
+        self.assertIn("a: failed", out)
+
+    def test_stored_running_task_blocks_a_new_run_instead_of_launching_twice(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "done\n")
+        doc = json.loads(self.state_file().read_text())
+        doc["tasks"]["a"]["status"] = "running"  # as left by a crash mid-run
+        self.state_file().write_text(json.dumps(doc))
+        before = len(self.launches())
+        code, out = self.cli("workflow", "run", path, "--apply")
+        self.assertEqual(code, 2)
+        self.assertIn("still running", out)
+        self.assertEqual(len(self.launches()), before)
+
+    def test_other_names_of_the_same_file_meet_the_same_lock(self):
+        path = Path(self.write(wf_data(wf_task("a", provider="codex"))))
+        R = wf.wfgraph.runstore
+        aliases = [self.tmp / "hard.json"]
+        os.link(path, aliases[0])
+        upper = path.with_name(path.name.upper())
+        if upper.exists():  # a case-insensitive filesystem
+            aliases.append(upper)
+        store = R.RunStore(self.tmp / "state" / "runs", R.run_id(path), wf.atomic_write,
+                           R.file_identity(path))
+        with store.lock():
+            for alias in aliases:
+                code, out = self.cli("workflow", "run", str(alias), "--apply")
+                self.assertEqual(code, 2, out)
+                self.assertIn("locked by another runner", out)
+        self.assertEqual(self.launches(), [])
+
+    def test_replaced_file_keeps_its_lock_and_a_vanished_one_is_refused(self):
+        path = Path(self.write(wf_data(wf_task("a", provider="codex"))))
+        R = wf.wfgraph.runstore
+        store = R.RunStore(self.tmp / "state" / "runs", R.run_id(path), wf.atomic_write,
+                           R.file_identity(path))
+        with store.lock():
+            new = self.tmp / "new.json"  # an editor's atomic save: same name, new inode
+            new.write_text(path.read_text())
+            os.replace(new, path)
+            alias = path.with_name(path.name.upper())
+            if alias.exists():  # case-insensitive filesystem: the other spelling
+                code, out = self.cli("workflow", "run", str(alias), "--apply")
+                self.assertEqual(code, 2, out)
+                self.assertIn("locked by another runner", out)
+        gone = Path(self.write(wf_data(wf_task("a", provider="codex"))))
+        with mock.patch.object(wf.wfgraph.runstore, "file_identity", return_value=None):
+            code, out = self.cli("workflow", "run", str(gone), "--apply")
+        self.assertEqual(code, 2, out)
+        self.assertIn("cannot identify", out)
+        self.assertEqual(self.launches(), [])
+
+    def in_tmp(self):
+        subprocess.run(["git", "init", "-q", str(self.tmp)], check=True)  # the budget needs a repo
+        old = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, old)
+
+    def resume(self, path, answers, *extra):
+        with mock.patch.object(sys, "stdin", io.StringIO(answers)):
+            return self.cli("workflow", "run", path, "--apply", "--resume", *extra)
+
+    def test_resume_skips_completed_work_and_settles_a_running_task(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex"),
+                                  wf_task("b", ["a"], provider="claude")))
+        self.run_apply(path, "done\n")  # a done; input ends while b runs
+        doc = json.loads(self.state_file().read_text())
+        self.assertEqual(doc["tasks"]["b"]["status"], "running")
+        self.assertEqual(doc["tasks"]["b"]["launch"]["state"], "launched")
+        self.assertEqual(len(self.launches()), 2)
+        code, out = self.resume(path, "done\n")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.launches()), 2)  # nothing launched again
+        self.assertIn("b: done", out)
+        code, out = self.resume(path, "")  # everything completed and unchanged
+        self.assertEqual((code, len(self.launches())), (0, 2))
+
+    @mock.patch.object(wf, "_verify_done", lambda *a, **k: {"ok": True, "checks": []})  # no real worktree: these test resume hashing
+    def test_resume_reruns_a_task_whose_output_changed_and_its_dependents(self):
+        self.in_tmp()
+        out = self.tmp / "out.txt"
+        out.write_text("one")
+        path = self.write(wf_data(wf_task("a", provider="codex", outputs=["out.txt"]),
+                                  wf_task("b", ["a"], provider="claude")))
+        self.run_apply(path, "done\ndone\n")
+        self.assertEqual(len(self.launches()), 2)
+        self.assertEqual(self.resume(path, "")[0], 0)
+        self.assertEqual(len(self.launches()), 2)
+        out.write_text("two")
+        code, text = self.resume(path, "done\ndone\n")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(len(self.launches()), 4)
+
+    def test_crash_between_journal_and_launch_never_launches_twice(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        with mock.patch.object(wf, "_launch_task", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_apply(path, "")
+        doc = json.loads(self.state_file().read_text())
+        self.assertEqual((doc["tasks"]["a"]["status"], doc["tasks"]["a"]["launch"]["state"]),
+                         ("running", "launching"))
+        self.assertEqual(self.launches(), [])
+        self.assertEqual(self.cli("workflow", "run", path, "--apply")[0], 2)  # needs --resume
+        code, out = self.resume(path, "done\nfailed\n")  # 'done' is not accepted: unknown launch
+        self.assertEqual(code, 1, out)
+        self.assertIn("never recorded", out)
+        self.assertIn("a: failed", out)
+        self.assertEqual(self.launches(), [])  # resume reconciled; it did not launch
+
+    def test_lost_reply_is_retried_with_the_recorded_operation_id(self):
+        self.in_tmp()
+        lost = '{"ok": false, "error": {"message": "reply lost", "operationId": "op-7"}}'
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\n'
+                          f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          'case "$*" in *--retry-launch*) ;; *) printf \'%s\' \''
+                          + lost + f"' ; exit 3;; esac\n/bin/cat \"{self.reply}\"")
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        code, out = self.run_apply(path, "")  # unknown launch, input ends
+        self.assertIn("launch result unknown", out)
+        doc = json.loads(self.state_file().read_text())
+        launch = doc["tasks"]["a"]["launch"]
+        self.assertEqual((doc["tasks"]["a"]["status"], launch["state"], launch["operation_id"]),
+                         ("running", "unknown", "op-7"))
+        code, out = self.resume(path, "done\n")
+        self.assertEqual(code, 0, out)
+        runs = self.launches()
+        self.assertEqual(len(runs), 2)
+        self.assertNotIn("--retry-launch", runs[0])
+        self.assertIn("--retry-launch op-7", runs[1])
+        self.assertIn("a: done", out)
+
+    def test_recovered_task_with_retries_left_relaunches(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 2})))
+        self.run_apply(path, "")  # launched; input ends while a runs
+        code, out = self.resume(path, "failed\ndone\n")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.launches()), 2)
+        self.assertIn("a: done", out)
+
+    def test_a_new_attempt_never_inherits_the_previous_launch_record(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 2})))
+        self.run_apply(path, "")
+        real = wf._budget_check
+        calls = []
+
+        def crash_on_retry(*a, **k):
+            calls.append(1)
+            if k.get("retry"):
+                raise KeyboardInterrupt
+            return real(*a, **k)
+        with mock.patch.object(wf, "_budget_check", side_effect=crash_on_retry):
+            with self.assertRaises(KeyboardInterrupt):
+                self.resume(path, "failed\n")
+        entry = json.loads(self.state_file().read_text())["tasks"]["a"]
+        self.assertEqual((entry["status"], entry["attempts"]), ("running", 2))
+        self.assertNotIn("launch", entry)
+
+    def test_task_finished_after_resume_is_stamped_with_its_launch_inputs(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "")
+        Path(path).write_text(json.dumps(wf_data(wf_task("a", provider="codex",
+                                                         objective="a new prompt"))))
+        code, out = self.resume(path, "done\ndone\n")  # the edit was never seen: it runs again
+        self.assertEqual(code, 0, out)
+        self.assertIn("will run again", out)
+        self.assertEqual(len(self.launches()), 2)
+        self.assertEqual(self.resume(path, "")[0], 0)
+        self.assertEqual(len(self.launches()), 2)
+
+    def test_resume_reruns_a_task_whose_declared_doc_changed(self):
+        self.in_tmp()
+        (self.tmp / "spec.md").write_text("one")
+        path = self.write(wf_data(wf_task("a", provider="codex", docs=["spec.md"])))
+        self.run_apply(path, "done\n")
+        self.assertEqual(self.resume(path, "")[0], 0)
+        self.assertEqual(len(self.launches()), 1)
+        (self.tmp / "spec.md").write_text("two")
+        self.assertEqual(self.resume(path, "done\n")[0], 0)
+        self.assertEqual(len(self.launches()), 2)
+
+    def test_unknown_launch_hold_survives_a_later_resume(self):
+        self.in_tmp()
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          "printf 'connection reset'; exit 3")
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        extra = ("--concurrency", "1", "--worktree", "name:w")
+        self.run_apply(path, "", None, *extra)
+        self.assertEqual(len(self.launches()), 1, "first run")
+        self.resume(path, "failed\n", *extra)
+        self.assertEqual(len(self.launches()), 1, "first resume")
+        self.resume(path, "", *extra)  # a is failed, but may still be editing the checkout
+        self.assertEqual(len(self.launches()), 1)
+
+    def test_replayed_launch_frees_its_slot_for_dependents(self):
+        self.in_tmp()
+        lost = '{"ok": false, "error": {"message": "reply lost", "operationId": "op-7"}}'
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\n'
+                          f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          'case "$*" in *--retry-launch*|*"task b"*) ;; *) printf \'%s\' \''
+                          + lost + f"' ; exit 3;; esac\n/bin/cat \"{self.reply}\"")
+        path = self.write(wf_data(wf_task("a", provider="codex"),
+                                  wf_task("b", ["a"], provider="codex")))
+        self.run_apply(path, "", None, "--concurrency", "1")
+        code, out = self.resume(path, "done\ndone\n", "--concurrency", "1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("b: done", out)
+
+    def test_task_completed_live_keeps_its_launch_inputs(self):
+        self.in_tmp()
+        (self.tmp / "spec.md").write_text("one")
+        path = self.write(wf_data(wf_task("a", provider="codex", docs=["spec.md"])))
+
+        def edit_then_done(*a, **k):
+            (self.tmp / "spec.md").write_text("two")  # edited while the agent ran
+            return True
+        with mock.patch.object(wf, "_ask_completion", side_effect=edit_then_done):
+            self.run_apply(path, "")
+        self.assertEqual(self.resume(path, "done\n")[0], 0)
+        self.assertEqual(len(self.launches()), 2)
+
+    def test_resume_hashes_declared_files_in_the_tasks_own_checkout(self):
+        self.in_tmp()
+        wt = self.tmp / "wt"
+        subprocess.run(["git", "init", "-q", str(wt)], check=True)
+        (wt / "spec.md").write_text("one")
+        show = f'[ "$2" = show ] && {{ printf \'{{"result": {{"worktree": {{"path": "%s"}}}}}}\' "{wt}"; exit 0; }}'
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{show}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'/bin/cat "{self.reply}"')
+        path = self.write(wf_data(wf_task("a", provider="codex", docs=["spec.md"])))
+        self.run_apply(path, "done\n", None, "--worktree", "name:w")
+        self.assertEqual(self.resume(path, "", "--worktree", "name:w")[0], 0)
+        self.assertEqual(len(self.launches()), 1)
+        (wt / "spec.md").write_text("two")  # changed only in the task's checkout
+        self.assertEqual(self.resume(path, "done\n", "--worktree", "name:w")[0], 0)
+        self.assertEqual(len(self.launches()), 2)
+
+    def test_recovered_retry_is_checked_for_a_shared_worktree(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 2}),
+                                  wf_task("b", provider="codex")))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        code, out = self.resume(path, "failed\n", "--concurrency", "2", "--worktree", "name:w")
+        self.assertEqual(code, 2, out)
+        self.assertIn("own worktree", out)
+
+    @mock.patch.object(wf, "_verify_done", lambda *a, **k: {"ok": True, "checks": []})  # no real worktree: these test resume hashing
+    def test_recovered_task_is_hashed_where_it_was_launched(self):
+        self.in_tmp()
+        a, b = self.tmp / "wa", self.tmp / "wb"
+        for d in (a, b):
+            subprocess.run(["git", "init", "-q", str(d)], check=True)
+        (a / "out.txt").write_text("x")
+        show = ('[ "$2" = show ] && { case "$*" in *name:wa*) d="%s";; *) d="%s";; esac; '
+                'printf \'{"result": {"worktree": {"path": "%%s"}}}\' "$d"; exit 0; }') % (a, b)
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{show}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'/bin/cat "{self.reply}"')
+        path = self.write(wf_data(wf_task("a", provider="codex", outputs=["out.txt"])))
+        self.run_apply(path, "", None, "--worktree", "name:wa")
+        self.assertEqual(self.resume(path, "done\n", "--worktree", "name:wb")[0], 0)
+        doc = json.loads(self.state_file().read_text())
+        self.assertIsNotNone(doc["tasks"]["a"]["outputs"]["out.txt"])  # read in wa, not wb
+
+    def two_checkouts(self):
+        a, b = self.tmp / "wa", self.tmp / "wb"
+        for d in (a, b):
+            subprocess.run(["git", "init", "-q", str(d)], check=True)
+        show = ('[ "$2" = show ] && { case "$*" in *name:wa*) d="%s";; *) d="%s";; esac; '
+                'printf \'{"result": {"worktree": {"path": "%%s"}}}\' "$d"; exit 0; }') % (a, b)
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{show}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'/bin/cat "{self.reply}"')
+        return a, b
+
+    def edit_state(self, tid, **fields):
+        f = self.state_file()
+        doc = json.loads(f.read_text())
+        doc["tasks"][tid].update(fields)
+        f.write_text(json.dumps(doc))
+
+    @mock.patch.object(wf, "_verify_done", lambda *a, **k: {"ok": True, "checks": []})  # no real worktree: these test resume hashing
+    def test_retry_in_another_checkout_is_hashed_there(self):
+        self.in_tmp()
+        a, b = self.two_checkouts()
+        (b / "out.txt").write_text("x")
+        path = self.write(wf_data(wf_task("a", provider="codex", outputs=["out.txt"],
+                                          retry={"max_attempts": 2})))
+        self.run_apply(path, "", None, "--worktree", "name:wa")
+        self.assertEqual(self.resume(path, "failed\ndone\n", "--worktree", "name:wb")[0], 0)
+        self.assertEqual(self.resume(path, "", "--worktree", "name:wb")[0], 0)
+        self.assertEqual(len(self.launches()), 2)
+
+    def test_a_rerun_producer_invalidates_its_consumer(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("p", provider="codex"),
+                                  wf_task("c", ["p"], provider="codex")))
+        self.run_apply(path, "")  # p running
+        Path(path).write_text(json.dumps(wf_data(wf_task("p", provider="codex", objective="new"),
+                                                 wf_task("c", ["p"], provider="codex"))))
+        self.resume(path, "done\ndone\ndone\n")  # p settles, runs again, then c runs
+        self.assertEqual(len(self.launches()), 3)
+        self.assertEqual(self.resume(path, "")[0], 0)
+        self.assertEqual(len(self.launches()), 3)
+
+    def test_resume_refuses_a_running_task_removed_from_the_graph(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        Path(path).write_text(json.dumps(wf_data(wf_task("b", provider="codex"))))
+        code, out = self.resume(path, "", "--concurrency", "1", "--worktree", "name:w")
+        self.assertEqual(code, 2, out)
+        self.assertIn("no longer in the workflow", out)
+        self.assertEqual(len(self.launches()), 1)
+
+    def test_task_marked_done_in_the_graph_stays_skipped_on_resume(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex", status="done"),
+                                  wf_task("b", ["a"], provider="codex")))
+        self.run_apply(path, "done\n")
+        self.assertEqual(self.resume(path, "")[0], 0)
+        self.assertEqual(len(self.launches()), 1)
+
+    def test_recovered_task_out_of_attempts_does_not_block_the_shared_worktree_check(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        code, out = self.resume(path, "failed\ndone\n", "--concurrency", "2",
+                                "--worktree", "name:w")
+        self.assertNotEqual(code, 2, out)
+        self.assertIn("b: done", out)
+
+    def test_pending_retry_keeps_the_attempts_it_used(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 2})))
+        self.run_apply(path, "")
+        self.edit_state("a", status="pending", attempts=1, launch={})  # crashed after a failure
+        self.resume(path, "failed\nfailed\nfailed\n")
+        self.assertEqual(len(self.launches()), 2)  # one more attempt, not two
+
+    def test_a_journaled_refusal_is_settled_without_a_hold(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        self.edit_state("a", status="running", launch={"state": "refused", "selector": "name:w"})
+        code, out = self.resume(path, "done\n", "--concurrency", "1", "--worktree", "name:w")
+        self.assertIn("a: failed", out)
+        self.assertIn("b: done", out)
+
+    def test_replayed_then_failed_retry_is_in_the_shared_worktree_check(self):
+        self.in_tmp()
+        lost = '{"ok": false, "error": {"message": "reply lost", "operationId": "op-7"}}'
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          'case "$*" in *--retry-launch*) ;; *) printf \'%s\' \''
+                          + lost + f"' ; exit 3;; esac\n/bin/cat \"{self.reply}\"")
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 2}),
+                                  wf_task("b", provider="codex")))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        code, out = self.resume(path, "failed\n", "--concurrency", "2", "--worktree", "name:w")
+        self.assertEqual(code, 2, out)
+
+    def test_resume_settles_running_tasks_even_when_the_budget_cannot_fit_the_rest(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 2}),
+                                  wf_task("b", ["a"], provider="codex")))
+        (self.tmp / "docs" / "agent").mkdir(parents=True)
+        (self.tmp / "docs" / "agent" / "budget.json").write_text(json.dumps({"profiles": {
+            n: {"max_launches": 2} for n in ("eco", "balanced", "deep")}}))
+        self.run_apply(path, "failed\n")  # a's retry is its second launch: the budget is spent
+        code, out = self.resume(path, "done\n")
+        self.assertIn("a: done", out)  # the answer was read, not refused up front
+
+    def test_pending_task_with_no_attempts_left_is_failed(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 2})))
+        self.run_apply(path, "")
+        self.edit_state("a", status="pending", attempts=1, launch={})
+        Path(path).write_text(json.dumps(wf_data(wf_task("a", provider="codex"))))  # now 1 attempt
+        code, out = self.resume(path, "")
+        self.assertEqual(len(self.launches()), 1, out)
+
+    def test_task_removed_from_the_graph_leaves_the_run_state(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        self.run_apply(path, "done\nfailed\n")
+        Path(path).write_text(json.dumps(wf_data(wf_task("a", provider="codex"))))
+        self.assertEqual(self.resume(path, "")[0], 0)
+        self.assertEqual(self.cli("workflow", "status", path)[0], 0)
+
+    def test_removed_then_readded_unknown_launch_is_never_launched_twice(self):
+        self.in_tmp()
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'case "$*" in *"task b"*) /bin/cat "{self.reply}"; exit 0;; esac\n'
+                          "printf 'connection reset'; exit 3")
+        both = wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex"))
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "")  # a: unknown launch
+        self.resume(path, "failed\n")
+        Path(path).write_text(json.dumps(wf_data(wf_task("b", provider="codex"))))
+        self.resume(path, "done\n")
+        Path(path).write_text(json.dumps(both))
+        self.resume(path, "")
+        self.assertEqual(sum("task a" in x for x in self.launches()), 1)
+
+    def test_replay_unavailable_from_another_directory_is_not_a_retry_risk(self):
+        self.in_tmp()
+        lost = '{"ok": false, "error": {"message": "reply lost", "operationId": "op-7"}}'
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          'case "$*" in *--retry-launch*) ;; *) printf \'%s\' \''
+                          + lost + f"' ; exit 3;; esac\n/bin/cat \"{self.reply}\"")
+        path = self.write(wf_data(wf_task("a", provider="codex", retry={"max_attempts": 2}),
+                                  wf_task("b", provider="codex")))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        other = self.tmp / "elsewhere"
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        os.chdir(other)  # in_tmp restores the original directory afterwards
+        code, out = self.resume(path, "failed\ndone\n", "--concurrency", "2",
+                                "--worktree", "name:w")
+        self.assertNotEqual(code, 2, out)
+
+    def test_edited_running_task_answered_done_does_not_share_a_worktree_with_a_sibling(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        Path(path).write_text(json.dumps(wf_data(
+            wf_task("a", provider="codex", objective="edited"), wf_task("b", provider="codex"))))
+        code, out = self.resume(path, "done\ndone\ndone\n", "--concurrency", "2",
+                                "--worktree", "name:w")
+        self.assertEqual(code, 2, out)  # a may run again beside b: refused before settling
+        self.assertEqual(len(self.launches()), 1)
+
+    def test_edited_running_task_that_cannot_be_routed_is_settled_not_crashed(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "")
+        Path(path).write_text(json.dumps(wf_data(
+            wf_task("a", provider="codex", objective="edited", model="two words"))))
+        code, out = self.resume(path, "done\ndone\n")
+        self.assertNotIn("Traceback", out)
+        self.assertNotIn("KeyError", out)
+        self.assertEqual(json.loads(self.state_file().read_text())["tasks"]["a"]["status"],
+                         "completed")
+
+    def test_status_agrees_with_resume_after_a_failed_unknown_task_leaves_the_graph(self):
+        self.in_tmp()
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'case "$*" in *"task b"*) /bin/cat "{self.reply}"; exit 0;; esac\n'
+                          "printf 'connection reset'; exit 3")
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        self.run_apply(path, "")
+        self.resume(path, "failed\ndone\n")
+        Path(path).write_text(json.dumps(wf_data(wf_task("b", provider="codex"))))
+        self.assertEqual(self.resume(path, "")[0], 0)
+        self.assertEqual(self.cli("workflow", "status", path)[0], 0)
+
+    def test_doc_edited_after_the_preflight_does_not_rerun_beside_a_sibling(self):
+        self.in_tmp()
+        (self.tmp / "spec.md").write_text("one")
+        path = self.write(wf_data(wf_task("a", provider="codex", docs=["spec.md"])))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        Path(path).write_text(json.dumps(wf_data(
+            wf_task("a", provider="codex", docs=["spec.md"]), wf_task("b", provider="codex"))))
+        # the doc changes after the shared-worktree preflight, before a is settled
+        self.fake("orca", f'if [ "$2" = installed ]; then echo two > "{self.tmp}/spec.md"; '
+                          f'/bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'/bin/cat "{self.reply}"')
+        code, out = self.resume(path, "done\ndone\ndone\n", "--concurrency", "2",
+                                "--worktree", "name:w")
+        self.assertEqual(sum("task a" in x for x in self.launches()), 1, out)
+        self.assertIn("next resume", out)
+
+    def test_edited_task_with_a_refused_launch_does_not_block_a_resume(self):
+        self.in_tmp()
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'/bin/cat "{self.reply}"')
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        f = self.state_file()
+        doc = json.loads(f.read_text())
+        doc["tasks"]["a"]["launch"]["state"] = "refused"
+        f.write_text(json.dumps(doc))
+        Path(path).write_text(json.dumps(wf_data(
+            wf_task("a", provider="codex", objective="edited"), wf_task("b", provider="codex"))))
+        code, out = self.resume(path, "done\ndone\n", "--concurrency", "2", "--worktree", "name:w")
+        self.assertNotEqual(code, 2, out)
+
+    def test_status_labels_a_removed_task(self):
+        self.in_tmp()
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'case "$*" in *"task b"*) /bin/cat "{self.reply}"; exit 0;; esac\n'
+                          "printf 'connection reset'; exit 3")
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        self.run_apply(path, "")
+        self.resume(path, "failed\ndone\n")
+        Path(path).write_text(json.dumps(wf_data(wf_task("b", provider="codex"))))
+        self.resume(path, "")
+        out = self.cli("workflow", "status", path)[1]
+        self.assertIn("removed from the workflow", out)
+
+    def test_unroutable_edited_producer_answered_done_is_flagged(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "")
+        Path(path).write_text(json.dumps(wf_data(
+            wf_task("a", provider="codex", objective="edited", model="two words"))))
+        code, out = self.resume(path, "done\n")
+        self.assertIn("cannot be routed", out)
+
+    def test_f1_replayed_edited_producer_holds_its_consumer(self):
+        self.in_tmp()
+        data = lambda obj: wf_data(wf_task("a", provider="codex", objective=obj),
+                                   wf_task("b", ["a"], provider="codex"))
+        path = self.write(data("do a"))
+        self.run_apply(path, "")  # a launched, input ends
+        f = self.state_file()
+        doc = json.loads(f.read_text())
+        doc["tasks"]["a"]["launch"].update(state="unknown", operation_id="op-1")
+        f.write_text(json.dumps(doc))
+        Path(path).write_text(json.dumps(data("edited")))
+        code, out = self.resume(path, "done\ndone\n")
+        self.assertFalse(any("do b" in x or "Task b" in x for x in self.launches()), out)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.cli("workflow", "status", path)[0], 1)
+        code, out = self.resume(path, "done\ndone\n")  # next resume: a again, then b
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.launches()), 4, out)
+
+    def test_f2_late_doc_edit_holds_the_consumer(self):
+        self.in_tmp()
+        (self.tmp / "spec.md").write_text("one")
+        data = wf_data(wf_task("a", provider="codex", docs=["spec.md"]),
+                       wf_task("b", ["a"], provider="codex"))
+        path = self.write(data)
+        self.run_apply(path, "")
+        self.fake("orca", f'if [ "$2" = installed ]; then echo two > "{self.tmp}/spec.md"; '
+                          f'/bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'/bin/cat "{self.reply}"')
+        code, out = self.resume(path, "done\ndone\n")
+        self.assertEqual(len(self.launches()), 1, out)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.cli("workflow", "status", path)[0], 1)
+
+    def test_f2_unroutable_producer_holds_the_consumer(self):
+        self.in_tmp()
+        path = self.write(wf_data(wf_task("a", provider="codex"),
+                                  wf_task("b", ["a"], provider="codex")))
+        self.run_apply(path, "")
+        Path(path).write_text(json.dumps(wf_data(
+            wf_task("a", provider="codex", objective="edited", model="two words"),
+            wf_task("b", ["a"], provider="codex"))))
+        code, out = self.resume(path, "done\ndone\n")
+        self.assertEqual(len(self.launches()), 1, out)
+        self.assertEqual(code, 1, out)
+
+    def test_f3_held_alias_does_not_crash_an_independent_start(self):
+        self.in_tmp()
+        show = ('[ "$2" = show ] && { d="$PWD/wt/$(printf %s "$4" | tr : _)"; mkdir -p "$d"; '
+                'printf \'{"result": {"worktree": {"path": "%s"}}}\' "$d"; exit 0; }')
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{show}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'case "$*" in *UNSURE*) printf "connection reset"; exit 3;; esac\n'
+                          f'/bin/cat "{self.reply}"')
+        path = self.write(wf_data(wf_task("issue-21", provider="codex", objective="UNSURE")))
+        self.run_apply(path, "", None, "--concurrency", "1")
+        Path(path).write_text(json.dumps(wf_data(
+            wf_task("issue-21", provider="codex", objective="UNSURE"),
+            wf_task("21", provider="codex"), wf_task("z", provider="codex"))))
+        code, out = self.resume(path, "failed\ndone\n", "--concurrency", "2")
+        self.assertNotIn("Traceback", out)
+        self.assertNotIn("not ready", out)
+        self.assertTrue(any("worktree name:issue-21" not in x for x in self.launches()[1:]), out)
+        self.assertIn("not launched", out)
+
+    def test_f4_unknown_launch_held_by_name_holds_its_id_alias(self):
+        self.in_tmp()
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'case "$*" in *UNSURE*) printf "connection reset"; exit 3;; esac\n'
+                          f'/bin/cat "{self.reply}"')
+        path = self.write(wf_data(wf_task("a", provider="codex", objective="UNSURE")))
+        self.run_apply(path, "", None, "--concurrency", "1", "--worktree", "name:w")
+        Path(path).write_text(json.dumps(wf_data(
+            wf_task("a", provider="codex", objective="UNSURE"), wf_task("b", provider="codex"))))
+        code, out = self.resume(path, "failed\ndone\n", "--concurrency", "2", "--worktree", "id:w1")
+        self.assertEqual(len(self.launches()), 1, out)  # b shares a's checkout: not launched
+        self.assertIn("not launched", out)
+
+    def test_resume_needs_a_stored_run_and_apply(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.assertEqual(self.cli("workflow", "run", path, "--resume")[0], 2)
+        code, out = self.resume(path, "")
+        self.assertEqual(code, 2)
+        self.assertIn("nothing to resume", out)
+
+    def test_malformed_state_and_bad_state_root_are_refused_not_crashes(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "done\n")
+        f = self.state_file()
+        for doc in ({"version": 1, "tasks": {"a": 5}},
+                    {"version": 1, "tasks": {"a": {"status": "completed"}}},
+                    {"version": 1, "tasks": {"a": {"status": "completed", "attempts": "x"}}},
+                    {"version": 1, "tasks": {"a": {"status": ["x"], "attempts": 1}}}):
+            f.write_text(json.dumps(doc))
+            for argv in (("status", path), ("run", path, "--apply")):
+                code, out = self.cli("workflow", *argv)
+                self.assertEqual(code, 2, out)
+                self.assertIn("run state", out)
+        blocker = self.tmp / "afile"
+        blocker.write_text("x")
+        code, out = self.cli("workflow", "run", path, "--apply",
+                             env=dict(self.env, AGENT_WORKFLOW_STATE_DIR=str(blocker)))
+        self.assertEqual(code, 2, out)
+        self.assertIn("run state directory", out)
+        self.assertEqual(self.cli("workflow", "status", path,
+                                  env=dict(self.env, AGENT_WORKFLOW_STATE_DIR=str(blocker)))[0], 1)
+
+    def test_unreadable_or_foreign_state_is_refused(self):
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        self.run_apply(path, "done\n")
+        f = self.state_file()
+        for text, word in (("{", "unreadable"), (json.dumps({"version": 9, "tasks": {}}), "version"),
+                           (json.dumps({"version": 1, "tasks": {"a": {"status": "weird"}}}),
+                            "unknown status")):
+            f.write_text(text)
+            code, out = self.cli("workflow", "status", path)
+            self.assertEqual(code, 2, out)
+            self.assertIn(word, out)
 
     def test_doctor_lists_every_provider_and_never_fails_on_a_missing_cli(self):
         code, out = self.cli("doctor")  # gemini is absent
