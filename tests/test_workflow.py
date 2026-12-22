@@ -5503,6 +5503,40 @@ class RunControlTests(ProviderAdapterTests):
             with self.assertRaises(wf.wfgraph.runstore.RunStoreError):
                 store.request("cancel", "")
 
+    # ---- round-4 review of #50
+    def test_a_symlink_alias_meets_the_held_checkout(self):
+        self.in_tmp()
+        d, _ = self.git_repo("real4")
+        alias = self.tmp / "alias4"
+        alias.symlink_to(d)
+        path = self.write(wf_data(wf_task("a", provider="codex", budget={"max_minutes": 1}),
+                                  wf_task("b", provider="codex")))
+        self.env["AW_PROFILE"] = "deep"
+        with mock.patch.object(wf, "_ask_completion", side_effect=wf.AnswerTimeout()):
+            self.run_apply(path, "", None, "--worktree", f"path:{alias}", "--concurrency", "1")
+        self.resume(path, "done\n", "--worktree", f"path:{alias}", "--concurrency", "2")
+        self.assertEqual(len(self.launches()), 1)  # b is not launched into a's held checkout
+
+    def test_the_first_wait_verifies_in_the_checkout_the_task_was_launched_in(self):
+        self.in_tmp()
+        x, _ = self.git_repo("x4")
+        y, _ = self.git_repo("y4")
+        alias = self.tmp / "alias5"
+        alias.symlink_to(x)
+        path = self.write(wf_data(wf_task("a", provider="codex")))
+        seen = []
+        def fake(task, commit, selector, env, peers=None):
+            seen.append(selector)
+            return {"ok": True, "commit": None, "checks": [], "reasons": []}
+        def wait(*a, **k):
+            alias.unlink()
+            alias.symlink_to(y)  # the mapping moves while the agent works
+            return True
+        with mock.patch.object(wf, "_ask_completion", side_effect=wait), \
+                mock.patch.object(wf, "_verify_done", side_effect=fake):
+            self.run_apply(path, "", None, "--worktree", f"path:{alias}")
+        self.assertEqual(seen, [f"path:{x.resolve()}"])
+
     def test_exhausted_quota_pauses_the_run_before_launching(self):
         self.in_tmp()
         path = self.two()

@@ -3772,12 +3772,14 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
 
     def spot(sel: str) -> str:  # the checkout a selector names: aliases (name:, id:) meet
         if sel not in spots:
-            spots[sel] = str(_selector_repo(sel, env) or sel)
+            repo = _selector_repo(sel, env)
+            spots[sel] = str(Path(repo).resolve()) if repo else sel  # symlink aliases meet
         return spots[sel]
     sched = wfgraph.Scheduler(data, args.concurrency)
     tasks = {t["id"]: t for t in data["tasks"]}
     stopped = False
     timedout: set = set()  # answered by the clock: never retried
+    launched_in: dict = {}  # tid -> the resolved checkout this run launched it in
     tainted: list = []  # timed out: input is untagged, so a late reply could settle another task
     _read_budget_json(_verified_file(home, env, scope), "evidence log")  # refuse an unreadable log before launching
     state = (resumed or store.new(data)) if store else None
@@ -4070,13 +4072,16 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             if not args.apply:
                 dry.append(tid)  # a dry run assumes success, after the whole batch has started
                 continue
-            where = _selector_repo(selector[tid], env)  # this attempt's checkout, not the last one's
+            # this attempt's checkout; a lookup that fails now falls back to the one the preflight
+            # resolved, so completion is never checked against whatever the name maps to later
+            where = _selector_repo(selector[tid], env) or bases.get(tid)
             if where:
                 bases[tid] = where
+                launched_in[tid] = f"path:{Path(where).resolve()}"
             else:
                 bases.pop(tid, None)
-            journal(tid, state="launching", cmd=ln["cmd"],
-                    selector=f"path:{Path(where).resolve()}" if where else _absolute_selector(selector[tid]),
+                launched_in[tid] = _absolute_selector(selector[tid])
+            journal(tid, state="launching", cmd=ln["cmd"], selector=launched_in[tid],
                     cwd=str(base),
                     host=_host_key(env), attempt=sched.attempts[tid], operation_id=None,
                     reference=None, inputs=(wfgraph.runstore.fingerprints(data, base, bases)[tid]["inputs"]
@@ -4114,7 +4119,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 print("end of input: stopping; launched tasks are left running")
                 stopped = True
                 break
-            ok = verify_claim(tid, ok)
+            ok = verify_claim(tid, ok, launched_in.get(tid))  # where it ran, not today's mapping
             if ok is None:
                 stopped = True
                 break
