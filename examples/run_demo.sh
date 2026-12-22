@@ -92,3 +92,12 @@ cp "$(dirname "$0")/workflow.example.json" "$T/workflow.json"
 
 echo; echo "### Report: launch counts only; tokens and cost are not measured"
 run report --home "$H"
+
+echo; echo "### exec and inspect: small output verbatim, big output as an excerpt plus an artifact"
+(cd "$T" && run exec -- echo "short output is shown as it is")
+(cd "$T" && run exec --mode test -- python3 -c "
+for i in range(3000): print('FAIL: test_x' if i == 1500 else 'ok %d' % i)
+raise SystemExit(1)")
+ID="$(ls "$T/state/artifacts" | sed 's/\.log$//' | head -1)"
+run inspect "$ID" --lines 1500:1503
+run inspect "$ID" --grep FAIL --max-matches 5

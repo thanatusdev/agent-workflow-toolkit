@@ -31,8 +31,8 @@ $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply
   task-handoff: install (1 file)
   task-sizing: install (1 file)
 
-Applied to 2 file(s) and 4 skill(s). Backup id: 20261222T181134Z
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261222T181134Z --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261222T183218Z
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261222T183218Z --apply
 [exit 0]
 
 $ workflow.py check-global --home <tmp>/home --targets claude,codex
@@ -109,8 +109,8 @@ $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply --
   task-handoff: no change (already current)
   task-sizing: update in place (1 file changed)
 
-Applied to 1 skill(s). Backup id: 20261222T181135Z
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261222T181135Z --apply
+Applied to 1 skill(s). Backup id: 20261222T183219Z
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261222T183219Z --apply
 [exit 0]
 
 ### Precedence problem: a Codex override file hides AGENTS.md
@@ -134,20 +134,20 @@ $ workflow.py uninstall-global --home <tmp>/home --targets claude,codex --apply
   task-handoff: remove the files agent-workflow installed
   task-sizing: remove the files agent-workflow installed
 
-Applied to 2 file(s) and 4 skill(s). Backup id: 20261222T181135Z-1
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261222T181135Z-1 --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261222T183219Z-1
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261222T183219Z-1 --apply
 [exit 0]
 --- CLAUDE.md after uninstall ---
 # My personal preferences
 Use British spelling.
 
 $ workflow.py backups --home <tmp>/home
-20261222T181134Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
-20261222T181135Z  install-global  <tmp>/home/.agents/skills/task-sizing/SKILL.md
-20261222T181135Z-1  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
+20261222T183218Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
+20261222T183219Z  install-global  <tmp>/home/.agents/skills/task-sizing/SKILL.md
+20261222T183219Z-1  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
 [exit 0]
 
-$ workflow.py restore 20261222T181135Z-1 --home <tmp>/home --apply
+$ workflow.py restore 20261222T183219Z-1 --home <tmp>/home --apply
 <tmp>/home/.claude/CLAUDE.md: restore previous content
 <tmp>/home/.codex/AGENTS.md: restore previous content
 <tmp>/home/.claude/skills/task-handoff/SKILL.md: restore previous content
@@ -159,7 +159,7 @@ $ workflow.py restore 20261222T181135Z-1 --home <tmp>/home --apply
 <tmp>/home/.agents/skills/task-sizing/SKILL.md: restore previous content
 <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json: restore previous content
 
-Restored. The state before this restore is saved as backup 20261222T181135Z-2.
+Restored. The state before this restore is saved as backup 20261222T183220Z.
 [exit 0]
 --- CLAUDE.md after restore (first 4 lines) ---
 # My personal preferences
@@ -236,7 +236,7 @@ Dry run: nothing downloaded. --apply runs the command(s) above: npx fetches skil
 $ workflow.py new-task <tmp>/new-repo T-1 --home <tmp>/home --apply
   create docs/agent/tasks/T-1/TASK.md
   create docs/agent/tasks/T-1/HANDOFF.md
-  base dc156fb, branch feat/T-1
+  base b4b1d77, branch feat/T-1
 
 Created. Commit these files on the task's branch.
 [exit 0]
@@ -444,4 +444,82 @@ Comparison: single-agent vs eco / balanced / deep
   elapsed time: not measured
   single-agent baseline: not measured (no run recorded without the workflow)
   Providers do not expose these to the toolkit, so no saving is claimed. See README, Measuring.
+[exit 0]
+
+### exec and inspect: small output verbatim, big output as an excerpt plus an artifact
+
+$ workflow.py exec -- echo short output is shown as it is
+short output is shown as it is
+[exit 0]
+
+$ workflow.py exec --mode test -- python3 -c 
+for i in range(3000): print('FAIL: test_x' if i == 1500 else 'ok %d' % i)
+raise SystemExit(1)
+2: ok 0
+3: ok 1
+4: ok 2
+5: ok 3
+6: ok 4
+7: ok 5
+8: ok 6
+9: ok 7
+10: ok 8
+11: ok 9
+12: ok 10
+13: ok 11
+14: ok 12
+15: ok 13
+16: ok 14
+17: ok 15
+18: ok 16
+19: ok 17
+20: ok 18
+21: ok 19
+… 2950 lines omitted …
+--- test summary ---
+1502: FAIL: test_x
+--- tail ---
+2972: ok 2970
+2973: ok 2971
+2974: ok 2972
+2975: ok 2973
+2976: ok 2974
+2977: ok 2975
+2978: ok 2976
+2979: ok 2977
+2980: ok 2978
+2981: ok 2979
+2982: ok 2980
+2983: ok 2981
+2984: ok 2982
+2985: ok 2983
+2986: ok 2984
+2987: ok 2985
+2988: ok 2986
+2989: ok 2987
+2990: ok 2988
+2991: ok 2989
+2992: ok 2990
+2993: ok 2991
+2994: ok 2992
+2995: ok 2993
+2996: ok 2994
+2997: ok 2995
+2998: ok 2996
+2999: ok 2997
+3000: ok 2998
+3001: ok 2999
+[aw exec] exit 1; full output: <tmp>/state/artifacts/20261222T183223Z-python3-758afb.log
+[exit 1]
+
+$ workflow.py inspect 20261222T183223Z-python3-758afb --lines 1500:1503
+1500: ok 1498
+1501: ok 1499
+1502: FAIL: test_x
+1503: ok 1501
+[exit 0]
+
+$ workflow.py inspect 20261222T183223Z-python3-758afb --grep FAIL --max-matches 5
+1: [aw exec] python3 -c '\nfor i in range(3000): print('"'"'FAIL: test_x'"'"' if i == 1500 else '"'"'ok %d'"'"' % i)\nraise SystemExit(1)'; cwd <tmp>; started 2026-12-22T18:32:23Z
+1502: FAIL: test_x
 [exit 0]

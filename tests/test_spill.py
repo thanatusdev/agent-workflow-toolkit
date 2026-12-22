@@ -1,0 +1,311 @@
+"""Tests for `exec` and `inspect` (scripts/wfspill.py and cmd_exec/cmd_inspect). Children are
+`python -c` programs; the state dir is a temp AGENT_WORKFLOW_STATE_DIR."""
+import contextlib
+import errno
+import io
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import workflow as wf  # noqa: E402
+import wfspill  # noqa: E402
+
+PY = sys.executable
+
+
+class SpillBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="aw-spill-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.state = self.tmp / "state"
+        self.env = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.tmp / "home"),
+                    "AGENT_WORKFLOW_STATE_DIR": str(self.state)}
+        self.art = self.state / "artifacts"
+
+    def run_aw(self, *argv):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = wf.main(list(argv), env=self.env)
+        return code, buf.getvalue()
+
+    def exec(self, script, *opts, mode=None):
+        extra = ["--mode", mode] if mode else []
+        return self.run_aw("exec", *extra, *opts, "--", PY, "-c", script)
+
+    def logs(self):
+        return sorted(self.art.glob("*.log")) if self.art.is_dir() else []
+
+
+class SmallOutput(SpillBase):
+    def test_verbatim_no_artifact(self):
+        for rc in (0, 4):
+            code, out = self.exec(f"print('a');print('b');print('c');raise SystemExit({rc})")
+            self.assertEqual((code, out), (rc, "a\nb\nc\n"))
+        self.assertEqual(list(self.art.glob("*")) if self.art.exists() else [], [])
+
+    def test_stderr_merged_and_ansi_stripped(self):
+        code, out = self.exec("import sys;print('\\x1b[31mred\\x1b[0m');"
+                              "sys.stdout.flush();print('err',file=sys.stderr)")
+        self.assertEqual(out, "red\nerr\n")
+
+
+class Oversized(SpillBase):
+    BIG = ("for i in range(5000):\n"
+           "    print('FAIL: test_x' if i == 2500 else 'Traceback (most recent call last)' "
+           "if i == 2501 else 'line %d' % i)\n")
+
+    def check(self, rc, mode=None, body=None):
+        code, out = self.exec((body or self.BIG) + f"raise SystemExit({rc})", mode=mode)
+        self.assertEqual(code, rc)
+        self.assertLess(len(out.encode()), wfspill.DEFAULT_MAX_BYTES)
+        logs = self.logs()
+        self.assertEqual(len(logs), 1)
+        self.assertIn(str(logs[0]), out)
+        self.assertEqual(list(self.art.glob(".*.tmp")), [])
+        self.assertEqual(stat.S_IMODE(self.art.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(logs[0].stat().st_mode), 0o600)
+        return out, logs[0].read_text()
+
+    def test_failing_test_run(self):
+        out, log = self.check(1, mode="test")
+        self.assertIn("FAIL: test_x", out)
+        self.assertIn("Traceback", out)
+        self.assertIn("omitted", out)
+        self.assertEqual(sum(1 for ln in log.splitlines() if ln.startswith("line ")), 4998)
+        self.assertIn("[aw exec] exit 1; 5000 lines", log)
+
+    def test_exit_zero(self):
+        out, _ = self.check(0)
+        self.assertIn("FAIL: test_x", out)
+
+    def test_diagnostic_line_numbers_match_the_file(self):
+        out, log = self.check(1)
+        n = int(re.search(r"^(\d+): FAIL: test_x", out, re.M).group(1))
+        self.assertEqual(log.splitlines()[n - 1], "FAIL: test_x")
+
+    def test_build_errors_and_overflow_note(self):
+        out, _ = self.check(2, mode="build", body="for i in range(3000):\n"
+                            "    print('src/a.c:%d: error: boom %d' % (i, i))\n")
+        self.assertIn("error: boom 10\n", out)
+        self.assertRegex(out, r"\d+ more error/warning lines not shown; aw inspect \S+ --grep")
+
+    def test_large_git_diff(self):
+        if not shutil.which("git"):
+            self.skipTest("git missing")
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        g = lambda *a: subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)
+        g("init", "-q")
+        for i in range(50):
+            (repo / f"f{i}.txt").write_text("one\n")
+        g("add", ".")
+        g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x")
+        for i in range(50):
+            (repo / f"f{i}.txt").write_text("one\n" + "two\n" * 20)
+        cwd = os.getcwd()
+        os.chdir(repo)
+        self.addCleanup(os.chdir, cwd)
+        code, out = self.run_aw("exec", "--", "git", "--no-pager", "diff")
+        self.assertEqual(code, 0)
+        for i in range(50):
+            self.assertIn(f"diff --git a/f{i}.txt b/f{i}.txt", out)
+        self.assertIn("50 files changed", out)
+        self.assertEqual(wfspill.detect_mode(["git", "diff"]), "diff")
+
+    def test_search_counts(self):
+        out, _ = self.check(0, mode="search", body="for i in range(2000):\n"
+                            "    print('a.py:%d:x' % i if i % 2 else 'b.py:%d:x' % i)\n")
+        self.assertRegex(out, r"1000 a\.py")
+
+
+class ArtifactCap(SpillBase):
+    def test_cap(self):
+        code, out = self.exec("import sys\nfor i in range(20000): print('x' * 50)\n"
+                              "raise SystemExit(7)", "--artifact-cap", "10000")
+        self.assertEqual(code, 7)
+        self.assertIn("ARTIFACT CAPPED at", out)
+        (log,) = self.logs()
+        text = log.read_text()
+        self.assertIn("ARTIFACT CAPPED", text.splitlines()[-1])
+        self.assertLess(len(text), 10000 + 400)
+        self.assertIn("20000 lines", text)
+
+
+class CaptureFailure(SpillBase):
+    BODY = "for i in range(500): print(i)\nraise SystemExit(3)"
+
+    def check(self):
+        code, out = self.exec(self.BODY)
+        self.assertEqual(code, 3)
+        self.assertIn("WARNING: full output was NOT saved", out)
+        self.assertIn("499", out)
+        self.assertEqual(self.logs(), [])
+        if self.art.is_dir() and not self.art.is_symlink():
+            self.assertEqual(list(self.art.glob(".*")), [])
+
+    def test_artifacts_is_a_file(self):
+        self.state.mkdir()
+        self.art.write_text("x")
+        self.check()
+
+    def test_artifacts_is_a_symlink(self):
+        self.state.mkdir()
+        (self.tmp / "elsewhere").mkdir()
+        self.art.symlink_to(self.tmp / "elsewhere")
+        self.check()
+        self.assertEqual(list((self.tmp / "elsewhere").iterdir()), [])
+
+    def test_enospc_on_replace(self):
+        with mock.patch("os.replace", side_effect=OSError(errno.ENOSPC, "no space")):
+            self.check()
+
+    def test_enospc_on_write(self):
+        real = os.write
+
+        def bad(fd, data):
+            if b"[aw exec]" not in data:
+                raise OSError(errno.ENOSPC, "no space")
+            return real(fd, data)
+        with mock.patch("os.write", side_effect=bad):
+            self.check()
+
+
+class Inspect(SpillBase):
+    def make(self, n=300, width=0):
+        self.art.mkdir(parents=True, mode=0o700)
+        p = self.art / "a-1.log"
+        p.write_text("".join(f"line {i}{'z' * width}\n" for i in range(1, n + 1)))
+        return p
+
+    def test_span(self):
+        self.make()
+        code, out = self.run_aw("inspect", "a-1", "--lines", "10:20")
+        self.assertEqual(code, 0)
+        rows = out.splitlines()
+        self.assertEqual(len(rows), 11)
+        self.assertEqual(rows[0], "10: line 10")
+
+    def test_default_is_first_100(self):
+        self.make()
+        self.assertEqual(len(self.run_aw("inspect", "a-1.log")[1].splitlines()), 100)
+
+    def test_span_capped(self):
+        self.make(900)
+        code, out = self.run_aw("inspect", "a-1", "--lines", "1:100000")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(out.splitlines()), 501)
+        self.assertIn("capped to 500", out)
+
+    def test_grep_max_matches(self):
+        self.make()
+        code, out = self.run_aw("inspect", "a-1", "--grep", "line 1", "--max-matches", "5")
+        self.assertEqual(code, 0)
+        self.assertEqual(len([r for r in out.splitlines() if re.match(r"\d+: ", r)]), 5)
+        self.assertRegex(out, r"\d+ more matches not shown")
+        self.assertEqual(self.run_aw("inspect", "a-1", "--grep", "nomatch")[0], 1)
+        self.assertEqual(self.run_aw("inspect", "a-1", "--grep", "LINE 7$", "--ignore-case")[0], 0)
+
+    def test_past_end(self):
+        self.make(10)
+        self.assertEqual(self.run_aw("inspect", "a-1", "--lines", "50:60")[0], 1)
+
+    def test_long_lines_and_total_cap(self):
+        self.make(400, width=1500)
+        code, out = self.run_aw("inspect", "a-1", "--lines", "1:400")
+        self.assertLessEqual(len(out.encode()), wfspill.INSPECT_MAX_BYTES + 200)
+        self.assertIn("cut at 64 KiB", out)
+        (self.art / "b-1.log").write_text("q" * 5000 + "\n")
+        _, out = self.run_aw("inspect", "b-1")
+        self.assertIn("…[+3000 chars]", out)
+
+    def test_refusals(self):
+        self.make()
+        outside = self.tmp / "x.log"
+        outside.write_text("x\n")
+        (self.art / "link.log").symlink_to(outside)
+        (self.art / "adir").mkdir()
+        for arg in ("../x", str(outside), "link.log", "adir", "a/b", "missing", ".hidden"):
+            code, out = self.run_aw("inspect", arg)
+            self.assertEqual(code, 2, arg)
+            self.assertIn("Refused", out)
+        self.assertEqual(self.run_aw("inspect", "a-1", "--lines", "5")[0], 2)
+        self.assertEqual(self.run_aw("inspect", "a-1", "--grep", "(")[0], 2)
+
+    def test_full_path_in_dir_ok(self):
+        p = self.make()
+        self.assertEqual(self.run_aw("inspect", str(p), "--lines", "1:2")[0], 0)
+
+    def test_roundtrip_with_exec(self):
+        _, out = self.exec("for i in range(1000): print('row', i)")
+        name = self.logs()[0].name
+        code, out = self.run_aw("inspect", name, "--grep", "row 999")
+        self.assertEqual(code, 0)
+        self.assertIn("row 999", out)
+
+
+class OtherCases(SpillBase):
+    def test_missing_command(self):
+        code, out = self.run_aw("exec", "--", "aw-no-such-cmd-xyz")
+        self.assertEqual(code, 127)
+        code, out = self.run_aw("exec", "--", "make test")
+        self.assertEqual(code, 127)
+        self.assertIn("split the words", out)
+
+    @unittest.skipIf(os.name != "posix", "POSIX signals")
+    def test_signal_exit(self):
+        code, out = self.exec("import os,signal;os.kill(os.getpid(), signal.SIGTERM)")
+        self.assertEqual(code, 128 + 15)
+        self.assertIn("killed by signal 15", out)
+
+    def test_not_executable(self):
+        f = self.tmp / "noexec"
+        f.write_text("x")
+        self.assertEqual(self.run_aw("exec", "--", str(f))[0], 126)
+
+    def test_no_shell(self):
+        code, out = self.run_aw("exec", "--", PY, "-c", "import sys;print(sys.argv[1:])",
+                                "$(echo hi)", ";", "*", "a b")
+        self.assertEqual(out.strip(), "['$(echo hi)', ';', '*', 'a b']")
+
+    def test_own_refusals_are_125(self):
+        self.assertEqual(self.run_aw("exec")[0], 125)
+        self.assertEqual(self.run_aw("exec", "--")[0], 125)
+        code, out = self.run_aw("exec", "--max-lines", "0", "--", "true")
+        self.assertEqual((code, "Refused" in out), (125, True))
+
+    def test_command_flags_are_not_parsed(self):
+        code, out = self.run_aw("exec", "--", PY, "-c", "print(1)", "--mode", "nope")
+        self.assertEqual((code, out), (0, "1\n"))
+
+
+class Pure(unittest.TestCase):
+    def test_detect_mode(self):
+        for argv, mode in ((["rg", "x"], "search"), (["/usr/bin/pytest"], "test"),
+                           (["python3", "-m", "unittest"], "test"), (["make", "all"], "build"),
+                           (["git", "log", "-p"], "diff"), (["git", "status"], "generic"),
+                           (["cargo", "build"], "build"), (["ruff", "check"], "lint"),
+                           (["echo"], "generic")):
+            self.assertEqual(wfspill.detect_mode(argv), mode, argv)
+
+    def test_sanitize(self):
+        self.assertEqual(wfspill.sanitize(b"\x1b[1;31mx\x1b[0m\x1b]0;t\x07y\x00\r\n"), "xy\n")
+        self.assertEqual(wfspill.sanitize(b"10%\r50%\r100%\n"), "100%\n")
+        self.assertEqual(wfspill.sanitize(b"a\tb\xff\n"), "a\tb\ufffd\n")
+
+    def test_names(self):
+        self.assertIsNone(wfspill.bare_artifact_name("../x"))
+        self.assertIsNone(wfspill.bare_artifact_name("a..b"))
+        n = wfspill.artifact_name("T", "/bin/my cmd;x", "abc123")
+        self.assertEqual(n, "T-my_cmd_x-abc123")
+
+
+if __name__ == "__main__":
+    unittest.main()

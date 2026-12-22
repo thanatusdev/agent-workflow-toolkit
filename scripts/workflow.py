@@ -34,6 +34,7 @@ sys.dont_write_bytecode = True  # importing the package must not write __pycache
 try:
     import wfbudget  # noqa: E402
     import wfreport  # noqa: E402
+    import wfspill  # noqa: E402
     import wfgraph  # noqa: E402
     import wfreview  # noqa: E402
 finally:
@@ -2097,6 +2098,208 @@ def cmd_usage(args, env: dict, home: Path) -> int:
               + (", ".join(f"{k} {v}" for k, v in sorted(roles.items(), key=str)) or "none")
               + (f" (repo {_visible(str(other))})" if other else ""))
     return OK
+
+
+EXEC_REFUSED = 125  # exec's own refusals: 2 would look like the child's exit code
+
+
+def _artifacts_dir(home: Path, env: dict) -> Path:
+    return state_dir(home, env) / "artifacts"
+
+
+def _open_spool(adir: Path, name: str):
+    """(fd, tmp path) of a new private spool file; OSError if the directory is unusable."""
+    sd = adir.parent
+    sd.mkdir(parents=True, exist_ok=True)
+    if adir.is_symlink() or sd.is_symlink():
+        raise OSError("the artifacts directory is a symlink")
+    adir.mkdir(mode=0o700, exist_ok=True)
+    if not adir.is_dir() or adir.is_symlink():
+        raise OSError("the artifacts path is not a directory")
+    tmp = adir / f".{name}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    return os.open(tmp, flags, 0o600), tmp
+
+
+def cmd_exec(args, env: dict, home: Path) -> int:
+    """Run a command with its argv untouched; print small output verbatim, else an excerpt and
+    the path of the full output. Returns the child's exit code (125: exec's own refusal)."""
+    argv = list(args.command)
+    try:
+        if not argv:
+            raise Refused("no command; usage: aw exec [options] -- CMD [ARGS...]")
+        for flag in ("max_lines", "max_bytes", "artifact_cap"):
+            if getattr(args, flag) < 1:
+                raise Refused(f"--{flag.replace('_', '-')} must be at least 1")
+    except Refused as exc:
+        print(f"Refused: {exc}")
+        return EXEC_REFUSED
+    mode = wfspill.detect_mode(argv) if args.mode == "auto" else args.mode
+    try:
+        proc = subprocess.Popen(argv, shell=False, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except FileNotFoundError:
+        hint = "; split the words: aw exec -- " + argv[0] if " " in argv[0] else ""
+        print(f"[aw exec] command not found: {argv[0]!r}{hint}")
+        return 127
+    except PermissionError:
+        print(f"[aw exec] permission denied: {argv[0]!r}")
+        return 126
+    except OSError as exc:
+        print(f"[aw exec] cannot run {argv[0]!r}: {exc}")
+        return 126
+    started = dt.datetime.now(dt.timezone.utc)
+    name = wfspill.artifact_name(started.strftime("%Y%m%dT%H%M%SZ"), argv[0],
+                                 os.urandom(3).hex())
+    adir = _artifacts_dir(home, env)
+    exc_excerpt = wfspill.Excerpt(mode)
+    buf: list[str] | None = []
+    buf_bytes = total_bytes = written = 0
+    fd, tmp, capped, failure = None, None, False, None
+
+    def fail(reason):
+        nonlocal fd, tmp, failure, buf
+        failure = failure or str(reason)
+        buf = None
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            fd = None
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            tmp = None
+
+    def write(text: str) -> None:
+        nonlocal written, capped
+        if fd is None or capped:
+            return
+        data = text.encode("utf-8")
+        if written + len(data) > args.artifact_cap:
+            capped = True
+            return
+        try:
+            os.write(fd, data)  # short writes on a regular file are not expected
+            written += len(data)
+        except OSError as exc:
+            fail(exc)
+
+    header = wfspill.sanitize((f"[aw exec] {shlex.join(argv)}; cwd {os.getcwd()}; started "
+                               f"{started.strftime('%Y-%m-%dT%H:%M:%SZ')}").replace(
+                                   "\n", "\\n").encode("utf-8"))  # exactly one line
+    n_lines = 0
+    interrupted = False
+    try:
+        for raw in iter(lambda: proc.stdout.readline(wfspill.READ_CHUNK), b""):
+            line = wfspill.sanitize(raw)
+            n_lines += 1
+            total_bytes += len(line.encode("utf-8"))
+            exc_excerpt.add(line)
+            if buf is not None:
+                buf.append(line)
+                buf_bytes += len(line.encode("utf-8"))
+                if n_lines > args.max_lines or buf_bytes > args.max_bytes:
+                    try:
+                        fd, tmp = _open_spool(adir, name)
+                        os.write(fd, header.encode("utf-8"))
+                    except OSError as exc:
+                        fail(exc)
+                    else:
+                        for b in buf:
+                            write(b)
+                        buf = None
+            else:
+                write(line)
+    except KeyboardInterrupt:
+        interrupted = True
+    code = proc.wait()
+    if proc.stdout:
+        proc.stdout.close()
+    note = ""
+    if code < 0:
+        note = f" (killed by signal {-code})"
+        code = 128 + (-code)
+    elif interrupted:
+        note = " (interrupted)"
+    if buf is not None:  # small: nothing was spooled, nothing is saved
+        sys.stdout.write("".join(buf))
+        if note:
+            print(f"[aw exec] exit {code}{note}")
+        return code
+    trailer = f"[aw exec] exit {code}; {n_lines} lines, {total_bytes} bytes"
+    cap_note = f"; ARTIFACT CAPPED at {written} of {total_bytes} bytes" if capped else ""
+    path = None
+    if fd is not None:
+        try:
+            os.write(fd, (trailer + cap_note + "\n").encode("utf-8"))
+            os.fsync(fd)
+            os.close(fd)
+            fd = None
+            path = adir / f"{name}.log"
+            os.replace(tmp, path)
+            tmp = None
+        except OSError as exc:
+            fail(exc)
+            path = None
+    out = exc_excerpt.render(name if path else None)
+    print("\n".join(out))
+    if path is None:
+        print(f"[aw exec] WARNING: full output was NOT saved ({failure}); excerpt only")
+        print(f"[aw exec] exit {code}{note}")
+    else:
+        print(f"[aw exec] exit {code}{note}; full output: {path}{cap_note}")
+    return code
+
+
+def _resolve_artifact(arg: str, adir: Path) -> Path:
+    """The artifact file a name or path refers to; Refused unless it is a regular file, not a
+    symlink, directly inside the artifacts directory."""
+    if not adir.is_dir() or adir.is_symlink():
+        raise Refused(f"no artifacts directory at {adir}; nothing has been saved yet")
+    if "/" in arg or os.sep in arg:
+        cand = Path(arg).expanduser()
+        if Path(os.path.realpath(cand.parent)) != Path(os.path.realpath(adir)):
+            raise Refused(f"{arg} is not inside {adir}")
+    else:
+        if wfspill.bare_artifact_name(arg) is None:
+            raise Refused(f"{arg!r} is not an artifact name")
+        cand = adir / arg
+        if not os.path.lexists(cand) and os.path.lexists(adir / (arg + ".log")):
+            cand = adir / (arg + ".log")
+    try:
+        st = cand.lstat()
+    except OSError:
+        raise Refused(f"no artifact {arg!r} in {adir}") from None
+    if not stat.S_ISREG(st.st_mode):
+        raise Refused(f"{cand} is not a regular file (symlinks are refused)")
+    return cand
+
+
+def cmd_inspect(args, env: dict, home: Path) -> int:
+    """Read-only: bounded, numbered lines or grep matches from a saved exec artifact."""
+    path = _resolve_artifact(args.artifact, _artifacts_dir(home, env))
+    if not 1 <= args.max_matches <= wfspill.INSPECT_MAX_MATCHES:
+        raise Refused(f"--max-matches must be 1..{wfspill.INSPECT_MAX_MATCHES}")
+    try:
+        span = wfspill.parse_span(args.lines) if args.lines else None
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except ValueError as exc:
+        raise Refused(str(exc)) from None
+    except OSError as exc:
+        raise Refused(f"cannot open {path}: {exc}") from None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            lines = (wfspill.sanitize(r) for r in iter(lambda: fh.readline(wfspill.READ_CHUNK),
+                                                      b""))
+            try:
+                out, status = wfspill.inspect_lines(lines, span, args.grep, args.max_matches,
+                                                    args.ignore_case)
+            except re.error as exc:
+                raise Refused(f"bad --grep pattern: {exc}") from None
+    except OSError as exc:
+        raise Refused(f"cannot read {path}: {exc}") from None
+    print("\n".join(out))
+    return OK if status == "ok" else CHANGES
 
 
 def cmd_report(args, env: dict, home: Path) -> int:
@@ -4657,6 +4860,26 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--complexity", default="medium",
                            choices=sorted(wfreview.DEFAULT_POLICY),
                            help="gate: round limits for a new review (default: medium)")
+    p = common(sub.add_parser("exec", help="run a command; print small output verbatim, else an "
+                                           "excerpt and the path of the full output (put the "
+                                           "command after --); exits with the command's code"),
+               targets=False)
+    p.add_argument("--mode", choices=list(wfspill.MODES), default="auto",
+                   help="how to pick diagnostic lines (default: auto, from the command)")
+    p.add_argument("--max-lines", type=int, default=wfspill.DEFAULT_MAX_LINES,
+                   help="print up to this many lines inline (default: %(default)s)")
+    p.add_argument("--max-bytes", type=int, default=wfspill.DEFAULT_MAX_BYTES,
+                   help="print up to this many bytes inline (default: %(default)s)")
+    p.add_argument("--artifact-cap", type=int, default=wfspill.DEFAULT_ARTIFACT_CAP,
+                   metavar="BYTES", help="stop saving past this size (default: 50 MiB)")
+    p = common(sub.add_parser("inspect", help="read bounded lines or grep matches from a saved "
+                                              "exec artifact"), targets=False)
+    p.add_argument("artifact", help="artifact name (as printed by exec) or its path")
+    p.add_argument("--lines", metavar="START:END", help="1-based inclusive span (max 500 lines; "
+                   "default 1:100)")
+    p.add_argument("--grep", metavar="PATTERN", help="regular expression to match")
+    p.add_argument("--max-matches", type=int, default=wfspill.INSPECT_DEFAULT_MATCHES)
+    p.add_argument("--ignore-case", action="store_true")
     common(sub.add_parser("report", help="launch counts per budget profile from the local "
                                          "ledgers; tokens and cost print as not measured"),
            targets=False)
@@ -4771,7 +4994,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None, env: dict | None = None) -> int:
     ap = build_parser()
+    exec_cmd: list[str] = []
+    raw0 = list(sys.argv[1:] if argv is None else argv)
+    if raw0[:1] == ["exec"] and "--" in raw0:  # the command's own words are never parsed
+        i = raw0.index("--")
+        argv, exec_cmd = raw0[:i], raw0[i + 1:]
     args, extra = ap.parse_known_args(argv)
+    if args.cmd == "exec":
+        args.command = exec_cmd
     if extra:
         # Python before 3.12 fills the optional positionals with nothing before an option, so
         # words after it are left over; re-read `start` with its own intermixed parser. Words
@@ -4802,7 +5032,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         handler = {"check-global": cmd_check_global, "backups": cmd_backups,
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt, "route": cmd_route, "usage": cmd_usage, "report": cmd_report, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch,
+                   "prompt": cmd_prompt, "route": cmd_route, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch,
                    "review": cmd_review, "review-gate": cmd_review_gate,
                    "review-record": cmd_review_record, "install-extras": cmd_install_extras,
                    "workflow": cmd_workflow}[args.cmd]
