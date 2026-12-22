@@ -20,6 +20,7 @@ from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import wfroles  # noqa: E402
 import workflow as wf  # noqa: E402
 
 RULES = wf.RULES_FILE.read_text(encoding="utf-8")
@@ -1082,6 +1083,294 @@ class RouteTests(Base):
         for tiers in wf.ROUTES.values():
             for agent, *_ in tiers:
                 self.assertIn(agent, wf.CLIS)
+
+
+@unittest.skipUnless(shutil.which("git"), "git is required")
+class RoutingBase(Base):
+    """A temp git repo as cwd, so no real project routing.json is read."""
+
+    def setUp(self):
+        super().setUp()
+        self.repo = self.tmp / "proj"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        cwd = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, cwd)
+        self.gfile = self.home / ".config" / "agent-workflow" / "routing.json"
+        self.pfile = self.repo / ".agent-workflow" / "routing.json"
+
+    def put(self, path, doc):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(doc if isinstance(doc, str) else json.dumps(doc), "utf-8")
+
+    def kv(self, *argv):
+        code, out = self.cli("route", *argv)
+        return code, dict(line.split(": ", 1) for line in out.splitlines() if ": " in line)
+
+
+class RoleResolutionTests(RoutingBase):
+    def test_every_role_resolves_under_each_preset(self):
+        for preset in wfroles.PRESETS:
+            for role in wfroles.ROLES:
+                code, kv = self.kv("--role", role, "--preset", preset)
+                want = wfroles.BUILTIN[preset][role]
+                self.assertEqual(code, wf.OK, (preset, role))
+                self.assertEqual((kv["agent"], kv["model"], kv["effort"]), want)
+
+    def test_documented_example(self):
+        code, kv = self.kv("--role", "reviewer", "--preset", "deep")
+        self.assertEqual((kv["agent"], kv["model"], kv["effort"]),
+                         ("claude", "claude-opus-5-5", "high"))
+        self.assertEqual(kv["sources"], "agent=preset, model=preset, effort=preset")
+        self.assertEqual(kv["preset_source"], "flag")
+
+    def test_precedence_flag_project_global_preset(self):
+        self.put(self.gfile, {"presets": {"balanced": {"reviewer": {"effort": "low"}}}})
+        code, kv = self.kv("--role", "reviewer")
+        self.assertEqual((kv["effort"], kv["sources"]), (
+            "low", "agent=preset, model=preset, effort=global"))
+        self.assertIn(str(self.gfile), kv["config"])
+        self.put(self.pfile, {"presets": {"balanced": {"reviewer": {"effort": "medium"}}}})
+        code, kv = self.kv("--role", "reviewer")
+        self.assertEqual((kv["effort"], kv["sources"]), (
+            "medium", "agent=preset, model=preset, effort=project"))
+        self.assertEqual(kv["config"], f"{self.gfile}, {self.pfile}")
+        code, kv = self.kv("--role", "reviewer", "--effort", "max")
+        self.assertEqual((kv["effort"], kv["sources"], kv["overridden"]), (
+            "max", "agent=preset, model=preset, effort=flag", "effort"))
+
+    def test_preset_selected_by_project_then_global_then_default(self):
+        self.assertEqual(self.kv("--role", "smol")[1]["preset_source"], "default")
+        self.put(self.gfile, {"preset": "eco"})
+        kv = self.kv("--role", "smol")[1]
+        self.assertEqual((kv["preset"], kv["preset_source"]), ("eco", "global"))
+        self.put(self.pfile, {"preset": "deep"})
+        kv = self.kv("--role", "smol")[1]
+        self.assertEqual((kv["preset"], kv["preset_source"]), ("deep", "project"))
+        kv = self.kv("--role", "smol", "--preset", "eco")[1]
+        self.assertEqual((kv["preset"], kv["preset_source"]), ("eco", "flag"))
+
+    def test_provider_change_resets_model_and_effort_and_null_is_default(self):
+        self.put(self.gfile, {"presets": {"custom": {"implementer": {"provider": "claude"}}}})
+        kv = self.kv("--role", "implementer", "--preset", "custom")[1]
+        self.assertEqual((kv["agent"], kv["model"], kv["effort"]),
+                         ("claude", "provider default", "provider default"))
+        self.put(self.pfile, {"presets": {"custom": {"implementer": {"model": "m1"}}}})
+        kv = self.kv("--role", "implementer", "--preset", "custom")[1]
+        self.assertEqual((kv["agent"], kv["model"]), ("claude", "m1"))
+        self.put(self.gfile, {"presets": {"custom": {"implementer": {"model": None}}}})
+        self.pfile.unlink()
+        kv = self.kv("--role", "implementer", "--preset", "custom")[1]
+        self.assertEqual((kv["model"], kv["effort"]), ("provider default", "medium"))
+        kv = self.kv("--role", "implementer", "--agent", "claude")[1]
+        self.assertEqual((kv["model"], kv["effort"]), ("provider default",) * 2)
+
+    def test_project_layer_is_the_git_toplevel_of_a_subdirectory(self):
+        self.put(self.pfile, {"preset": "eco"})
+        sub = self.repo / "a" / "b"
+        sub.mkdir(parents=True)
+        os.chdir(sub)
+        self.assertEqual(self.kv("--role", "smol")[1]["preset"], "eco")
+
+    def test_xdg_config_home_is_honoured(self):
+        xdg = self.tmp / "xdg"
+        self.put(xdg / "agent-workflow" / "routing.json", {"preset": "eco"})
+        self.env["XDG_CONFIG_HOME"] = str(xdg)
+        self.assertEqual(self.kv("--role", "smol")[1]["preset"], "eco")
+
+    def test_no_git_repo_means_no_project_layer(self):
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        os.chdir(outside)
+        self.assertEqual(self.kv("--role", "smol")[0], wf.OK)
+
+
+class RoleRouteTests(RoutingBase):
+    def test_no_arguments_is_role_default(self):
+        code, kv = self.kv()
+        self.assertEqual((code, kv["role"], kv["preset"], kv["escalated"]),
+                         (wf.OK, "default", "balanced", "no"))
+
+    def test_escalate_moves_one_preset_up(self):
+        kv = self.kv("--role", "reviewer", "--preset", "eco", "--escalate")[1]
+        self.assertEqual((kv["preset"], kv["escalated"], kv["effort"]), ("balanced", "yes", "high"))
+        kv = self.kv("--role", "reviewer", "--escalate")[1]
+        self.assertEqual(kv["preset"], "deep")
+        for argv, text in ((("--role", "smol", "--preset", "deep", "--escalate"), "already deep"),
+                           (("--role", "smol", "--preset", "custom", "--escalate"), "--preset")):
+            code, out = self.cli("route", *argv)
+            self.assertEqual(code, wf.REFUSED)
+            self.assertIn(text, out)
+
+    def test_effort_advisory_for_an_agent_without_an_effort_path(self):
+        code, kv = self.kv("--role", "reviewer", "--agent", "gemini", "--model", "m",
+                           "--effort", "high")
+        self.assertEqual(code, wf.OK)
+        self.assertTrue(kv["effort_passed"].startswith("no, advisory"), kv)
+        self.assertEqual(kv["overridden"], "agent, model, effort")
+
+    def test_override_tokens_are_checked(self):
+        for flag in ("--agent", "--model", "--effort"):
+            self.assertEqual(self.cli("route", "--role", "smol", flag, "a b")[0], wf.REFUSED)
+            self.assertEqual(self.cli("route", "--role", "smol", flag, "")[0], wf.REFUSED)
+
+    def test_classifier_output_and_tiers(self):
+        code, kv = self.kv()
+        self.assertNotIn("tier", kv)
+        code, kv = self.kv("--failures", "0")
+        self.assertEqual((kv["tier"], kv["score"], kv["role"]), ("small", "0", "smol"))
+        code, kv = self.kv("--ambiguity", "medium", "--components", "2", "--failures", "1")
+        self.assertEqual((kv["tier"], kv["score"], kv["role"]), ("normal", "4", "default"))
+        self.assertEqual(kv["signals"], "ambiguity=medium(+1), components=2(+1), "
+                         "dependencies=low(+0), risk=low(+0), public_interface=no(+0), "
+                         "failures=1(+2)")
+        self.assertIn("score 4 is 1..4, so normal", kv["why"])
+        code, kv = self.kv("--risk", "high", "--components", "3")
+        self.assertEqual((kv["tier"], kv["score"], kv["role"]), ("risky", "6", "deep"))
+        self.assertIn(">= 5", kv["why"])
+
+    def test_each_single_risky_trigger(self):
+        for argv in (("--risk", "high"), ("--public-interface",), ("--ambiguity", "high"),
+                     ("--failures", "2")):
+            kv = self.kv(*argv)[1]
+            self.assertEqual((kv["tier"], kv["role"]), ("risky", "deep"), argv)
+
+    def test_classifier_uses_the_active_preset(self):
+        kv = self.kv("--failures", "0", "--preset", "eco")[1]
+        self.assertEqual((kv["agent"], kv["model"]), ("antigravity", "gemini-4-hydrogen"))
+
+    def test_mode_refusals(self):
+        for argv, text in ((("fix", "--role", "smol"), "fixed ROUTES table"),
+                           (("fix", "--preset", "eco"), "fixed ROUTES table"),
+                           (("fix", "--risk", "low"), "fixed ROUTES table"),
+                           (("fix", "--failures", "0"), "fixed ROUTES table"),
+                           (("--role", "smol", "--risk", "low"), "drop --role"),
+                           (("--risk", "low", "--escalate"), "--failures N"),
+                           (("--components", "0"), "components"),
+                           (("--failures", "-1"), "failures")):
+            code, out = self.cli("route", *argv)
+            self.assertEqual(code, wf.REFUSED, argv)
+            self.assertIn(text, out, argv)
+
+    def test_unknown_role_or_preset_is_an_argparse_error(self):
+        for argv in (("--role", "boss"), ("--preset", "fast"), ("--risk", "huge")):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as c:
+                self.cli("route", *argv)
+            self.assertEqual(c.exception.code, 2)
+
+    def test_invalid_configs_are_refused_with_file_and_key_path(self):
+        cases = {
+            "{": "cannot read as JSON",
+            '{"preset": "a", "preset": "b"}': "duplicate",
+            '{"preset": NaN}': "cannot read as JSON",
+            "[]": "JSON object",
+            '{"colour": 1}': "unknown key",
+            '{"version": true}': "version",
+            '{"preset": "fast"}': "preset must be",
+            '{"presets": {"fast": {}}}': "presets.fast",
+            '{"presets": {"eco": {"boss": {"effort": "low"}}}}': "presets.eco.boss",
+            '{"presets": {"eco": {"smol": {}}}}': "presets.eco.smol",
+            '{"presets": {"eco": {"smol": {"speed": 1}}}}': "presets.eco.smol",
+            '{"presets": {"eco": {"smol": {"provider": "gpt"}}}}': "presets.eco.smol.provider",
+            '{"presets": {"eco": {"smol": {"model": "a b"}}}}': "presets.eco.smol.model",
+            '{"presets": {"eco": {"smol": {"effort": 3}}}}': "presets.eco.smol.effort",
+            "x" * (wf.ROUTING_MAX_BYTES + 1): "larger than",
+        }
+        for where in (self.gfile, self.pfile):
+            for text, want in cases.items():
+                self.put(where, text)
+                code, out = self.cli("route", "--role", "smol")
+                self.assertEqual(code, wf.REFUSED, text[:40])
+                self.assertIn(str(where), out)
+                self.assertIn(want, out)
+            where.unlink()
+
+    def test_config_that_is_not_a_regular_file_is_refused(self):
+        self.gfile.parent.mkdir(parents=True)
+        self.gfile.mkdir()
+        code, out = self.cli("route", "--role", "smol")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn(str(self.gfile), out)
+
+    def test_kind_path_ignores_routing_config_and_is_identical(self):
+        before = {k: self.cli("route", k) for k in wf.ROUTES}
+        self.put(self.gfile, "not json")
+        self.put(self.pfile, '{"preset": "nope"}')
+        for kind in wf.ROUTES:
+            self.assertEqual(self.cli("route", kind), before[kind], kind)
+            self.assertEqual(before[kind][0], wf.OK)
+            self.assertEqual(self.cli("route", kind, "--escalate")[0],
+                             wf.OK if len(wf.ROUTES[kind]) > 1 else wf.REFUSED)
+
+
+class RoleStartTests(RoutingBase):
+    def setUp(self):
+        super().setUp()
+        self.log = self.tmp / "orca.log"
+        orca = self.bin / "orca"
+        orca.write_text('#!/bin/sh\n' + SHOW_OK + '\nfor a in "$@"; do printf \'%s\\n--\\n\' "$a"; '
+                        'done > "$ORCA_LOG"\nexit 0\n')
+        orca.chmod(0o755)
+        self.env["ORCA_LOG"] = str(self.log)
+
+    def orca_args(self):
+        return self.log.read_text().split("\n--\n")[:-1]
+
+    def test_start_role_launches_the_routed_agent(self):
+        code, out = self.cli("start", "t", "--role", "reviewer", "--preset", "deep", "x")
+        self.assertEqual(code, wf.OK, out)
+        args = self.orca_args()
+        self.assertEqual(args[args.index("--agent") + 1], "claude")
+        self.assertEqual(args[args.index("--model") + 1], "claude-opus-5-5")
+        self.assertEqual(args[args.index("--effort") + 1], "high")
+        self.assertIn("Task t: x", args[args.index("--prompt") + 1])
+        self.assertIn("Route role reviewer (preset deep, flag): claude, model claude-opus-5-5, "
+                      "effort high (passed); overridden: none", out)
+
+    def test_start_role_uses_the_project_layer_of_repo(self):
+        self.put(self.pfile, {"presets": {"balanced": {"implementer": {"effort": "high"}}}})
+        os.chdir(self.tmp)
+        code, out = self.cli("start", "t", "--role", "implementer", "--repo", str(self.repo), "x")
+        self.assertEqual(code, wf.OK, out)
+        args = self.orca_args()
+        self.assertEqual(args[args.index("--effort") + 1], "high")
+        self.assertIn("(preset balanced, default)", out)
+
+    def test_start_role_agent_override_and_advisory_effort(self):
+        code, out = self.cli("start", "t", "--role", "reviewer", "--agent", "gemini", "--model",
+                             "m", "--effort", "high", "x")
+        self.assertEqual(code, wf.OK, out)
+        args = self.orca_args()
+        self.assertEqual(args[args.index("--agent") + 1], "gemini")
+        self.assertNotIn("--effort", args)
+        self.assertIn("advisory", out)
+        self.assertIn("overridden: agent, model, effort", out)
+
+    def test_start_role_refusals(self):
+        for argv, text in ((("t", "--role", "smol", "--kind", "fix", "x"), "give one"),
+                           (("t", "codex", "--preset", "eco", "x"), "--preset needs --role"),
+                           (("t", "--role", "smol", "--effort", "a b", "x"), "--effort")):
+            code, out = self.cli("start", *argv)
+            self.assertEqual(code, wf.REFUSED, argv)
+            self.assertIn(text, out)
+        self.assertFalse(self.log.exists())
+
+    def test_start_role_intermixed_options(self):
+        code, out = self.cli("start", "t", "--role", "smol", "--dry-run", "do it")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("Task t: do it", out)
+
+    def test_start_role_budget_role(self):
+        self.assertEqual(wf.ROLE_BUDGET["planner"], "planner")
+        self.assertEqual(wf.ROLE_BUDGET.get("verifier", "implementer"), "implementer")
+
+    def test_start_kind_ignores_routing_config(self):
+        self.put(self.gfile, "not json")
+        self.put(self.pfile, "{")
+        code, out = self.cli("start", "t", "--kind", "plan", "x", "--dry-run")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("Route plan: claude", out)
 
 
 class OrcaShortcutTests(Base):

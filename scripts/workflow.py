@@ -39,6 +39,7 @@ try:
     import wfspill  # noqa: E402
     import wfgraph  # noqa: E402
     import wfreview  # noqa: E402
+    import wfroles  # noqa: E402
 finally:
     sys.dont_write_bytecode = _dwb
 
@@ -1715,15 +1716,20 @@ ROUTES = {
 EFFORT_FLAG_AGENTS = wfgraph.providers.EFFORT_PROVIDERS  # one table for doctor and launch routing
 
 
+def _check_token(name: str, value: str | None) -> None:
+    """--agent, --model and --effort are printed as `key: value` lines: one token each."""
+    if value is not None and (not value or any(c.isspace() or not c.isprintable()
+                                               for c in value)):
+        raise Refused(f"--{name} must be non-empty and free of whitespace and "
+                      "control characters")
+
+
 def resolve_route(kind: str, agent: str | None = None, model: str | None = None,
                   effort: str | None = None, escalate: bool = False) -> dict:
     if kind not in ROUTES:
         raise Refused(f"unknown kind '{kind}'; valid kinds: {', '.join(ROUTES)}")
     for name, value in (("agent", agent), ("model", model), ("effort", effort)):
-        if value is not None and (not value or any(c.isspace() or not c.isprintable()
-                                                   for c in value)):  # one key per line
-            raise Refused(f"--{name} must be non-empty and free of whitespace and "
-                          "control characters")
+        _check_token(name, value)
     tiers = ROUTES[kind]
     if escalate and len(tiers) < 2:
         raise Refused(f"'{kind}' is already at its top tier; escalate by hand "
@@ -1759,15 +1765,128 @@ def effort_status(r: dict) -> str:
     return "passed"
 
 
+ROUTING_MAX_BYTES = 64 * 1024
+
+
+def routing_config_paths(top: Path | None, home: Path, env: dict) -> list[Path]:
+    """routing.json files, lowest precedence first: global, then the project's (if any)."""
+    base = Path(env["XDG_CONFIG_HOME"]).expanduser() if env.get("XDG_CONFIG_HOME") \
+        else home / ".config"
+    paths = [base / "agent-workflow" / "routing.json"]
+    if top is not None:
+        paths.append(top / ".agent-workflow" / "routing.json")
+    return paths
+
+
+def _read_routing_config(path: Path) -> dict | None:
+    """The validated file, or None when it does not exist; any other failure is a refusal."""
+    try:
+        # O_NONBLOCK so a named pipe cannot hang the open; regular files only, bounded read
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise Refused(f"{path}: not a regular file")
+            raw = fh.read(ROUTING_MAX_BYTES + 1)
+        if len(raw) > ROUTING_MAX_BYTES:
+            raise Refused(f"{path}: larger than {ROUTING_MAX_BYTES} bytes")
+        doc = wfgraph.providers.load_json(raw.decode("utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:  # bad UTF-8, bad JSON, duplicate keys, too deep
+        raise Refused(f"{path}: cannot read as JSON: {exc}") from None
+    try:
+        return wfroles.validate(doc, str(path))
+    except wfroles.RolesError as exc:
+        raise Refused(str(exc)) from None
+
+
+def _routing_layers(top: Path | None, home: Path, env: dict) -> tuple[list, list[Path]]:
+    """([(source, doc)] lowest first, the files that exist)."""
+    layers, found = [], []
+    for source, path in zip(("global", "project"), routing_config_paths(top, home, env)):
+        doc = _read_routing_config(path)
+        if doc is not None:
+            layers.append((source, doc))
+            found.append(path)
+    return layers, found
+
+
+def _cwd_top() -> Path | None:
+    top = git_toplevel(Path.cwd())
+    return Path(top) if top else None
+
+
+def _role_route(role: str, flag_preset: str | None, layers: list, agent: str | None,
+                model: str | None, effort: str | None, escalate: bool = False) -> dict:
+    """wfroles.resolve with the CLI's overrides; a RolesError becomes a refusal."""
+    for name, value in (("agent", agent), ("model", model), ("effort", effort)):
+        _check_token(name, value)
+    try:
+        preset, psrc = wfroles.active_preset(flag_preset, layers)
+        if escalate:
+            preset = wfroles.next_preset(preset)
+        r = wfroles.resolve(role, preset, layers, agent, model, effort)
+    except wfroles.RolesError as exc:
+        raise Refused(str(exc)) from None
+    r.update(preset_source=psrc, escalated=escalate)
+    return r
+
+
+SIGNAL_FLAGS = ("ambiguity", "components", "dependencies", "risk", "public_interface", "failures")
+
+
 def cmd_route(args, env: dict, home: Path) -> int:
-    r = resolve_route(args.kind, args.agent, args.model, args.effort, args.escalate)
-    print(f"kind: {r['kind']}")
+    signals = {k: getattr(args, k) for k in SIGNAL_FLAGS
+               if getattr(args, k, None) is not None and getattr(args, k) is not False}
+    if args.kind is not None:
+        if args.role or args.preset or signals:
+            raise Refused("a kind uses the fixed ROUTES table; use --role or the signal flags "
+                          "for presets")
+        r = resolve_route(args.kind, args.agent, args.model, args.effort, args.escalate)
+        print(f"kind: {r['kind']}")
+        print(f"agent: {r['agent']}")
+        print(f"model: {r['model'] or 'provider default'}")
+        print(f"effort: {r['effort'] or 'provider default'}")
+        status = effort_status(r)
+        print("effort_passed: " + ("yes" if status == "passed" else "no, " + status.split(", ", 1)[1]))
+        print(f"mode: {r['mode']}")
+        print(f"escalated: {'yes' if r['escalated'] else 'no'}")
+        print(f"overridden: {', '.join(r['overridden']) or 'none'}")
+        return OK
+    layers, found = _routing_layers(_cwd_top(), home, env)
+    role, cls = args.role or "default", None
+    if signals:
+        if args.role:
+            raise Refused("signals pick the role (smol, default or deep); drop --role or the "
+                          "signals")
+        if args.escalate:
+            raise Refused("prior failures are a signal: use --failures N")
+        try:
+            cls = wfroles.classify(signals)
+        except wfroles.RolesError as exc:
+            raise Refused(str(exc)) from None
+        role = cls["role"]
+    r = _role_route(role, args.preset, layers, args.agent, args.model, args.effort,
+                    args.escalate)
+    if cls:
+        shown = ", ".join(f"{n}={v}(+{p})" for n, v, p in cls["points"])
+        lo = "1..4" if cls["tier"] == "normal" else "0" if cls["tier"] == "small" else ">= 5"
+        print(f"tier: {cls['tier']}")
+        print(f"score: {cls['score']}")
+        print(f"signals: {shown}")
+        print(f"why: score {cls['score']} is {lo}, so {cls['tier']}: role {cls['role']}; "
+              f"{cls['mode']}")
+    print(f"role: {r['role']}")
+    print(f"preset: {r['preset']}")
+    print(f"preset_source: {r['preset_source']}")
     print(f"agent: {r['agent']}")
     print(f"model: {r['model'] or 'provider default'}")
     print(f"effort: {r['effort'] or 'provider default'}")
     status = effort_status(r)
     print("effort_passed: " + ("yes" if status == "passed" else "no, " + status.split(", ", 1)[1]))
-    print(f"mode: {r['mode']}")
+    src = r["sources"]
+    print(f"sources: agent={src['agent']}, model={src['model']}, effort={src['effort']}")
+    print("config: " + (_visible(", ".join(str(f) for f in found)) if found else "none"))
     print(f"escalated: {'yes' if r['escalated'] else 'no'}")
     print(f"overridden: {', '.join(r['overridden']) or 'none'}")
     return OK
@@ -2400,13 +2519,20 @@ def _launch_cmd(selector: str, agent: str, model: str | None, effort: str | None
             *_model_opts(model, effort), "--prompt", prompt] + (["--json"] if json_out else [])
 
 
+ROLE_BUDGET = {"planner": "planner", "reviewer": "reviewer", "reconciler": "reconciler"}
+
+
 def cmd_start(args, env: dict, home: Path) -> int:
-    if args.kind is not None:  # the agent comes from the route unless --agent is given
+    if args.role is not None and args.kind is not None:
+        raise Refused("--role and --kind are two ways to route; give one")
+    if args.preset is not None and args.role is None:
+        raise Refused("--preset needs --role")
+    if args.kind is not None or args.role is not None:  # the agent comes from the route unless --agent is given
         args.request = ([args.agent] if args.agent else []) + args.request
         args.agent = args.agent_opt
     else:
         if args.agent_opt is not None:
-            raise Refused("--agent needs --kind; without it the agent is the second argument")
+            raise Refused("--agent needs --kind or --role; without it the agent is the second argument")
         if not args.agent:  # the same argparse error the command gave before --kind existed
             args.start_parser.error("the following arguments are required: agent")
     n = issue_number(args.task_id)
@@ -2436,6 +2562,22 @@ def cmd_start(args, env: dict, home: Path) -> int:
         route_line = (f"Route {r['kind']}: {r['agent']}, model {r['model'] or 'default'}, "
                       f"effort {r['effort'] or 'default'} ({status}); {r['mode']}; "
                       f"overridden: {', '.join(r['overridden']) or 'none'}")
+    elif args.role is not None:
+        top = git_toplevel(here)
+        layers, _ = _routing_layers(Path(top) if top else None, home, env)
+        r = _role_route(args.role, args.preset, layers, args.agent, args.model, args.effort)
+        if args.agent is None:
+            alt = _prefer_agent(_budget_ctx(args, env, home, repo), r["agent"],
+                                pinned=bool(args.model or args.effort))
+            if alt != r["agent"]:
+                r = _role_route(args.role, args.preset, layers, alt, args.model, args.effort)
+        args.agent, args.model = r["agent"], r["model"]
+        status = effort_status(r)
+        args.effort = r["effort"] if status == "passed" else None
+        route_line = (f"Route role {r['role']} (preset {r['preset']}, {r['preset_source']}): "
+                      f"{r['agent']}, model {r['model'] or 'default'}, "
+                      f"effort {r['effort'] or 'default'} ({status}); "
+                      f"overridden: {', '.join(r['overridden']) or 'none'}")
     else:
         route_line = None
         args.model = args.model or START_MODELS.get(args.agent)
@@ -2454,8 +2596,9 @@ def cmd_start(args, env: dict, home: Path) -> int:
         _note_missing_grilling(args.agent, home, env)
     cmd += ["--agent", args.agent, *_launch_opts(args), "--prompt", prompt]
     reserve = _budget_gate(args, env, home, _task_scope(args.task_id, repo),
-                           KIND_ROLES.get(args.kind, "implementer"), args.agent, args.task_id,
-                           repo)
+                           (ROLE_BUDGET.get(args.role, "implementer") if args.role
+                            else KIND_ROLES.get(args.kind, "implementer")),
+                           args.agent, args.task_id, repo)
     if route_line:
         print(route_line)  # after the budget summary, which comes first
     for note in dropped:
@@ -4818,12 +4961,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("route", help="print the recommended agent, model and effort for a task "
                                      "kind (no model calls)")
-    p.add_argument("kind", help=f"one of: {', '.join(ROUTES)}")
+    p.add_argument("kind", nargs="?", help=f"one of: {', '.join(ROUTES)} (or use --role, or the "
+                                           "signal flags, for role presets)")
+    p.add_argument("--role", choices=wfroles.ROLES, help="route a role under a preset")
+    p.add_argument("--preset", choices=wfroles.PRESETS,
+                   help="preset for --role (default: from routing.json, else balanced)")
     p.add_argument("--agent", help="override the routed agent")
     p.add_argument("--model", help="override the routed model")
     p.add_argument("--effort", help="override the routed effort")
     p.add_argument("--escalate", action="store_true",
                    help="the next tier up, for after a failed approach (never automatic)")
+    p.add_argument("--ambiguity", choices=wfroles.LEVELS, help="classifier signal")
+    p.add_argument("--components", type=int, help="classifier signal: areas touched (>= 1)")
+    p.add_argument("--dependencies", choices=wfroles.LEVELS, help="classifier signal")
+    p.add_argument("--risk", choices=wfroles.LEVELS,
+                   help="classifier signal: security, auth, data, migration risk")
+    p.add_argument("--public-interface", action="store_true",
+                   help="classifier signal: changes a public interface")
+    p.add_argument("--failures", type=int, help="classifier signal: failed attempts so far")
     p.add_argument("--home", help=argparse.SUPPRESS)
 
     def budget_args(p):
@@ -4852,8 +5007,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(start_parser=p)
     p.add_argument("--kind", help="pick agent, model and effort from the routing table "
                                   f"({', '.join(ROUTES)}); see 'route'")
+    p.add_argument("--role", choices=wfroles.ROLES,
+                   help="pick agent, model and effort for a role under a preset; see 'route'")
+    p.add_argument("--preset", choices=wfroles.PRESETS, help="preset for --role")
     p.add_argument("--agent", dest="agent_opt", metavar="AGENT",
-                   help="with --kind, override the routed agent")
+                   help="with --kind or --role, override the routed agent")
     p.add_argument("--model", help="provider model id (see 'orca agent models')")
     p.add_argument("--effort", help="reasoning effort for --model")
     p.add_argument("--dry-run", action="store_true", help="print the orca command only")
@@ -5066,7 +5224,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
             if "--" in rest else (rest, [])
         ns = args.start_parser.parse_intermixed_args(head, namespace=argparse.Namespace(cmd="start"))
         words = ([] if ns.agent is None else [ns.agent]) + ns.request + tail
-        ns.agent, ns.request = (words[0], words[1:]) if ns.kind is None and words else (None, words)
+        ns.agent, ns.request = (words[0], words[1:]) if ns.kind is None and ns.role is None and words else (None, words)
         args = ns
     env = dict(os.environ) if env is None else env
     home = Path(args.home).expanduser() if args.home else Path(env.get("HOME") or Path.home())
