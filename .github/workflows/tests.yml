@@ -23,7 +23,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Syntax check
-        run: python -m py_compile scripts/workflow.py
+        run: python -m py_compile scripts/workflow.py scripts/wfowner.py
       - name: Unit tests
         run: python -m unittest discover -s tests -v
       - name: Demo runs end to end
