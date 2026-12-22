@@ -5,7 +5,7 @@ description: Size a coding task before starting it, as small (just do it), norma
 
 # Task sizing
 
-Pick the lightest safe lane, tell the user lane and reason in one line, then act. Skip for questions and reviews that change no code.
+Pick the lightest safe lane, say lane and reason in one line, act. Skip for questions and reviews that change no code.
 
 ## 1. Classify
 - **Risky** if any of: security, auth, permissions, data or migrations, money, concurrency, a public interface or schema, unclear requirements.
@@ -36,7 +36,7 @@ Do it, run the AGENTS.md checks, no record. Close a named issue from the PR (`Cl
 3. Plan before code (approach, invariants, failure modes, how criteria are checked); ask blocking questions.
    - **GitHub**: a spec issue (to-spec skill if available), split into tickets (to-tickets skill if available): thin vertical slices, each verifiable alone, one session, as sub-issues with blocked-by links. Show the breakdown, wait for a yes to publish, then work the frontier (open, unblocked, unassigned), each as in Normal.
    - **Local**: put the plan in the Notes of `TASK.md`.
-4. Launch a second agent when the risk justifies it, without asking: a planner if requirements or design are unclear; a reviewer after implementation and the handoff, before merge, and again after fixing its findings. Prefer another provider. Say role, provider and why in one line, via `aw review <ID> <agent>`, `aw start` or `aw switch`; else `orca agent launch --agent <claude|codex|antigravity> --worktree name:<worktree> --prompt "<prompt>"` (worktree `issue-<n>` or `<ID>`), else a prompt to paste into a new session. Never covers pushing, merging or publishing.
+4. Launch agents without asking. Planner: every risky task, its own session on the strongest model (Claude: `--model opus`), writing that plan; a mid-tier session (`sonnet`) then implements it. Reviewer: after implementation and the handoff, before merge, and after fixes; prefer another provider. Say role, provider and why in one line, via `aw review <ID> <agent>`, `aw start` or `aw switch`; else `orca agent launch --agent <claude|codex|antigravity> --worktree name:<worktree> --prompt "<prompt>"` (worktree `issue-<n>` or `<ID>`), else a prompt to paste into a new session. Never covers pushing, merging or publishing.
    Use `docs/agent/MULTI_AGENT.md`'s prompt, else below. `<ID>` is the task ID or `#<n>`; `<TASK>` is `docs/agent/tasks/<ID>/TASK.md` or `GitHub issue #<n> (gh issue view <n> --comments)`; `<REPORT>` is `docs/agent/tasks/<ID>/HANDOFF.md` or a `## Handoff` comment on issue #<n>.
 5. A second agent sees only committed work and published issues: commit on the task branch (ask first if required), write the handoff.
 
