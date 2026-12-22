@@ -2153,7 +2153,8 @@ def cmd_exec(args, env: dict, home: Path) -> int:
     name = wfspill.artifact_name(started.strftime("%Y%m%dT%H%M%SZ"), argv[0],
                                  os.urandom(3).hex())
     adir = _artifacts_dir(home, env)
-    exc_excerpt = wfspill.Excerpt(mode)
+    exc_excerpt = wfspill.Excerpt(mode, tuple(a for a in argv[1:] if not a.startswith("-")
+                                              and os.path.exists(a)))
     buf: list[str] | None = []
     buf_bytes = total_bytes = written = 0
     fd, tmp, capped, failure = None, None, False, None
@@ -2201,7 +2202,7 @@ def cmd_exec(args, env: dict, home: Path) -> int:
     done = False
     while not done:
         try:
-            for raw in iter(lambda: wfspill.read_line(proc.stdout), b""):
+            for raw in iter(lambda: wfspill.read_line(proc.stdout, args.artifact_cap), b""):
                 line = wfspill.sanitize(raw)
                 if not raw.endswith(b"\n"):  # an unterminated last line stays so, inline
                     line = line[:-1]
@@ -2228,7 +2229,14 @@ def cmd_exec(args, env: dict, home: Path) -> int:
             if interrupted:
                 proc.terminate()  # a second interrupt asks the child to stop
             interrupted = True
-    code = proc.wait()
+    while True:
+        try:
+            code = proc.wait()
+            break
+        except KeyboardInterrupt:  # the child decides the exit code, not the wrapper
+            if interrupted:
+                proc.terminate()
+            interrupted = True
     if proc.stdout:
         proc.stdout.close()
     note = ""
@@ -2306,8 +2314,8 @@ def cmd_inspect(args, env: dict, home: Path) -> int:
         raise Refused(f"cannot open {path}: {exc}") from None
     try:
         with os.fdopen(fd, "rb") as fh:
-            lines = (wfspill.sanitize(r) for r in iter(lambda: fh.readline(wfspill.READ_CHUNK),
-                                                      b""))
+            size = max(os.fstat(fh.fileno()).st_size, 1)  # one physical line, never split
+            lines = (wfspill.sanitize(r) for r in iter(lambda: wfspill.read_line(fh, size), b""))
             try:
                 out, status = wfspill.inspect_lines(lines, span, args.grep, args.max_matches,
                                                     args.ignore_case)

@@ -330,12 +330,12 @@ class ReviewRegressions(SpillBase):
     def test_long_line_and_unterminated_output(self):
         code, out = self.exec("import sys;sys.stdout.write('x')")
         self.assertEqual(out, "x")
-        code, out = self.exec("print('y' * 200000)\nfor i in range(300): print(i)")
+        code, out = self.exec("print('y' * 200000)\nfor i in range(300): print(i)",
+                              "--artifact-cap", "100000")
         (log,) = self.logs()
         rows = log.read_text().splitlines()
-        self.assertEqual(len(rows), 1 + 301 + 1)
-        self.assertIn("…[+", rows[1])
         self.assertIn("301 lines", rows[-1])
+        self.assertIn("ARTIFACT CAPPED", rows[-1])
 
     def test_parent_components_refused(self):
         self.exec("for i in range(500): print(i)")
@@ -366,6 +366,84 @@ class ReviewRegressions(SpillBase):
         self.assertIn("450 files changed, 450 hunks", out)
         self.assertIn("  f399\n", out)
         self.assertIn("50 more changed files not shown", out)
+
+
+class SecondReview(SpillBase):
+    def test_diagnostic_in_first_and_last_rows_keeps_its_text(self):
+        pad = "' ' * 300 + "
+        body = (f"print({pad}'error: first')\nfor i in range(500): print('ok', i)\n"
+                f"print({pad}'error: last')\n")
+        _, out = self.exec(body, mode="build")
+        self.assertIn("error: first", out)
+        self.assertIn("error: last", out)
+
+    def test_long_row_is_kept_whole_below_the_cap(self):
+        self.exec("print('a' * 70000)\nprint('b')\nprint('c')\n"
+                  "for i in range(300): print(i)")
+        (log,) = self.logs()
+        rows = log.read_text().splitlines()
+        self.assertEqual(len(rows[1]), 70000)
+        self.assertEqual(rows[2:4], ["b", "c"])
+
+    def test_inspect_does_not_split_a_long_row(self):
+        self.exec("print('a' * 70000)\nprint('b')\nprint('c')\n"
+                  "for i in range(300): print(i)")
+        _, out = self.run_aw("inspect", self.logs()[0].name, "--lines", "3:4")
+        self.assertEqual(out.splitlines(), ["3: b", "4: c"])
+        _, out = self.run_aw("inspect", self.logs()[0].name, "--lines", "2:2")
+        self.assertIn("…[+68000 chars]", out)
+
+    @unittest.skipIf(os.name != "posix", "POSIX signals")
+    def test_interrupt_during_wait_keeps_the_child_code(self):
+        import signal
+        import threading
+        import time
+        ready = self.tmp / "ready"
+        body = ("import os,signal,sys,time\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+                "for i in range(500): print(i)\nsys.stdout.flush()\nz=os.open(os.devnull,os.O_WRONLY)\n"
+                f"os.dup2(z,1);os.dup2(z,2);open({str(ready)!r},'w').close()\n"
+                "time.sleep(1.5)\nraise SystemExit(5)")
+
+        def poke():  # once the child has closed its output, the wrapper is in wait()
+            for _ in range(600):
+                if ready.exists():
+                    time.sleep(0.3)
+                    os.kill(os.getpid(), signal.SIGINT)
+                    return
+                time.sleep(0.05)
+        t = threading.Thread(target=poke, daemon=True)
+        t.start()
+        code, out = self.exec(body)
+        t.join()
+        self.assertEqual(code, 5)
+        self.assertIn("exit 5 (interrupted)", out)
+
+    def test_search_file_with_a_space(self):
+        d = self.tmp / "w"
+        d.mkdir()
+        (d / "my file.txt").write_text("match\n" * 300)
+        (d / "plain.txt").write_text("match\n" * 300)
+        cwd = os.getcwd()
+        os.chdir(d)
+        self.addCleanup(os.chdir, cwd)
+        _, out = self.run_aw("exec", "--mode", "search", "--", "grep", "-H", "match",
+                             "my file.txt", "plain.txt")
+        self.assertRegex(out, r"300 my file\.txt")
+        self.assertRegex(out, r"300 plain\.txt")
+        _, out = self.run_aw("exec", "--mode", "search", "--", "grep", "-rH", "match", ".")
+        self.assertRegex(out, r"300 \./my file\.txt")
+        _, out = self.exec("for i in range(300): print('not a path match')", mode="search")
+        self.assertIn("300 lines not attributed to a file", out)
+
+    def test_artifact_id_for_dotted_command_is_inspectable(self):
+        n = wfspill.artifact_name("T", "/x/python..copy", "abc123")
+        self.assertEqual(n, "T-python.copy-abc123")
+        self.assertIsNotNone(wfspill.bare_artifact_name(n))
+        shutil.copy(PY, self.tmp / "python..copy")
+        self.run_aw("exec", "--", str(self.tmp / "python..copy"), "-c",
+                    "for i in range(500): print(i)")
+        (log,) = self.logs()
+        self.assertEqual(self.run_aw("inspect", log.stem, "--lines", "1:2")[0], 0)
 
 
 class Pure(unittest.TestCase):

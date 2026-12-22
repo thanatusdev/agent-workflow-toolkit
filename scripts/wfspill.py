@@ -38,7 +38,8 @@ PRESETS = {
 }
 PRESETS["generic"] = "|".join(f"(?:{v})" for k, v in PRESETS.items()
                               if k not in ("search", "diff"))
-_SEARCH_FILE = re.compile(r"^([^\s:][^\s:]*):")
+_SEARCH_LINENO = re.compile(r"^([^:\n]+?):\d+:")  # path:line:text; the path may hold spaces
+_SEARCH_FILE = re.compile(r"^([^\s:][^\s:]*):")  # path:text, no whitespace in the path
 _DIFF_FILE = re.compile(r"^diff --git a/(.*?) b/")
 MAX_FILES_SHOWN = 400
 MAX_PHYSICAL_LINE = 65536
@@ -82,11 +83,13 @@ def sanitize(raw: bytes) -> str:
     return _CTRL.sub("", _ANSI.sub("", text)) + "\n"
 
 
-def read_line(fh) -> bytes:
-    """One physical line from a binary stream, at most MAX_PHYSICAL_LINE bytes kept; the rest of
-    a longer line is read and replaced by a marker. A line without a final newline stays so."""
-    first = fh.readline(MAX_PHYSICAL_LINE)
-    if not first or first.endswith(b"\n") or len(first) < MAX_PHYSICAL_LINE:
+def read_line(fh, limit: int = MAX_PHYSICAL_LINE) -> bytes:
+    """One physical line from a binary stream, at most `limit` bytes kept (memory is bounded by
+    it); the rest of a longer line is read and replaced by a marker. A line without a final
+    newline stays so."""
+    limit = max(limit, 1)
+    first = fh.readline(limit)
+    if not first or first.endswith(b"\n") or len(first) < limit:
         return first
     dropped, last = 0, first
     while not last.endswith(b"\n"):
@@ -117,7 +120,8 @@ def cut_around(line: str, rx, width: int = EXCERPT_LINE) -> str:
 
 
 def artifact_name(stamp: str, argv0: str, rand: str) -> str:
-    base = re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.basename(argv0))[:32].lstrip(".-_") or "cmd"
+    base = re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.basename(argv0))
+    base = re.sub(r"\.{2,}", ".", base)[:32].lstrip(".-_") or "cmd"  # no ".." in an id
     return f"{stamp}-{base}-{rand}"
 
 
@@ -131,8 +135,10 @@ class Excerpt:
     numbers (and a count of those not kept). Line numbers are those of the artifact file, whose
     first line is a header, so output line k is shown as k + 1."""
 
-    def __init__(self, mode: str):
+    def __init__(self, mode: str, roots: tuple = ()):
         self.mode = mode
+        self.roots = tuple(r for r in roots if r)  # existing paths named on the command line
+        self.unattributed = 0
         self.rx = re.compile(PRESETS[mode])
         self.diag_cap = DIAG_DIFF if mode == "diff" else DIAG
         self.head: list[tuple[int, str]] = []
@@ -149,7 +155,7 @@ class Excerpt:
     def add(self, line: str) -> None:
         self.total += 1
         n = self.total + 1
-        text = cut(line, EXCERPT_LINE)
+        text = cut_around(line, self.rx)  # a diagnostic past the cut stays visible
         if len(self.head) < HEAD:
             self.head.append((n, text))
         else:
@@ -166,12 +172,25 @@ class Excerpt:
                 m = _DIFF_FILE.match(line)
                 self.changed_files.append(cut(m.group(1) if m else line, EXCERPT_LINE))
         elif self.mode == "search":
-            m = _SEARCH_FILE.match(line)
-            if m:
-                if m.group(1) in self.files or len(self.files) < 1000:
-                    self.files[m.group(1)] = self.files.get(m.group(1), 0) + 1
-                else:
-                    self.more_files += 1
+            name = self._search_file(line)
+            if name is None:
+                self.unattributed += 1
+            elif name in self.files or len(self.files) < 1000:
+                self.files[name] = self.files.get(name, 0) + 1
+            else:
+                self.more_files += 1
+
+    def _search_file(self, line: str) -> str | None:
+        for r in self.roots:
+            base = r.rstrip("/") or "/"
+            if line.startswith(r + ":"):
+                return r
+            if line.startswith(base.rstrip("/") + "/"):
+                end = line.find(":", len(base))
+                if end > 0:
+                    return line[:end]
+        m = _SEARCH_LINENO.match(line) or _SEARCH_FILE.match(line)
+        return m.group(1) if m else None
 
     def render(self, artifact_id: str | None) -> list[str]:
         out = [f"{n}: {t}" for n, t in self.head]
@@ -189,7 +208,7 @@ class Excerpt:
                     else "rerun with --max-lines larger"
                 out.append(f"{self.changed - len(self.changed_files)} more changed files not "
                            f"shown; {hint}")
-        elif diag or self.files:
+        elif diag or self.files or self.unattributed:
             out.append(f"--- {self.mode} summary ---")
         if self.mode == "search":
             for name, c in sorted(self.files.items(), key=lambda kv: (-kv[1], kv[0]))[:DIAG]:
@@ -198,6 +217,8 @@ class Excerpt:
                 out.append(f"… {len(self.files) - DIAG if len(self.files) > DIAG else 0}"
                            f"{' + ' + str(self.more_files) if self.more_files else ''}"
                            " more files not shown")
+            if self.unattributed:
+                out.append(f"{self.unattributed:6d} lines not attributed to a file")
         out += [f"{n}: {t}" for n, t in diag]
         hidden = self.diag_total - len(self.diag)
         if hidden > 0:
