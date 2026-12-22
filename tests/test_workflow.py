@@ -3746,6 +3746,160 @@ class ContextCommandTests(Base):
         with mock.patch.object(os.path, "islink", return_value=False):  # the race, simulated
             with self.assertRaises(ValueError):
                 guard.read_policy(self.repo / ".agent-workflow" / "context.json", True)
+    # ---- round 2
+    def test_descriptor_path_is_selected_on_posix(self):
+        if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
+            self.skipTest("posix only")
+        self.assertTrue(wf._DIRFD)  # was False on macOS: os.replace is not in supports_dir_fd
+
+    def doc(self, **kw):
+        return dict({"version": 1, "provider": "codex", "model": None, "branch": "main",
+                     "head": "a" * 40, "strategy": "continue", "compactions": 0,
+                     "compact_pending": False, "observed_at": 1, "tokens": 5}, **kw)
+
+    def test_state_dir_swapped_after_validation_stays_inside(self):
+        if not wf._DIRFD:
+            self.skipTest("descriptor path unavailable")
+        root = self.tmp / "st"
+        root.mkdir()
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        real = root / "context"
+
+        def swap(n):  # runs after the directory descriptor is open
+            os.rename(real, root / "moved")
+            real.symlink_to(elsewhere)
+            return b"\x01" * n
+
+        with mock.patch.object(wf.os, "urandom", swap):
+            wf._write_context_state(root, "k", self.doc())
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertTrue((root / "moved" / "k.json").is_file())
+
+    def test_state_dir_vanishing_on_create_is_refused(self):
+        root = self.tmp / "st"
+        real_mkdir = os.mkdir
+
+        def mkdir_then_vanish(path, *a, **k):
+            real_mkdir(path, *a, **k)
+            os.rmdir(path)
+
+        cwd = Path.cwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, cwd)
+        with mock.patch.object(wf.os, "mkdir", mkdir_then_vanish):
+            with self.assertRaises(wf.Refused):
+                wf._write_context_state(root, "k", self.doc())
+        self.assertFalse((self.tmp / "k.json").exists())  # nothing written in the cwd
+        self.assertEqual([p.name for p in root.rglob("*") if p.is_file()], [])
+
+    def test_state_fallback_path_writes_and_refuses_symlinks(self):
+        args = ("--provider", "codex", "--tokens", "1000", "--session", "k", "--apply")
+        with mock.patch.object(wf, "_DIRFD", False):
+            self.assertEqual(self.ctx(*args)[0], 0)
+            self.assertEqual(self.ctx(*args)[0], 0)
+            self.assertTrue(self.state_file().is_file())
+            elsewhere = self.tmp / "elsewhere"
+            elsewhere.mkdir()
+            self.state_file().unlink()
+            (self.tmp / "state" / "context").rmdir()
+            (self.tmp / "state" / "context").symlink_to(elsewhere)
+            self.assertEqual(self.ctx(*args)[0], 2)
+            self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_detached_head_can_be_recorded_repeatedly(self):
+        git(self.repo, "checkout", "-q", "--detach")
+        args = ("--provider", "codex", "--tokens", "1000", "--session", "k", "--apply")
+        for _ in range(3):
+            code, out, _ = self.ctx(*args)
+            self.assertEqual(code, 0, out)
+        self.assertIsNone(json.loads(self.state_file().read_text())["branch"])
+
+    def test_every_recordable_observation_is_readable(self):
+        long_branch = "a" * 200 + "/" + "b" * 100
+        git(self.repo, "checkout", "-q", "-b", long_branch)
+        model = "m" * 200
+        args = ("--provider", "codex", "--tokens", "1000", "--session", "k", "--apply")
+        for _ in range(2):
+            code, out, _ = self.ctx(*args, "--model", model)
+            self.assertEqual(code, 0, out)
+        code, out, _ = self.ctx(*args, "--model", "m" * 201)
+        self.assertEqual(code, 2, out)
+        self.assertEqual(json.loads(self.state_file().read_text())["model"], model)
+
+    def test_switch_to_a_branch_with_new_commits_keeps_the_whole_baseline(self):
+        args = ("--provider", "codex", "--tokens", "1000", "--session", "k")
+        self.ctx(*args, "--apply")
+        before = json.loads(self.state_file().read_text())
+        git(self.repo, "checkout", "-q", "-b", "other")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "child")
+        self.assertEqual(self.ctx(*args, "--apply")[0], 1)
+        after = json.loads(self.state_file().read_text())
+        self.assertEqual((after["branch"], after["head"]), (before["branch"], before["head"]))
+        git(self.repo, "checkout", "-q", "main")
+        self.assertEqual(self.ctx(*args)[0], 0)
+
+    def test_incomplete_state_is_refused(self):
+        self.ctx("--provider", "codex", "--tokens", "1", "--session", "k", "--apply")
+        good = json.loads(self.state_file().read_text())
+        bads = [{"version": 1, "compact_pending": True}, {"compact_pending": True},
+                {k: v for k, v in good.items() if k != "branch"},
+                dict(good, model="m" * 201), dict(good, version=1.0 + 1)]
+        for bad in bads:
+            self.state_file().write_text(json.dumps(bad))
+            code, out, _ = self.ctx("--provider", "codex", "--tokens", "190000", "--session", "k")
+            self.assertEqual(code, 2, bad)
+        good.pop("tokens")  # tokens is the one optional field
+        self.state_file().write_text(json.dumps(good))
+        self.assertEqual(self.ctx("--provider", "codex", "--tokens", "1", "--session", "k")[0], 0)
+
+    def test_project_policy_fails_closed_without_a_safe_open(self):
+        self.put({"version": 1, "default": {"warn": 100_000}}, "project")
+        guard = wf._guard()
+        path = self.repo / ".agent-workflow" / "context.json"
+        for patches in ({"supports_dir_fd": set()}, {"O_NOFOLLOW": 0}):
+            with mock.patch.multiple(os, create=True, **patches):
+                with self.assertRaises(ValueError):
+                    guard.read_policy(path, True)
+                self.assertIsNone(guard.read_policy(self.repo / "nothing.json", True))
+                code, out, _ = self.ctx("--provider", "codex", "--tokens", "1000")
+                self.assertEqual(code, 2, out)  # a clean refusal, the file is not consumed
+                self.assertIn("no safe way to open", out)
+        code, out, kv = self.ctx("--provider", "codex", "--tokens", "1000")
+        self.assertEqual(code, 0, out)  # with the capability back it is read normally
+        # a static symlink is not followed when the descriptor path is gone
+        real = self.tmp / "alt.json"
+        real.write_text('{"version": 1, "default": {"warn": 100000}}')
+        path.unlink()
+        path.symlink_to(real)
+        with mock.patch.object(os, "supports_dir_fd", set()):
+            with self.assertRaises(ValueError):
+                guard.read_policy(path, True)
+
+    def test_unreadable_usage_line_does_not_fall_back_to_an_older_record(self):
+        guard = wf._guard()
+        self.tpath.write_text(usage_line(190_000) + '["usage"]\n')
+        self.assertIsNone(guard.last_usage(self.tpath))
+        self.tpath.write_text(usage_line(190_000) + json.dumps(
+            {"type": "assistant", "message": ["usage"]}) + "\n")
+        self.assertIsNone(guard.last_usage(self.tpath))
+        self.tpath.write_text(usage_line(190_000) + '{"cut usage\n')  # a cut line is skipped
+        self.assertEqual(guard.last_usage(self.tpath)[0], 190_000)
+
+    def test_one_model_id_rule(self):
+        guard = wf._guard()
+        for model, ok in (("m" * 200, True), ("m" * 201, False), ("a b", False), ("", False),
+                          ("x\x1b", False), (None, False)):
+            self.assertEqual(guard.valid_model(model), ok, repr(model))
+        with self.assertRaises(ValueError):
+            guard.validate_policy({"version": 1, "providers": {"codex": {"models": {
+                "m" * 201: {"warn": 1000}}}}})
+        line = json.loads(usage_line(1000))
+        line["message"]["model"] = "m" * 201
+        self.tpath.write_text(json.dumps(line) + "\n")
+        self.assertEqual(guard.last_usage(self.tpath), (1000, None))
+        code, out, _ = self.ctx("--provider", "codex", "--model", "m" * 201)
+        self.assertEqual(code, 2, out)
 
 
 class SchedulerStartTests(unittest.TestCase):

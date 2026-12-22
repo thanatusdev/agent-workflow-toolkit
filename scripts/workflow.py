@@ -2080,7 +2080,9 @@ CONTEXT_STATE_MAX = 64 * 1024
 CONTEXT_STATE_KEYS = ("version", "provider", "model", "branch", "head", "tokens", "strategy",
                       "compactions", "compact_pending", "observed_at")
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_DIRFD = bool(_NOFOLLOW) and os.open in os.supports_dir_fd and os.replace in os.supports_dir_fd
+# The descriptor-relative path needs exactly these (os.rename with dir_fd replaces atomically on
+# POSIX; os.replace is not listed in supports_dir_fd on macOS even though it takes the arguments).
+_DIRFD = bool(_NOFOLLOW) and all(f in os.supports_dir_fd for f in (os.open, os.unlink, os.rename))
 
 
 def _state_refusal(what: str) -> Refused:
@@ -2100,26 +2102,38 @@ def _context_state_dir(root: Path, create: bool) -> int | None:
                 pass
         return os.open(d, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW)
     except FileNotFoundError:
+        if create:
+            raise _state_refusal("directory disappeared") from None
         return None
     except OSError:
         raise _state_refusal("directory is not a plain directory") from None
+
+
+def _bounded(value: str | None, pattern: str | None = None) -> str | None:
+    """A git-derived value that fits the stored schema, else None (unavailable)."""
+    if isinstance(value, str) and 0 < len(value) <= 255 and value.isprintable() \
+            and (pattern is None or re.fullmatch(pattern, value) is not None):
+        return value
+    return None
+
+
+HEAD_PATTERN = r"[0-9a-f]{40}|[0-9a-f]{64}"
 
 
 def _check_context_state(doc) -> dict:
     def whole(v, hi=10**12):
         return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= hi
 
-    def text(v, pattern=None):
-        return v is None or (isinstance(v, str) and 0 < len(v) <= 255 and v.isprintable()
-                             and (pattern is None or re.fullmatch(pattern, v) is not None))
-
-    ok = (isinstance(doc, dict) and set(doc) <= set(CONTEXT_STATE_KEYS)
-          and doc.get("version") == 1 and not isinstance(doc.get("version"), bool)
-          and whole(doc.get("compactions", 0), 1000) and whole(doc.get("tokens", 0))
-          and whole(doc.get("observed_at", 0)) and isinstance(doc.get("compact_pending", False), bool)
-          and text(doc.get("branch")) and text(doc.get("head"), r"[0-9a-f]{40}|[0-9a-f]{64}")
-          and text(doc.get("model")) and doc.get("provider") in (None, *wfgraph.providers.PROVIDERS)
-          and doc.get("strategy") in (None, *wfcontext.STRATEGIES))
+    required = set(CONTEXT_STATE_KEYS) - {"tokens"}  # what `advance` always writes
+    ok = (isinstance(doc, dict) and required <= set(doc) <= set(CONTEXT_STATE_KEYS)
+          and doc["version"] == 1 and not isinstance(doc["version"], bool)
+          and whole(doc["compactions"], 1000) and whole(doc.get("tokens", 0))
+          and whole(doc["observed_at"]) and isinstance(doc["compact_pending"], bool)
+          and (doc["branch"] is None or _bounded(doc["branch"]))
+          and (doc["head"] is None or _bounded(doc["head"], HEAD_PATTERN))
+          and (doc["model"] is None or _guard().valid_model(doc["model"]))
+          and doc["provider"] in (None, *wfgraph.providers.PROVIDERS)
+          and doc["strategy"] in (None, *wfcontext.STRATEGIES))
     if not ok:
         raise _state_refusal("file is malformed")
     return doc
@@ -2268,7 +2282,9 @@ def cmd_context(args, env: dict, home: Path) -> int:
         raise Refused("--provider is required (or --transcript, which implies claude)")
     if provider not in wfgraph.providers.PROVIDERS:
         raise Refused(f"unknown provider {_visible(provider)!r}")
-    _check_token("model", args.model)
+    if args.model is not None and not _guard().valid_model(args.model):
+        raise Refused("--model must be 1 to 200 characters, free of whitespace and control "
+                      "characters")
     if args.tokens is not None and args.transcript:
         raise Refused("--tokens and --transcript are mutually exclusive")
     if args.tokens is not None and args.tokens < 0:
@@ -2318,8 +2334,8 @@ def cmd_context(args, env: dict, home: Path) -> int:
         for k in ("task_switch", "head_drift", "base_drift"):
             signals[k], why[k] = None, "not a git repository"
     else:
-        branch = _git_text(top_path, "branch", "--show-current")
-        head = _git_text(top_path, "rev-parse", "HEAD")
+        branch = _bounded(_git_text(top_path, "branch", "--show-current"))  # detached: None
+        head = _bounded(_git_text(top_path, "rev-parse", "HEAD"), HEAD_PATTERN)
         if state is None:
             signals["task_switch"] = signals["head_drift"] = None
             why["task_switch"] = why["head_drift"] = no_obs
@@ -2383,16 +2399,23 @@ def cmd_context(args, env: dict, home: Path) -> int:
     for r in reasons:
         print(f"why: {r}")
     if args.apply:
-        # The baseline moves only when the signal confirms it is still the same session: a
-        # fired or unavailable task_switch/head_drift keeps the recorded branch and head, so a
-        # stale session stays stale until a new session key starts.
+        # Branch and head are one baseline. It moves only when both signals confirm the same
+        # session; a fired or unavailable one keeps the recorded pair (a stale session stays
+        # stale until a new session key starts).
         old = state or {}
-        keep_branch = bool(old) and signals.get("task_switch") is not False
-        keep_head = bool(old) and signals.get("head_drift") is not False
-        rec_branch = (old.get("branch") or branch) if keep_branch else (branch or old.get("branch"))
-        rec_head = (old.get("head") or head) if keep_head else (head or old.get("head"))
+        keep = bool(old) and (signals.get("task_switch") is not False
+                              or signals.get("head_drift") is not False)
+        if keep and (old.get("branch") or old.get("head")):
+            rec_branch, rec_head = old.get("branch"), old.get("head")
+        else:
+            rec_branch, rec_head = branch, head
         new = wfcontext.advance(state, tokens, values, strategy, now, rec_head, rec_branch,
                                 provider, model)
+        try:
+            _check_context_state(new)
+        except Refused:
+            raise Refused("cannot record this observation: it does not fit the state schema") \
+                from None
         print(f"Recorded: {_visible(str(_write_context_state(state_root, session, new)))}")
     else:
         print("Dry run: observation not recorded (--session K --apply)")

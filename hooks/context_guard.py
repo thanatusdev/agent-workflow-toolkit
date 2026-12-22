@@ -53,6 +53,12 @@ def _count(value) -> int:
     return value
 
 
+def valid_model(model) -> bool:
+    """The one model-id rule (config keys, --model, transcripts, recorded state)."""
+    return isinstance(model, str) and 0 < len(model) <= 200 \
+        and all(c.isprintable() and not c.isspace() for c in model)
+
+
 def last_usage(transcript: Path) -> tuple[int, str | None] | None:
     """(input-side tokens, model id) of the last main-thread API call in the transcript, or None
     when there is none or its usage record is malformed (never an exception about its content)."""
@@ -68,10 +74,12 @@ def last_usage(transcript: Path) -> tuple[int, str | None] | None:
         except (ValueError, RecursionError):
             continue  # the first line of the tail is usually cut
         if not isinstance(entry, dict):
-            continue
+            return None  # a usage-bearing line we cannot read: do not fall back to an older record
         msg = entry.get("message")
-        if entry.get("type") != "assistant" or entry.get("isSidechain") or not isinstance(msg, dict):
+        if entry.get("type") != "assistant" or entry.get("isSidechain"):
             continue
+        if not isinstance(msg, dict):
+            return None
         usage = msg.get("usage") or {}
         if usage:
             if not isinstance(usage, dict):
@@ -83,9 +91,7 @@ def last_usage(transcript: Path) -> tuple[int, str | None] | None:
             except ValueError:
                 return None
             model = msg.get("model")
-            ok = isinstance(model, str) and 0 < len(model) <= 200 \
-                and all(c.isprintable() and not c.isspace() for c in model)
-            return tokens, (model if ok else None)
+            return tokens, (model if valid_model(model) else None)
     return None
 
 
@@ -127,16 +133,19 @@ def _no_constant(name: str):
 def _open_policy(path: Path, untrusted: bool) -> int | None:
     """An fd for the file, or None when it does not exist. A project (untrusted) file is opened
     relative to its directory's own no-follow descriptor, so neither the directory nor the file
-    can be a symlink, even if one is swapped in while we run."""
+    can be a symlink, even if one is swapped in while we run. Where that is not possible the
+    untrusted file is not read at all (an existing one is an error)."""
     nofollow = getattr(os, "O_NOFOLLOW", 0)
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | (nofollow if untrusted else 0)
     dfd = None
     try:
-        if untrusted and nofollow and os.open in os.supports_dir_fd:
+        if untrusted:
+            if not (nofollow and os.open in os.supports_dir_fd):
+                if os.path.lexists(path):
+                    raise ValueError("not read: no safe way to open it on this platform")
+                return None
             dfd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | nofollow)
             return os.open(path.name, flags, dir_fd=dfd)
-        if untrusted and os.path.islink(path.parent):
-            raise ValueError("the directory is a symlink")
         return os.open(path, flags)
     except FileNotFoundError:
         if os.path.islink(path):
@@ -182,7 +191,7 @@ def _check_layer(layer, where: str, models: bool) -> None:
             if not isinstance(value, dict):
                 raise ValueError(f"{where}.models must be an object")
             for model, sub in value.items():
-                if not model or any(c.isspace() or not c.isprintable() for c in model):
+                if not valid_model(model):
                     raise ValueError(f"{where}.models has a bad model id")
                 _check_layer(sub, f"{where}.models.<model>", False)
         elif key in POLICY_RANGES:
