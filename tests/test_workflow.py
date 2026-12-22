@@ -3984,6 +3984,33 @@ class ProviderAdapterTests(Base):
         t = wf_task("a", validation=[["python3", "scripts/check files.py", "a b"]])
         self.assertIn("python3 'scripts/check files.py' 'a b'", wf._task_prompt(t))
 
+    def test_prompt_holds_only_the_task_and_its_dependencies_outputs(self):
+        a = wf_task("a", files=["a.py"], outputs=["a.out"], objective="SECRET-A-OBJECTIVE",
+                    acceptance=["SECRET-A-ACCEPT"])
+        x = wf_task("x", outputs=["x.out"], objective="SECRET-X-OBJECTIVE")  # not a dependency
+        b = wf_task("b", ["a"], files=["b.py"], docs=["d.md"], objective="do b",
+                    acceptance=["works"], validation=[["python3", "t.py"]], provider="codex")
+        c = wf_task("c", ["b"], outputs=["c.out"])
+        by_id = {t["id"]: t for t in (a, x, b, c)}
+        prompt = wf._task_prompt(b, by_id)
+        self.assertEqual(prompt.splitlines(), [
+            "Workflow task b: do b", "Files you own: b.py", "Read first: d.md",
+            "Acceptance: works", "Validation: python3 t.py",
+            "Outputs of your dependencies: a (a.out)",
+            "Follow AGENTS.md. Don't push or merge. Say clearly when you are done."])
+        for leak in ("SECRET", "x.out", "c.out", "a.py", "do c", "do x"):
+            self.assertNotIn(leak, prompt)
+        # a task without dependencies or a graph lists no dependency line
+        self.assertNotIn("dependencies", wf._task_prompt(a, by_id))
+        self.assertNotIn("dependencies", wf._task_prompt(b))
+
+    def test_launch_command_carries_the_selective_prompt(self):
+        a = wf_task("a", outputs=["a.out"])
+        b = wf_task("b", ["a"], provider="codex")
+        launch = wf._task_launch(b, "name:wt", by_id={"a": a, "b": b})
+        self.assertIn(wf._task_prompt(b, {"a": a, "b": b}), launch["cmd"])
+        self.assertIn("a (a.out)", launch["cmd"][launch["cmd"].index("--prompt") + 1])
+
     def test_plan_counts_only_launches_it_prints(self):
         out = self.cli("workflow", "plan", self.write(wf_data(wf_task("a", status="done"))))[1]
         self.assertIn("plan: 0 launches", out)
