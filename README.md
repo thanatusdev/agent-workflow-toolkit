@@ -30,6 +30,8 @@ W="python3 /path/to/agent-workflow-toolkit/scripts/workflow.py"   # adjust to wh
 ```
 | Command | Writes? | Purpose |
 |---|---|---|
+| `$W route [KIND]` / `$W route --role R [--preset P]` / `$W route --risk L --components N ...` | never | Print the recommended agent, model and effort for a kind, a role under a preset, or a task described by classifier signals (no model calls); see Daily use and Routing config |
+| `$W profiles [--preset P]` / `$W profiles --use P [--project] [--apply]` | only with `--use ... --apply` | Show the role presets and the effective role table, or select the active preset in `routing.json` (backed up, undo with `restore`) |
 | `$W plan-global` | never | Show each target path, the action, the managed-block diff, warnings and conflicts |
 | `$W install-global [--apply]` | only with `--apply` | Add the block and the skills, or update them in place; back up first |
 | `$W check-global` | never | For each target and skill: current / stale / missing / modified / error |

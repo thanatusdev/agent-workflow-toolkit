@@ -448,14 +448,19 @@ def write_with_backup(changes: list[dict], home: Path, env: dict, command: str) 
         if c["old"] is not None:
             backup = f"{c['name']}-{c['path'].name}"
             (bdir / backup).write_bytes(c["old"])
-        entry = {"target": c["name"], "path": str(c["path"]), "existed": c["old"] is not None,
+        entry = {"target": c["name"], "path": os.path.abspath(c["path"]), "existed": c["old"] is not None,
                  "backup": backup, "mode": c["mode"], "sha256_before": sha256_bytes(c["old"]),
                  "sha256_after": sha256_bytes(c["new"])}
         if c.get("prune"):
-            entry["prune"] = str(c["prune"])
+            entry["prune"] = os.path.abspath(c["prune"])
         entries.append(entry)
     manifest = {"toolkit_version": TOOLKIT_VERSION, "command": command,
                 "created_at": dt.datetime.now(dt.timezone.utc).isoformat(), "entries": entries}
+    try:  # restorable before anything changes; a failure here leaves every target untouched
+        (bdir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", "utf-8")
+    except OSError as exc:
+        shutil.rmtree(bdir, ignore_errors=True)
+        raise Refused(f"cannot write the backup manifest ({exc}); nothing was changed") from None
     done, made = [], []
     try:
         for c in changes:
@@ -495,7 +500,6 @@ def write_with_backup(changes: list[dict], home: Path, env: dict, command: str) 
                 c["prune"].rmdir()  # only succeeds when nothing else is left in it
             except OSError:
                 pass
-    (bdir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return bdir
 
 
@@ -1899,10 +1903,7 @@ def cmd_profiles(args, env: dict, home: Path) -> int:
         if args.project:
             raise Refused("--project goes with --use")
         layers, found = _routing_layers(top, home, env)
-        try:
-            active, source = wfroles.active_preset(args.preset, layers)
-        except wfroles.RolesError as exc:
-            raise Refused(str(exc)) from None
+        active, source = wfroles.active_preset(None, layers)
         print("presets: " + ", ".join(wfroles.PRESETS))
         print(f"active preset: {active} ({source})")
         print("config: " + (_visible(", ".join(str(f) for f in found)) if found else "none"))
@@ -1935,6 +1936,9 @@ def cmd_profiles(args, env: dict, home: Path) -> int:
     if doc is None:
         new = {"version": 1, **new}
     data = (json.dumps(new, indent=2) + "\n").encode("utf-8")
+    if len(data) > ROUTING_MAX_BYTES:
+        raise Refused(f"{path}: the result would be {len(data)} bytes, over the "
+                      f"{ROUTING_MAX_BYTES} byte limit routing.json is read with; nothing written")
     print(f"would set: preset -> {args.use} in {_visible(str(path))}")
     if not args.apply:
         print("Dry run: nothing written. Add --apply.")
@@ -4955,8 +4959,18 @@ def cmd_workflow(args, env: dict, home: Path) -> int:
             "cancel": lambda a, e, h: cmd_control(a, e, h, "cancel")}[args.wf_cmd](args, env, home)
 
 
+class _AwParser(argparse.ArgumentParser):
+    """Options added after the first release are matched by their full name only, so an
+    abbreviation that was unique before (`route --a`, `start --pr`) stays unique."""
+    exact_only: frozenset = frozenset()
+
+    def _get_option_tuples(self, option_string):
+        return [t for t in super()._get_option_tuples(option_string)
+                if t[1] not in self.exact_only]
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="workflow.py", description=__doc__.split("\n\n")[0])
+    ap = _AwParser(prog="workflow.py", description=__doc__.split("\n\n")[0])
     ap.add_argument("--version", action="version", version=TOOLKIT_VERSION)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -5047,6 +5061,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", default=".", help="the repository (default: current directory)")
     p.add_argument("--apply", action="store_true", help="write the change (default: dry run)")
 
+    sub.choices["route"].exact_only = frozenset(
+        ("--role", "--preset", "--ambiguity", "--components", "--dependencies", "--risk",
+         "--public-interface", "--failures"))
+
     def budget_args(p):
         p.add_argument("--profile", choices=list(wfbudget.PROFILES),
                        help="budget profile (default: $AW_PROFILE, else eco)")
@@ -5088,6 +5106,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--grill", action="store_true",
                    help="the agent interviews you (grilling skill) before sizing or coding")
     budget_args(p)
+    p.exact_only = frozenset(("--role", "--preset"))
     for name, hlp in (("install-claude-settings", "add the context-guard hook, an auto-compact "
                                                   "window and a default model to Claude Code"),
                       ("uninstall-claude-settings", "remove only what install-claude-settings "

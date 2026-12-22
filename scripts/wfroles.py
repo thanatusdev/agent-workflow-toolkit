@@ -50,6 +50,11 @@ def _token_ok(value) -> bool:
         c.isspace() or not c.isprintable() for c in value)
 
 
+def _k(key) -> str:
+    """A config key as printable text: a lone surrogate or control character is escaped."""
+    return ascii(key)[1:-1]
+
+
 def validate(doc, where: str) -> dict:
     """Strict schema check of one routing.json document; returns it, or raises RolesError."""
     if not isinstance(doc, dict):
@@ -67,11 +72,11 @@ def validate(doc, where: str) -> dict:
         raise RolesError(f"{where}: presets must be an object")
     for pname, roles in presets.items():
         if pname not in PRESETS:
-            raise RolesError(f"{where}: presets.{pname}: unknown preset; use {list(PRESETS)}")
+            raise RolesError(f"{where}: presets.{_k(pname)}: unknown preset; use {list(PRESETS)}")
         if not isinstance(roles, dict):
-            raise RolesError(f"{where}: presets.{pname} must be an object")
+            raise RolesError(f"{where}: presets.{_k(pname)} must be an object")
         for role, entry in roles.items():
-            path = f"presets.{pname}.{role}"
+            path = f"presets.{_k(pname)}.{_k(role)}"
             if role not in ROLES:
                 raise RolesError(f"{where}: {path}: unknown role; use {list(ROLES)}")
             if not isinstance(entry, dict) or not entry:

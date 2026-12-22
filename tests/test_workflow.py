@@ -1372,6 +1372,25 @@ class RoleStartTests(RoutingBase):
         self.assertEqual(code, wf.OK, out)
         self.assertIn("Route plan: claude", out)
 
+    def test_review_fixes_old_abbreviations_stay_unambiguous(self):
+        for argv in (("route", "fix", "--a", "codex"),
+                     ("start", "t", "--kind", "plan", "x", "--dry-run", "--pr", "eco")):
+            code, out = self.cli(*argv)
+            self.assertEqual(code, wf.OK, (argv, out))
+        self.assertIn("agent: codex", self.cli("route", "fix", "--a", "codex")[1])
+        self.assertIn("Route role smol", self.cli("start", "t", "--role", "smol", "x",
+                                                 "--dry-run")[1])
+
+    def test_review_fixes_a_surrogate_key_is_refused_not_a_crash(self):
+        for text, want in (('{"presets": {"\\ud800": {}}}', "presets.\\ud800"),
+                           ('{"presets": {"eco": {"\\ud800": {"effort": "low"}}}}',
+                            "presets.eco.\\ud800")):
+            self.put(self.gfile, text)
+            code, out = self.cli("route", "--role", "smol")
+            self.assertEqual(code, wf.REFUSED)
+            self.assertIn(str(self.gfile), out)
+            self.assertIn(want, out)
+
 
 class ProfilesTests(RoutingBase):
     def test_lists_presets_and_the_effective_table(self):
@@ -1477,6 +1496,58 @@ class ProfilesTests(RoutingBase):
         self.assertIn("hard link", out)
         self.assertEqual(self.cli("profiles", "--project")[0], wf.REFUSED)
         self.assertEqual(self.cli("profiles", "--use", "eco", "--preset", "deep")[0], wf.REFUSED)
+
+    def test_review_fixes_manifest_is_absolute_so_restore_ignores_its_cwd(self):
+        a, b = self.tmp / "a", self.tmp / "b"
+        for d in (a, b):
+            (d / "h" / ".config" / "agent-workflow").mkdir(parents=True)
+            (d / "h" / ".config" / "agent-workflow" / "routing.json").write_text("{}")
+        os.chdir(a)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(wf.main(["profiles", "--home", "h", "--use", "deep", "--apply"],
+                                     env=self.env), wf.OK)
+        bid = re.search(r"backup: (\S+)", buf.getvalue()).group(1)
+        os.chdir(b)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(wf.main(["restore", bid, "--home", "h", "--apply"], env=self.env),
+                             wf.OK)
+        self.assertEqual((a / "h/.config/agent-workflow/routing.json").read_text(), "{}")
+        self.assertEqual((b / "h/.config/agent-workflow/routing.json").read_text(), "{}")
+
+    def test_review_fixes_manifest_write_failure_changes_nothing(self):
+        self.put(self.gfile, {"preset": "eco"})
+        real = Path.write_text
+
+        def failing(self_, *a, **k):
+            if self_.name == "manifest.json":
+                raise OSError(28, "No space left on device")
+            return real(self_, *a, **k)
+        with mock.patch.object(Path, "write_text", failing):
+            code, out = self.cli("profiles", "--use", "deep", "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("manifest", out)
+        self.assertEqual(json.loads(self.gfile.read_text()), {"preset": "eco"})
+        self.assertNotIn("profiles --use", self.cli("backups")[1])
+
+    def test_review_fixes_apply_refuses_a_result_over_the_size_limit(self):
+        probe = {"presets": {"custom": {"reviewer": {"model": ""}}}, "preset": "deep"}
+        n = wf.ROUTING_MAX_BYTES + 1 - len(json.dumps(probe, indent=2) + "\n")
+        doc = {"presets": {"custom": {"reviewer": {"model": "m" * n}}}}
+        text = json.dumps(doc)
+        self.assertLessEqual(len(text), wf.ROUTING_MAX_BYTES)
+        self.put(self.gfile, text)
+        code, out = self.cli("profiles", "--use", "deep", "--apply")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("byte limit", out)
+        self.assertEqual(self.gfile.read_text(), text)
+        self.assertEqual(self.cli("route", "--role", "smol")[0], wf.OK)
+
+    def test_review_fixes_preview_keeps_the_configured_active_preset(self):
+        self.put(self.gfile, {"preset": "deep"})
+        out = self.cli("profiles", "--preset", "eco")[1]
+        self.assertIn("active preset: deep (global)", out)
+        self.assertIn("showing: eco", out)
 
 
 class OrcaShortcutTests(Base):
