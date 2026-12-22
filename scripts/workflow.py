@@ -33,6 +33,7 @@ _dwb = sys.dont_write_bytecode
 sys.dont_write_bytecode = True  # importing the package must not write __pycache__ beside it
 try:
     import wfbudget  # noqa: E402
+    import wfreport  # noqa: E402
     import wfgraph  # noqa: E402
     import wfreview  # noqa: E402
 finally:
@@ -2095,6 +2096,19 @@ def cmd_usage(args, env: dict, home: Path) -> int:
               + f"profile {led.get('profile', '?')}; "
               + (", ".join(f"{k} {v}" for k, v in sorted(roles.items(), key=str)) or "none")
               + (f" (repo {_visible(str(other))})" if other else ""))
+    return OK
+
+
+def cmd_report(args, env: dict, home: Path) -> int:
+    """Read-only: launch counts per profile from the ledgers; nothing is estimated."""
+    ledgers_dir = _budget_dir(home, env) / "ledgers"
+    docs = []
+    for f in sorted(ledgers_dir.glob("*.json")) if ledgers_dir.is_dir() else []:
+        try:
+            docs.append(json.loads(f.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            docs.append(None)
+    print("\n".join(wfreport.render(wfreport.summarize(docs))))
     return OK
 
 
@@ -4593,6 +4607,9 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--complexity", default="medium",
                            choices=sorted(wfreview.DEFAULT_POLICY),
                            help="gate: round limits for a new review (default: medium)")
+    common(sub.add_parser("report", help="launch counts per budget profile from the local "
+                                         "ledgers; tokens and cost print as not measured"),
+           targets=False)
     p = common(sub.add_parser("usage", help="show launch budgets, ledgers and advisory provider "
                                             "quotas; set mode and quotas with --apply"),
                targets=False)
@@ -4734,7 +4751,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         handler = {"check-global": cmd_check_global, "backups": cmd_backups,
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt, "route": cmd_route, "usage": cmd_usage, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch,
+                   "prompt": cmd_prompt, "route": cmd_route, "usage": cmd_usage, "report": cmd_report, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch,
                    "review": cmd_review, "review-gate": cmd_review_gate,
                    "review-record": cmd_review_record, "install-extras": cmd_install_extras,
                    "workflow": cmd_workflow}[args.cmd]
