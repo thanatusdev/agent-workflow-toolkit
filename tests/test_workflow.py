@@ -2816,6 +2816,71 @@ class ProviderAdapterTests(Base):
         text = self.log.read_text() if self.log.exists() else ""
         return ["LAUNCH " + x for x in text.split("LAUNCH ")[1:]]
 
+    # ---- #24: verification, review by risk and selective re-execution through `workflow run`
+    def git_repo(self):
+        d = self.tmp / "vrepo"
+        d.mkdir()
+        for argv in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"],
+                     ["commit", "-q", "--allow-empty", "-m", "x"]):
+            subprocess.run(["git", "-C", str(d), *argv], check=True)
+        head = subprocess.run(["git", "-C", str(d), "rev-parse", "HEAD"], check=True,
+                              capture_output=True, text=True).stdout.strip()
+        return d, head
+
+    def test_run_fails_a_task_whose_validation_fails_and_blocks_its_dependents(self):
+        d, head = self.git_repo()
+        path = self.write(wf_data(
+            wf_task("a", provider="codex", validation=[["python3", "-c", "raise SystemExit(17)"]]),
+            wf_task("b", ["a"], provider="codex")))
+        code, out = self.run_apply(path, "done\n", None, "--worktree", f"path:{d}")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("exit 17", out)
+        self.assertIn("a: failed", out)
+        self.assertIn("blocked (a dependency failed, never started): b", out)
+
+    def test_run_passes_validation_and_a_matching_commit_and_fails_a_wrong_one(self):
+        d, head = self.git_repo()
+        t = lambda: wf_task("a", provider="codex", files=["x.py"],
+                            validation=[["python3", "-c", "pass"]])
+        code, out = self.run_apply(self.write(wf_data(t())), f"done {head[:10]}\n", None,
+                                   "--worktree", f"path:{d}")
+        self.assertEqual(code, 0, out)
+        self.assertIn("check python3 -c pass: exit 0", out)
+        code, out = self.run_apply(self.write(wf_data(t())), "done 1234567\n", None,
+                                   "--worktree", f"path:{d}")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("not the branch head", out)
+        code, out = self.run_apply(self.write(wf_data(t())), "done\n", None,
+                                   "--worktree", f"path:{d}")  # files owned: a commit is required
+        self.assertIn("no commit reported", out)
+
+    def test_high_risk_task_needs_an_independent_review_to_complete(self):
+        path = self.write(wf_data(wf_task("a", provider="codex", risk="high"),
+                                  wf_task("b", ["a"], provider="codex")))
+        code, out = self.run_apply(path, "done\nrejected\n")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("a is high risk", out)
+        self.assertIn("a: failed", out)
+        code, out = self.run_apply(path, "done\napproved\ndone\n")
+        self.assertEqual(code, 0, out)
+        low = self.write(wf_data(wf_task("a", provider="codex", risk="low")))
+        code, out = self.run_apply(low, "done\n")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("high risk", out)
+
+    def test_changed_reruns_only_the_dependents_of_the_changed_task(self):
+        path = self.write(wf_data(
+            wf_task("a", provider="codex", status="done"),
+            wf_task("b", ["a"], provider="codex", status="done"),
+            wf_task("x", provider="codex", status="done")))
+        code, out = self.run_apply(path, "done\n", None, "--changed", "a")
+        self.assertEqual(code, 0, out)
+        self.assertIn("re-running dependents of a: b", out)
+        self.assertEqual(len(self.launches()), 1)
+        self.assertIn("Workflow task b", self.launches()[0])
+        code, out = self.run_apply(path, "", None, "--changed", "zz")
+        self.assertEqual(code, wf.REFUSED, out)
+
     def test_doctor_lists_every_provider_and_never_fails_on_a_missing_cli(self):
         code, out = self.cli("doctor")  # gemini is absent
         self.assertEqual(code, 0)

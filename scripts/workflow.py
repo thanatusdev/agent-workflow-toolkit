@@ -3342,8 +3342,42 @@ def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
         line = sys.stdin.readline()
         if not line:
             return None
-        if line.strip().lower() in words:
-            return line.strip().lower() == "done"
+        word, _, rest = line.strip().lower().partition(" ")
+        if word in words:  # 'done <sha>' also reports the commit the worker made
+            return (rest.strip() or True) if word == "done" else False
+
+
+def _ask_review(tid: str) -> bool | None:
+    """A high-risk task is complete only after an independent reviewer approves it (the toolkit
+    cannot see the review, so a person relays it). None at end of input."""
+    while True:
+        print(f"{tid} is high risk: run an independent review (aw review {tid} <agent>), then "
+              "type 'approved' or 'rejected':", flush=True)
+        line = sys.stdin.readline()
+        if not line:
+            return None
+        if line.strip().lower() in ("approved", "rejected"):
+            return line.strip().lower() == "approved"
+
+
+def _verify_done(task: dict, commit: str | None, selector: str, env: dict) -> bool:
+    """A worker's 'done' is a claim: run the task's validation commands for real and compare the
+    reported commit with the worktree's HEAD. Prints what was checked; False fails the task."""
+    if not (commit or task.get("validation") or task.get("files") or task.get("outputs")):
+        return True
+    cwd = _selector_repo(selector, env)
+    head = git(cwd, "rev-parse", "HEAD") if cwd else None
+    if cwd is None and not head:
+        print(f"{task['id']}: cannot verify: worktree {_visible(selector)} not found")
+        return False
+    res = wfgraph.verify.complete(task, {"success": True, "commit": commit}, head, cwd=cwd)
+    for r in res["results"]:
+        print(f"  check {_visible(' '.join(r['argv']))}: exit {r['exit_code']}")
+        if r["exit_code"] != 0 and r["output"]:
+            print("    " + _visible(r["output"][-500:]).replace("\n", "\n    "))
+    for why in res["reasons"]:
+        print(f"{task['id']}: not verified: {_visible(why)}")
+    return res["ok"]
 
 
 def _release_slot(ctx: dict, scope: str, ledger: dict) -> dict:
@@ -3407,6 +3441,16 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
                       f"limit; --concurrency {args.concurrency} needs a higher --profile")
     scope = "wf-" + re.sub(r"\W", "_", Path(args.file).stem)[:30] + "-" + hashlib.sha256(
         str(Path(args.file).expanduser().resolve()).encode()).hexdigest()[:8]
+    if args.changed:  # an upstream commit changed: only its dependents run again
+        unknown = sorted(set(args.changed) - {t["id"] for t in data["tasks"]})
+        if unknown:
+            raise Refused("--changed names unknown task(s): " + ", ".join(map(repr, unknown)))
+        reset = wfgraph.Scheduler(data, 1).invalidate(args.changed)
+        for t in data["tasks"]:
+            if t["id"] in reset:
+                t["status"] = "pending"
+        print("re-running dependents of " + ", ".join(args.changed) + ": "
+              + (", ".join(reset) or "none"))
     probe = wfgraph.Scheduler(data, args.concurrency)
     probe.propagate_blocked()  # tasks behind an already-failed dependency never launch
     launchable = {i for i, st in probe.status.items() if st == "pending"}
@@ -3541,6 +3585,16 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
                 print("end of input: stopping; launched tasks are left running")
                 stopped = True
                 break
+            commit = ok if isinstance(ok, str) else None  # 'done <sha>' reports a commit
+            ok = bool(ok)
+            if ok:
+                ok = _verify_done(tasks[tid], commit, selector[tid], env)
+            if ok and wfgraph.verify.review_required(tasks[tid]):
+                ok = _ask_review(tid)
+                if ok is None:
+                    print("end of input: stopping; launched tasks are left running")
+                    stopped = True
+                    break
             print(f"{tid}: {sched.finish(tid, ok, retry=tid not in unsure)}")
             # `failed` stops the task blocking others, but an unknown launch may still be
             # running: its worktree stays locked and its slot counted for the rest of the run
@@ -3826,6 +3880,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--worktree", help="orca worktree selector for every task (default: "
                                       "name:<worktree name of the task ID>)")
     p.add_argument("--fail", action="append", default=[], help=argparse.SUPPRESS)
+    p.add_argument("--changed", action="append", default=[], metavar="ID", help=argparse.SUPPRESS)
     p = common(wfsub.add_parser("run", help="execute a workflow in dependency order through "
                                             "orca (dry run without --apply)"), targets=False)
     p.add_argument("file", help="workflow JSON file")
@@ -3842,6 +3897,8 @@ def build_parser() -> argparse.ArgumentParser:
     budget_args(p)
     p.add_argument("--fail", action="append", default=[], metavar="ID",
                    help="make this task fail in the mock run (repeatable)")
+    p.add_argument("--changed", action="append", default=[], metavar="ID",
+                   help="this task's commit changed: re-run only its dependents (repeatable)")
     return ap
 
 

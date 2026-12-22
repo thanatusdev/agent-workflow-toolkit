@@ -136,13 +136,12 @@ class Scheduler:
                     affected.add(d)
                     stack.append(d)
         affected -= set(changed)  # a cycle-free graph never reaches them, but stay safe
-        busy = sorted(affected & self._running)
+        busy = sorted(affected & (self._running | self.held))
         if busy:
-            raise ValueError(f"cannot re-run running task(s): {', '.join(busy)}")
+            raise ValueError(f"cannot re-run running or held task(s): {', '.join(busy)}")
         for tid in affected:
             self.status[tid] = "pending"
             self.attempts[tid] = 0
-            self.held.discard(tid)
         self._unmet = {i: sum(self.status[d] != "done" for d in ds) for i, ds in self.deps.items()}
         self._ready = {i for i, s in self.status.items() if s == "pending" and not self._unmet[i]}
         self._dead = [i for i, s in self.status.items() if s in DEAD]

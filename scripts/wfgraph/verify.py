@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import re
 import subprocess
+import threading
 
 from .graph import ALLOWED_COMMANDS
 
@@ -22,41 +23,62 @@ VERDICTS = ("confirmed", "refuted")
 
 def run_command(argv: list[str], cwd=None, timeout: int = TIMEOUT) -> dict:
     """Run one allowlisted argv. Returns {argv, exit_code, output}; exit_code is None when the
-    command could not start or timed out (never counted as a pass)."""
+    command could not start or timed out (never counted as a pass). Output is streamed and only
+    the last MAX_OUTPUT characters are kept, so a noisy command cannot exhaust memory."""
     if not argv or argv[0] not in ALLOWED_COMMANDS:
         raise ValueError(f"command {argv[:1]} is outside the allowlist")
     try:
-        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, errors="replace",
-                           timeout=timeout, shell=False)
-        code, out = p.returncode, (p.stdout or "") + (p.stderr or "")
-    except subprocess.TimeoutExpired:
-        code, out = None, f"timed out after {timeout}s"
+        proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                shell=False)
     except OSError as exc:
-        code, out = None, f"could not start: {exc}"
-    return {"argv": list(argv), "exit_code": code, "output": out[-MAX_OUTPUT:]}
+        return {"argv": list(argv), "exit_code": None, "output": f"could not start: {exc}"}
+    timed_out = threading.Event()
+
+    def kill():
+        timed_out.set()
+        proc.kill()
+    timer = threading.Timer(timeout, kill)
+    timer.start()
+    tail = b""
+    try:
+        for chunk in iter(lambda: proc.stdout.read(8192), b""):
+            tail = (tail + chunk)[-4 * MAX_OUTPUT:]  # bytes: a character is at most 4 of them
+        proc.wait()
+    finally:
+        timer.cancel()
+        proc.stdout.close()
+    out = tail.decode("utf-8", "replace")[-MAX_OUTPUT:]
+    if timed_out.is_set():
+        return {"argv": list(argv), "exit_code": None, "output": f"timed out after {timeout}s\n" + out}
+    return {"argv": list(argv), "exit_code": proc.returncode, "output": out}
 
 
 def check_commit(reported: str | None, head: str | None) -> str | None:
-    """None when the reported commit is the branch head, else the reason it is not."""
-    if not reported or not head:
-        return "no commit reported" if not reported else "branch head unknown"
+    """None when the reported commit is the branch head (a full sha or an abbreviation of at
+    least 7 hex digits), else the reason it is not."""
+    if not reported:
+        return "no commit reported"
+    if not head:
+        return "branch head unknown"
     r, h = reported.strip().lower(), head.strip().lower()
-    if len(r) < 7 or not (h.startswith(r) or r.startswith(h)):
-        return f"reported commit {reported[:12]} is not the branch head {head[:12]}"
+    if not re.fullmatch(r"[0-9a-f]{7,64}", r) or not h.startswith(r):
+        return f"reported commit {reported[:12]!r} is not the branch head {head[:12]}"
     return None
 
 
 def complete(task: dict, report: dict, head: str | None, runner=run_command, cwd=None) -> dict:
     """Decide whether a worker's report may complete `task`. `report` is {"commit": sha?,
-    "success": bool}. Success claims alone never count: the commit must match `head` and every
+    "success": bool}. Success claims alone never count: a task that owns files or outputs must
+    report a commit, any reported commit must match `head`, and every
     validation command must exit 0. Returns {"ok", "reasons", "results"}; results hold the
     actual exit codes and bounded output so they can be recorded."""
     reasons, results = [], []
     if not report.get("success"):
         reasons.append("worker reported failure")
-    bad = check_commit(report.get("commit"), head)
-    if bad:
-        reasons.append(bad)
+    if report.get("commit") or task.get("files") or task.get("outputs"):
+        bad = check_commit(report.get("commit"), head)  # a task that writes files must say what
+        if bad:
+            reasons.append(bad)
     if not reasons:  # no point validating a failed or mismatched commit
         for argv in task.get("validation", []):
             res = runner(argv, cwd=cwd)
@@ -73,7 +95,7 @@ def review_required(task: dict) -> bool:
 
 def _key(f: dict) -> str:
     desc = re.sub(r"\blines?\s*\d+", " ", str(f.get("failure_scenario", "")).lower())
-    words = re.sub(r"[^a-z0-9]+", " ", desc).strip()
+    words = re.sub(r"[\W_]+", " ", desc).strip()  # unicode-aware: other scripts keep their words
     raw = "\x00".join((str(f.get("file", "")).replace("\\", "/").lstrip("./"), words))
     return hashlib.sha256(raw.encode()).hexdigest()[:12]
 

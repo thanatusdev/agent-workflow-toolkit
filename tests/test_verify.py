@@ -54,7 +54,8 @@ class CompleteTests(unittest.TestCase):
 
     def test_missing_or_short_commit_fails(self):
         for c in (None, "", "abc"):
-            self.assertFalse(verify.complete(task("a"), {"success": True, "commit": c}, "abcdef1")["ok"])
+            t = task("a", files=["x.py"])  # a task that owns files must report its commit
+            self.assertFalse(verify.complete(t, {"success": True, "commit": c}, "abcdef1")["ok"])
 
     def test_run_command_real_exit_code_bounded_output_and_allowlist(self):
         r = verify.run_command(["python3", "-c", "import sys;print('x'*9000);sys.exit(3)"])
@@ -62,6 +63,35 @@ class CompleteTests(unittest.TestCase):
         self.assertLessEqual(len(r["output"]), verify.MAX_OUTPUT)
         with self.assertRaises(ValueError):
             verify.run_command(["sh", "-c", "true"])
+
+
+class ReviewRound1Tests(unittest.TestCase):
+    def test_a_malformed_longer_commit_is_not_the_head(self):
+        head = "a" * 40
+        self.assertIsNotNone(verify.check_commit(head + "0", head))
+        self.assertIsNone(verify.check_commit(head[:9], head))
+        self.assertIsNotNone(verify.check_commit("zzzzzzz", head))
+
+    def test_findings_in_other_scripts_do_not_collapse(self):
+        m = verify.merge_findings({"r": [finding(scenario="空输入时崩溃"),
+                                         finding(scenario="无法打开只读文件")]})
+        self.assertEqual(len(m), 2)
+
+    def test_invalidate_refuses_a_held_task(self):
+        s = wfgraph.Scheduler(data(task("a"), task("b", ["a"])), 1)
+        s.start("a"); s.finish("a", True); s.start("b")
+        s.held.add("b"); s.finish("b", False, retry=False)
+        with self.assertRaises(ValueError):
+            s.invalidate(["a"])
+        self.assertEqual(s.status["b"], "failed")
+
+    def test_output_is_streamed_and_bounded_and_a_timeout_is_not_a_pass(self):
+        r = verify.run_command(["python3", "-c", "print('y'*5_000_000)"])
+        self.assertEqual(r["exit_code"], 0)
+        self.assertLessEqual(len(r["output"]), verify.MAX_OUTPUT)
+        r = verify.run_command(["python3", "-c", "import time;time.sleep(30)"], timeout=1)
+        self.assertIsNone(r["exit_code"])
+        self.assertIn("timed out", r["output"])
 
 
 class FindingTests(unittest.TestCase):
