@@ -3338,7 +3338,7 @@ def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
         print(f"{tid} {what}{where}. " + (
             "Check `orca agent list`, then type 'failed' to stop it blocking others (if the "
             "agent finished, mark the task done in the graph file and rerun):" if unsure else
-            "Type 'done' or 'failed' when it finishes:"), flush=True)
+            "Type 'done' (or 'done <commit>' for a task that commits) or 'failed' when it finishes:"), flush=True)
         line = sys.stdin.readline()
         if not line:
             return None
@@ -3347,37 +3347,118 @@ def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
             return (rest.strip() or True) if word == "done" else False
 
 
-def _ask_review(tid: str) -> bool | None:
-    """A high-risk task is complete only after an independent reviewer approves it (the toolkit
-    cannot see the review, so a person relays it). None at end of input."""
+def _head_of(selector: str, env: dict) -> str | None:
+    cwd = _selector_repo(selector, env)
+    return git(cwd, "rev-parse", "HEAD") if cwd else None
+
+
+def _ask_review(tid: str, selector: str, agent: str, head: str | None) -> dict | bool | None:
+    """A high-risk task is complete only with recorded review evidence: a reviewer other than the
+    task's own agent and the commit it reviewed (the toolkit cannot see the review itself, so a
+    person relays it as `approved <reviewer> <sha>` or `rejected`). None at end of input."""
     while True:
-        print(f"{tid} is high risk: run an independent review (aw review {tid} <agent>), then "
-              "type 'approved' or 'rejected':", flush=True)
+        print(f"{tid} is high risk: run an independent review (aw review {tid} <agent> "
+              f"--worktree {_visible(selector)}), then type 'approved <reviewer> <commit>' or "
+              "'rejected':", flush=True)
         line = sys.stdin.readline()
         if not line:
             return None
-        if line.strip().lower() in ("approved", "rejected"):
-            return line.strip().lower() == "approved"
+        word, *rest = line.strip().split()[:3] or [""]
+        if word.lower() == "rejected":
+            return False
+        if word.lower() != "approved":
+            continue
+        reviewer, sha = (rest + ["", ""])[:2]
+        if not reviewer or reviewer == agent:
+            print(f"the reviewer must be an agent other than {_visible(agent)}")
+        elif head and wfgraph.verify.check_commit(sha, head):
+            print(f"the reviewed commit must be the branch head {head[:12]}")
+        else:
+            return {"reviewer": reviewer, "commit": sha or None}
 
 
-def _verify_done(task: dict, commit: str | None, selector: str, env: dict) -> bool:
-    """A worker's 'done' is a claim: run the task's validation commands for real and compare the
-    reported commit with the worktree's HEAD. Prints what was checked; False fails the task."""
+def _audit_problems(task: dict, cwd: Path) -> list[str]:
+    """An auditor's first output is its findings file ({"findings": [...]}), its optional second a
+    verifier's verdicts ({finding id: {verifier: confirmed|refuted}}). Equivalent findings are
+    merged; a P0/P1 finding that no independent verifier refuted fails the task."""
+    def load(rel):
+        try:
+            return json.loads((cwd / rel).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{rel}: {exc}")
+    try:
+        doc = load(task["outputs"][0])
+        found = doc.get("findings") if isinstance(doc, dict) else None
+        if not isinstance(found, list):
+            raise ValueError(f"{task['outputs'][0]}: needs a \"findings\" list (empty if none)")
+        verdicts = load(task["outputs"][1]) if len(task["outputs"]) > 1 else {}
+        merged = wfgraph.verify.merge_findings({"auditor": found})
+    except ValueError as exc:
+        return [f"audit report unusable: {exc}"]
+    problems = []
+    for f in merged:
+        v = verdicts.get(f["id"], {}) if isinstance(verdicts, dict) else {}
+        f = wfgraph.verify.reconcile(f, v if isinstance(v, dict) else {})
+        print(f"  finding {f['id']} {f['severity']} {_visible(f['file'])}:{f['line']} "
+              f"{f['status']}{' (conflict)' if f['conflict'] else ''}")
+        if f["severity"] in ("P0", "P1") and f["status"] != "refuted":
+            problems.append(f"{f['severity']} finding {f['id']} is {f['status']}")
+    return problems
+
+
+def _verify_done(task: dict, commit: str | None, selector: str, env: dict) -> dict | None:
+    """A worker's 'done' is a claim: check the worktree is clean, run the task's validation
+    commands for real, compare the reported commit with HEAD (read before and after), and read an
+    auditor's findings. Prints what was checked. Returns the evidence to record, or None."""
     if not (commit or task.get("validation") or task.get("files") or task.get("outputs")):
-        return True
+        return {"commit": None, "checks": []}
+    tid = task["id"]
     cwd = _selector_repo(selector, env)
     head = git(cwd, "rev-parse", "HEAD") if cwd else None
-    if cwd is None and not head:
-        print(f"{task['id']}: cannot verify: worktree {_visible(selector)} not found")
-        return False
+    if cwd is None or not head:
+        print(f"{tid}: cannot verify: worktree {_visible(selector)} not found")
+        return None
+    if git(cwd, "status", "--porcelain", "--untracked-files=all"):
+        print(f"{tid}: not verified: the worktree has uncommitted changes, so checks would not "
+              "vouch for the commit")
+        return None
     res = wfgraph.verify.complete(task, {"success": True, "commit": commit}, head, cwd=cwd)
     for r in res["results"]:
         print(f"  check {_visible(' '.join(r['argv']))}: exit {r['exit_code']}")
         if r["exit_code"] != 0 and r["output"]:
             print("    " + _visible(r["output"][-500:]).replace("\n", "\n    "))
-    for why in res["reasons"]:
-        print(f"{task['id']}: not verified: {_visible(why)}")
-    return res["ok"]
+    reasons = list(res["reasons"])
+    if not reasons and task.get("role") == "auditor":
+        reasons += _audit_problems(task, cwd)
+    if not reasons and (git(cwd, "rev-parse", "HEAD") != head
+                        or git(cwd, "status", "--porcelain", "--untracked-files=all")):
+        reasons.append("the worktree changed while the checks ran")
+    for why in reasons:
+        print(f"{tid}: not verified: {_visible(why)}")
+    if reasons:
+        return None
+    return {"commit": head, "checks": [{"argv": r["argv"], "exit_code": r["exit_code"]}
+                                       for r in res["results"]]}
+
+
+def _verified_file(home: Path, env: dict, scope: str) -> Path:
+    return state_dir(home, env) / "verified" / f"{scope}.json"
+
+
+def _read_verified(home: Path, env: dict, scope: str) -> dict:
+    return _read_budget_json(_verified_file(home, env, scope), "verification record")
+
+
+def _stale_upstream(data: dict, args, env: dict, record: dict) -> list[str]:
+    """Done tasks whose branch moved since their verified commit: their dependents must re-run."""
+    out = []
+    for t in data["tasks"]:
+        rec = record.get(t["id"])
+        if t.get("status") == "done" and isinstance(rec, dict) and rec.get("commit"):
+            head = _head_of(args.worktree or f"name:{worktree_name(t['id'])}", env)
+            if head and head != rec["commit"]:
+                out.append(t["id"])
+    return out
 
 
 def _release_slot(ctx: dict, scope: str, ledger: dict) -> dict:
@@ -3431,6 +3512,23 @@ def _workflow_target(data: dict, args, env: dict) -> Path | None:
 
 
 def _run_real(data: dict, args, env: dict, home: Path) -> int:
+    scope = "wf-" + re.sub(r"\W", "_", Path(args.file).stem)[:30] + "-" + hashlib.sha256(
+        str(Path(args.file).expanduser().resolve()).encode()).hexdigest()[:8]
+    record = _read_verified(home, env, scope)
+    unknown = sorted(set(args.changed) - {t["id"] for t in data["tasks"]})
+    if unknown:
+        raise Refused("--changed names unknown task(s): " + ", ".join(map(repr, unknown)))
+    stale = _stale_upstream(data, args, env, record)
+    changed = sorted(set(args.changed) | set(stale))
+    if changed:  # an upstream commit changed: only its dependents run again
+        reset = wfgraph.Scheduler(data, 1).invalidate(changed)
+        for t in data["tasks"]:
+            if t["id"] in reset:
+                t["status"] = "pending"
+                record.pop(t["id"], None)
+        if stale:
+            print("branch moved since verification: " + ", ".join(stale))
+        print("re-running dependents of " + ", ".join(changed) + ": " + (", ".join(reset) or "none"))
     target = _workflow_target(data, args, env)  # a workflow aimed at another repo uses its budget
     ctx = _budget_ctx(args, env, home, target)
     limit = ctx["eff"]["concurrency"]
@@ -3439,18 +3537,6 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
     elif args.concurrency > limit:
         raise Refused(f"budget: concurrency {limit} (enforced) is the {ctx['profile']} profile's "
                       f"limit; --concurrency {args.concurrency} needs a higher --profile")
-    scope = "wf-" + re.sub(r"\W", "_", Path(args.file).stem)[:30] + "-" + hashlib.sha256(
-        str(Path(args.file).expanduser().resolve()).encode()).hexdigest()[:8]
-    if args.changed:  # an upstream commit changed: only its dependents run again
-        unknown = sorted(set(args.changed) - {t["id"] for t in data["tasks"]})
-        if unknown:
-            raise Refused("--changed names unknown task(s): " + ", ".join(map(repr, unknown)))
-        reset = wfgraph.Scheduler(data, 1).invalidate(args.changed)
-        for t in data["tasks"]:
-            if t["id"] in reset:
-                t["status"] = "pending"
-        print("re-running dependents of " + ", ".join(args.changed) + ": "
-              + (", ".join(reset) or "none"))
     probe = wfgraph.Scheduler(data, args.concurrency)
     probe.propagate_blocked()  # tasks behind an already-failed dependency never launch
     launchable = {i for i, st in probe.status.items() if st == "pending"}
@@ -3586,15 +3672,26 @@ def _run_real(data: dict, args, env: dict, home: Path) -> int:
                 stopped = True
                 break
             commit = ok if isinstance(ok, str) else None  # 'done <sha>' reports a commit
-            ok = bool(ok)
+            ok, evidence = bool(ok), None
             if ok:
-                ok = _verify_done(tasks[tid], commit, selector[tid], env)
+                evidence = _verify_done(tasks[tid], commit, selector[tid], env)
+                ok = evidence is not None
             if ok and wfgraph.verify.review_required(tasks[tid]):
-                ok = _ask_review(tid)
-                if ok is None:
+                rev = _ask_review(tid, selector[tid], launches[tid]["agent"],
+                                  evidence.get("commit") or _head_of(selector[tid], env))
+                if rev is None:
                     print("end of input: stopping; launched tasks are left running")
                     stopped = True
                     break
+                ok = bool(rev)
+                if ok:
+                    evidence["review"] = rev
+            if args.apply:  # durable evidence: the next run compares branches against it
+                if ok and evidence.get("commit"):
+                    record[tid] = evidence
+                else:
+                    record.pop(tid, None)
+                _write_budget_json(_verified_file(home, env, scope), record)
             print(f"{tid}: {sched.finish(tid, ok, retry=tid not in unsure)}")
             # `failed` stops the task blocking others, but an unknown launch may still be
             # running: its worktree stays locked and its slot counted for the rest of the run

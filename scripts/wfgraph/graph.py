@@ -32,6 +32,10 @@ INITIAL_STATUSES = tuple(x for x in STATUSES if x != "running")  # running is ru
 EFFORTS = ("low", "medium", "high")
 # Executables a validation command may start. Matched on argv[0] exactly (no path, no shell).
 ALLOWED_COMMANDS = ("python3", "pytest", "make", "npm", "ruff", "mypy", "cargo", "go", "node")
+# Flags that make an interpreter run code written in the graph itself. A validation command may
+# only run code that is in the repository (a script, a test runner), never code from the plan.
+INLINE_CODE_FLAGS = {"python3": re.compile(r"-[A-Za-z]*[cm]|--command"),
+                     "node": re.compile(r"-[A-Za-z]*[ep]|--eval|--print|--input-type.*")}
 DEFAULT_MAX_LAUNCHES = 10
 MAX_PATH_CHARS, MAX_PATH_PARTS = 1024, 64  # bounds the ancestor keys ownership builds
 MAX_DEPTH = 32  # the schema nests about 4 levels; deeper input is refused before it is walked
@@ -150,6 +154,8 @@ def _check_task(t: dict, where: str, errors: list[str]) -> None:
             errors.append(f"{where}: {key} {t[key]!r} is not one of {', '.join(allowed)}"
                           if key != "role" else f"{where}: unknown role {t[key]!r} "
                           f"(one of {', '.join(allowed)})")
+    if t.get("role") == "auditor" and not t.get("outputs"):
+        errors.append(f"{where}: an auditor needs outputs: its first output is the findings file")
     if "risk" in t and t["risk"] not in RISKS:
         errors.append(f"{where}: risk {t['risk']!r} is not one of {', '.join(RISKS)}")
     if "provider" in t and t["provider"] not in PROVIDERS:
@@ -188,6 +194,10 @@ def _check_task(t: dict, where: str, errors: list[str]) -> None:
                                   f"(no shell strings)")
                 elif not all(_clean(a) for a in argv):
                     errors.append(f"{where}: validation[{i}] has control characters")
+                elif argv[0] in INLINE_CODE_FLAGS and any(
+                        INLINE_CODE_FLAGS[argv[0]].fullmatch(a) for a in argv[1:]):
+                    errors.append(f"{where}: validation[{i}] runs inline code; use a script file "
+                                  "in the repository")
                 elif argv[0] not in ALLOWED_COMMANDS:
                     errors.append(f"{where}: validation command {argv[0]!r} is outside the "
                                   f"allowlist ({', '.join(ALLOWED_COMMANDS)})")

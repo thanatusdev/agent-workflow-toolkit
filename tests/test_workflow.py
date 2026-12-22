@@ -2817,21 +2817,27 @@ class ProviderAdapterTests(Base):
         return ["LAUNCH " + x for x in text.split("LAUNCH ")[1:]]
 
     # ---- #24: verification, review by risk and selective re-execution through `workflow run`
-    def git_repo(self):
-        d = self.tmp / "vrepo"
+    def git_repo(self, name="vrepo", files=None):
+        d = self.tmp / name
         d.mkdir()
+        for rel, text in (files or {}).items():
+            (d / rel).write_text(text)
         for argv in (["init", "-q"], ["config", "user.email", "t@t"], ["config", "user.name", "t"],
-                     ["commit", "-q", "--allow-empty", "-m", "x"]):
+                     ["add", "-A"], ["commit", "-q", "--allow-empty", "-m", "x"]):
             subprocess.run(["git", "-C", str(d), *argv], check=True)
-        head = subprocess.run(["git", "-C", str(d), "rev-parse", "HEAD"], check=True,
+        return d, self.head(d)
+
+    def head(self, d):
+        return subprocess.run(["git", "-C", str(d), "rev-parse", "HEAD"], check=True,
                               capture_output=True, text=True).stdout.strip()
-        return d, head
+
+    PASS, FAIL = "pass.py", "fail.py"
+    FILES = {"pass.py": "pass\n", "fail.py": "raise SystemExit(17)\n"}
 
     def test_run_fails_a_task_whose_validation_fails_and_blocks_its_dependents(self):
-        d, head = self.git_repo()
-        path = self.write(wf_data(
-            wf_task("a", provider="codex", validation=[["python3", "-c", "raise SystemExit(17)"]]),
-            wf_task("b", ["a"], provider="codex")))
+        d, head = self.git_repo(files=self.FILES)
+        path = self.write(wf_data(wf_task("a", provider="codex", validation=[["python3", "fail.py"]]),
+                                  wf_task("b", ["a"], provider="codex")))
         code, out = self.run_apply(path, "done\n", None, "--worktree", f"path:{d}")
         self.assertEqual(code, wf.CHANGES, out)
         self.assertIn("exit 17", out)
@@ -2839,13 +2845,12 @@ class ProviderAdapterTests(Base):
         self.assertIn("blocked (a dependency failed, never started): b", out)
 
     def test_run_passes_validation_and_a_matching_commit_and_fails_a_wrong_one(self):
-        d, head = self.git_repo()
-        t = lambda: wf_task("a", provider="codex", files=["x.py"],
-                            validation=[["python3", "-c", "pass"]])
+        d, head = self.git_repo(files=self.FILES)
+        t = lambda: wf_task("a", provider="codex", files=["x.py"], validation=[["python3", "pass.py"]])
         code, out = self.run_apply(self.write(wf_data(t())), f"done {head[:10]}\n", None,
                                    "--worktree", f"path:{d}")
         self.assertEqual(code, 0, out)
-        self.assertIn("check python3 -c pass: exit 0", out)
+        self.assertIn("check python3 pass.py: exit 0", out)
         code, out = self.run_apply(self.write(wf_data(t())), "done 1234567\n", None,
                                    "--worktree", f"path:{d}")
         self.assertEqual(code, wf.CHANGES, out)
@@ -2854,19 +2859,89 @@ class ProviderAdapterTests(Base):
                                    "--worktree", f"path:{d}")  # files owned: a commit is required
         self.assertIn("no commit reported", out)
 
-    def test_high_risk_task_needs_an_independent_review_to_complete(self):
+    def test_a_dirty_checkout_cannot_certify_a_commit(self):
+        d, head = self.git_repo(files=self.FILES)
+        (d / "fail.py").write_text("pass\n")  # local edit makes the committed failure pass
+        path = self.write(wf_data(wf_task("a", provider="codex", validation=[["python3", "fail.py"]])))
+        code, out = self.run_apply(path, f"done {head[:10]}\n", None, "--worktree", f"path:{d}")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("uncommitted changes", out)
+        self.assertNotIn("check python3", out)
+
+    def test_inline_interpreter_code_in_validation_is_refused_by_the_schema(self):
+        for argv in (["python3", "-c", "pass"], ["python3", "-Ic", "pass"], ["node", "-e", "1"]):
+            self.assertTrue(wf.wfgraph.validate(wf_data(wf_task("a", validation=[argv]))), argv)
+        self.assertEqual(wf.wfgraph.validate(wf_data(wf_task("a", validation=[["python3", "t.py"]]))), [])
+
+    def test_high_risk_task_needs_recorded_independent_review_evidence(self):
         path = self.write(wf_data(wf_task("a", provider="codex", risk="high"),
                                   wf_task("b", ["a"], provider="codex")))
         code, out = self.run_apply(path, "done\nrejected\n")
         self.assertEqual(code, wf.CHANGES, out)
         self.assertIn("a is high risk", out)
+        self.assertIn("--worktree", out)
         self.assertIn("a: failed", out)
-        code, out = self.run_apply(path, "done\napproved\ndone\n")
-        self.assertEqual(code, 0, out)
+        d, head = self.git_repo("rrepo", self.FILES)
+        code, out = self.run_apply(path, f"done\napproved\napproved codex {head[:9]}\n"
+                                         f"approved claude {head[:9]}\ndone\n", None,
+                                   "--worktree", f"path:{d}")
+        self.assertEqual(code, 0, out)  # a bare 'approved' and the task's own agent are refused
+        self.assertIn("other than codex", out)
         low = self.write(wf_data(wf_task("a", provider="codex", risk="low")))
         code, out = self.run_apply(low, "done\n")
-        self.assertEqual(code, 0, out)
         self.assertNotIn("high risk", out)
+
+    def test_review_must_name_the_branch_head(self):
+        d, head = self.git_repo(files=self.FILES)
+        path = self.write(wf_data(wf_task("a", provider="codex", risk="high", files=["x"])))
+        code, out = self.run_apply(path, f"done {head[:9]}\napproved claude 1234567\n"
+                                         f"approved claude {head[:9]}\n", None, "--worktree", f"path:{d}")
+        self.assertEqual(code, 0, out)
+        self.assertIn("must be the branch head", out)
+
+    def test_an_auditor_needs_a_findings_file_and_blocking_findings_fail_it(self):
+        finding = {"file": "a.py", "line": 3, "severity": "P1", "evidence": "trace",
+                   "failure_scenario": "crashes on empty input"}
+        mk = lambda name, doc, verdicts=None: self.git_repo(name, {
+            "f.json": json.dumps(doc), **({"v.json": json.dumps(verdicts)} if verdicts else {})})
+        t = lambda outs: self.write(wf_data(wf_task("a", provider="codex", role="auditor", outputs=outs),
+                                            wf_task("b", ["a"], provider="codex")))
+        d, h = mk("r1", {"nothing": []})
+        code, out = self.run_apply(t(["f.json"]), f"done {h[:9]}\n", None, "--worktree", f"path:{d}")
+        self.assertIn("audit report unusable", out)
+        self.assertEqual(code, wf.CHANGES, out)
+        d, h = mk("r2", {"findings": [finding]})
+        code, out = self.run_apply(t(["f.json"]), f"done {h[:9]}\n", None, "--worktree", f"path:{d}")
+        self.assertIn("P1 finding", out)
+        self.assertEqual(code, wf.CHANGES, out)
+        fid = wf.wfgraph.verify.merge_findings({"auditor": [finding]})[0]["id"]
+        d, h = mk("r3", {"findings": [finding]}, {fid: {"claude": "refuted"}})
+        code, out = self.run_apply(t(["f.json", "v.json"]), f"done {h[:9]}\ndone\n", None,
+                                   "--worktree", f"path:{d}")
+        self.assertEqual(code, 0, out)
+        d, h = mk("r4", {"findings": []})
+        code, out = self.run_apply(t(["f.json"]), f"done {h[:9]}\ndone\n", None, "--worktree", f"path:{d}")
+        self.assertEqual(code, 0, out)
+
+    def test_a_moved_upstream_branch_reruns_only_its_dependents_without_a_flag(self):
+        d, head = self.git_repo(files=self.FILES)
+        path = self.write(wf_data(wf_task("a", provider="codex", files=["x"]),
+                                  wf_task("b", ["a"], provider="codex"),
+                                  wf_task("x", provider="codex")))
+        wt = ("--worktree", f"path:{d}", "--concurrency", "1")
+        code, out = self.run_apply(path, f"done {head[:9]}\ndone\ndone\n", None, *wt)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.launches()), 3)
+        done = json.loads(Path(path).read_text())
+        for t in done["tasks"]:
+            t["status"] = "done"
+        Path(path).write_text(json.dumps(done))
+        code, out = self.run_apply(path, "", None, *wt)
+        self.assertEqual(len(self.launches()), 3)  # nothing moved, nothing re-runs
+        subprocess.run(["git", "-C", str(d), "commit", "-q", "--allow-empty", "-m", "y"], check=True)
+        code, out = self.run_apply(path, "done\n", None, *wt)
+        self.assertIn("branch moved since verification", out)
+        self.assertIn("re-running dependents of a: b", out)
 
     def test_changed_reruns_only_the_dependents_of_the_changed_task(self):
         path = self.write(wf_data(

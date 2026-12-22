@@ -8,7 +8,9 @@ everything else is pure, and `complete` takes the runner as an argument so tests
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import signal
 import subprocess
 import threading
 
@@ -29,14 +31,17 @@ def run_command(argv: list[str], cwd=None, timeout: int = TIMEOUT) -> dict:
         raise ValueError(f"command {argv[:1]} is outside the allowlist")
     try:
         proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                shell=False)
+                                shell=False, start_new_session=True)  # own group: kill it all
     except OSError as exc:
         return {"argv": list(argv), "exit_code": None, "output": f"could not start: {exc}"}
     timed_out = threading.Event()
 
     def kill():
         timed_out.set()
-        proc.kill()
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)  # children holding the pipe die too
+        except (OSError, AttributeError):
+            proc.kill()
     timer = threading.Timer(timeout, kill)
     timer.start()
     tail = b""
@@ -96,7 +101,8 @@ def review_required(task: dict) -> bool:
 def _key(f: dict) -> str:
     desc = re.sub(r"\blines?\s*\d+", " ", str(f.get("failure_scenario", "")).lower())
     words = re.sub(r"[\W_]+", " ", desc).strip()  # unicode-aware: other scripts keep their words
-    raw = "\x00".join((str(f.get("file", "")).replace("\\", "/").lstrip("./"), words))
+    path = re.sub(r"^(?:\./)+", "", str(f.get("file", "")).replace("\\", "/"))
+    raw = "\x00".join((path, words))
     return hashlib.sha256(raw.encode()).hexdigest()[:12]
 
 

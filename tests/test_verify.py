@@ -94,6 +94,27 @@ class ReviewRound1Tests(unittest.TestCase):
         self.assertIn("timed out", r["output"])
 
 
+class ReviewRound2Tests(unittest.TestCase):
+    def test_dedupe_keeps_dotted_and_plain_paths_apart(self):
+        m = verify.merge_findings({"r1": [finding(file=".github/config.yml")],
+                                   "r2": [finding(file="github/config.yml")]})
+        self.assertEqual(len(m), 2)
+        self.assertEqual(len(verify.merge_findings({"r1": [finding(file="./a.py")],
+                                                     "r2": [finding(file="a.py")]})), 1)
+
+    def test_a_child_holding_the_pipe_cannot_outlive_the_timeout(self):
+        import time
+        code = "import subprocess,sys;subprocess.Popen([sys.executable,'-c','import time;time.sleep(5)']);" \
+               "import time;time.sleep(5)"
+        t = time.time()
+        r = verify.run_command(["python3", "-c", code], timeout=1)
+        self.assertLess(time.time() - t, 3)
+        self.assertIsNone(r["exit_code"])
+
+    def test_an_auditor_without_outputs_is_refused(self):
+        self.assertTrue(wfgraph.validate(data(task("a", role="auditor"))))
+
+
 class FindingTests(unittest.TestCase):
     def test_equivalent_findings_merge_with_highest_severity(self):
         m = verify.merge_findings({"r1": [finding(sev="P2", line=3)],
@@ -151,7 +172,7 @@ class ReExecutionTests(unittest.TestCase):
         self.assertFalse(verify.review_required(task("a")))
         self.assertFalse(verify.review_required(task("a", risk="low")))
         self.assertTrue(verify.review_required(task("a", risk="high")))
-        self.assertEqual(wfgraph.validate(data(task("a", risk="high", role="auditor"))), [])
+        self.assertEqual(wfgraph.validate(data(task("a", risk="high", role="auditor", outputs=["f.json"]))), [])
         self.assertTrue(wfgraph.validate(data(task("a", risk="huge"))))
 
 
