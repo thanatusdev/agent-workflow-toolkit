@@ -3603,6 +3603,30 @@ def _stamp_git(top: str, *argv: str, conf: tuple = ()) -> bytes:
     return r.stdout
 
 
+def _hash_path(h, top: str, label: bytes, rel: bytes, seen: int) -> int:
+    """Add a file's (or symlink's) path and bytes to a fingerprint; returns the running total
+    of bytes read, refusing past FINGERPRINT_CAP."""
+    h.update(b"\0" + label + b"\0" + rel + b"\0")
+    p = os.path.join(os.fsencode(top), rel)
+    try:
+        st = os.lstat(p)
+        if stat.S_ISLNK(st.st_mode):
+            h.update(os.readlink(p))
+        elif stat.S_ISREG(st.st_mode):
+            seen += st.st_size
+            if seen > FINGERPRINT_CAP:
+                raise Refused(f"cannot read the worktree state of {_visible(top)} (too much "
+                              "uncommitted content to fingerprint); nothing was recorded or "
+                              "launched.")
+            with open(p, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+    except OSError as exc:
+        raise Refused(f"cannot read the worktree state of {_visible(top)} "
+                      f"({exc.strerror}); nothing was recorded or launched.") from None
+    return seen
+
+
 def _worktree_stamp(top: str, exclude: str | None = None) -> dict:
     """Branch, HEAD and an uncommitted-changes fingerprint, from read-only git calls (no index
     lock). `exclude` is a path (relative to top) left out, so writing the handoff file does not
@@ -3616,12 +3640,22 @@ def _worktree_stamp(top: str, exclude: str | None = None) -> dict:
                       "nothing was recorded or launched.")
     status = _stamp_git(top, "status", "--porcelain=v1", "-z", "--untracked-files=all",
                         "--ignore-submodules=dirty", *spec, conf=conf)
-    if not status:
+    # tracked files status does not show: assume-unchanged (lower-case tag) and skip-worktree
+    # (S); only those on disk count, so a sparse checkout's absent files are no state
+    hidden = [e[2:] for e in _stamp_git(top, "ls-files", "-v", "-z").split(b"\0")
+              if len(e) > 2 and (e[:1] == b"S" or e[:1].islower())
+              and (not exclude or e[2:] != os.fsencode(exclude))]
+    root_b = os.fsencode(top)
+    hidden = [rel for rel in hidden if os.path.lexists(os.path.join(root_b, rel))]
+    if not status and not hidden:
         return {"branch": branch, "head": head, "dirty": False, "fingerprint": None}
     h = hashlib.sha256(status)
     h.update(b"\0diff\0")
     h.update(_stamp_git(top, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color",
                         "--ignore-submodules=dirty", "HEAD", *spec, conf=conf))
+    h.update(b"\0index\0")  # the index on its own: staged bytes can change under a same worktree
+    h.update(_stamp_git(top, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv",
+                        "--no-color", "--ignore-submodules=dirty", "HEAD", *spec, conf=conf))
     seen, entries = 0, status.split(b"\0")
     i = 0
     while i < len(entries):
@@ -3633,25 +3667,9 @@ def _worktree_stamp(top: str, exclude: str | None = None) -> dict:
             i += 1  # the rename's original path
         if e[:2] != b"??":
             continue
-        rel = e[3:]
-        h.update(b"\0untracked\0" + rel + b"\0")
-        p = os.path.join(top.encode("utf-8", "surrogateescape"), rel)
-        try:
-            st = os.lstat(p)
-            if stat.S_ISLNK(st.st_mode):
-                h.update(os.readlink(p))
-            elif stat.S_ISREG(st.st_mode):
-                seen += st.st_size
-                if seen > FINGERPRINT_CAP:
-                    raise Refused(f"cannot read the worktree state of {_visible(top)} (too much "
-                                  "untracked content to fingerprint); nothing was recorded or "
-                                  "launched.")
-                with open(p, "rb") as fh:
-                    for chunk in iter(lambda: fh.read(1 << 20), b""):
-                        h.update(chunk)
-        except OSError as exc:
-            raise Refused(f"cannot read the worktree state of {_visible(top)} "
-                          f"({exc.strerror}); nothing was recorded or launched.") from None
+        seen = _hash_path(h, top, b"untracked", e[3:], seen)
+    for rel in hidden:
+        seen = _hash_path(h, top, b"hidden", rel, seen)
     return {"branch": branch, "head": head, "dirty": True, "fingerprint": h.hexdigest()[:16]}
 
 

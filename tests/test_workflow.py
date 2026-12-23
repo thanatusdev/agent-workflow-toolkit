@@ -1860,7 +1860,8 @@ class OrcaShortcutTests(Base):
         self.assertEqual(self.cli("switch", "t3", "claude")[0], wf.OK)
         args = self.orca_args()
         self.assertEqual(args[:2], ["agent", "launch"])
-        self.assertEqual(args[args.index("--worktree") + 1], "name:t3")
+        # a takeover launches into the checkout it checked (#59 review 1.5), not the name
+        self.assertEqual(args[args.index("--worktree") + 1], f"path:{os.path.realpath(self.root)}")
         self.assertTrue(args[args.index("--prompt") + 1].startswith("Custom takeover t3."))
         # The repo doc has no reviewer prompt, so the toolkit's is used.
         self.assertEqual(self.cli("review", "t3", "codex", "--worktree", "branch:task/t3")[0],
@@ -2105,7 +2106,7 @@ class OrcaShortcutTests(Base):
         self.handed_off("42")
         self.assertEqual(self.cli("switch", "#42", "claude")[0], wf.OK)
         args = self.orca_args()
-        self.assertEqual(args[args.index("--worktree") + 1], "name:issue-42")
+        self.assertEqual(args[args.index("--worktree") + 1], f"path:{os.path.realpath(self.root)}")
         self.assertIn("Take over task #42.", args[args.index("--prompt") + 1])
         self.assertEqual(self.cli("review", "42", "codex")[0], wf.OK)
         prompt = self.orca_args()[-1]

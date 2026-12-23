@@ -427,5 +427,79 @@ class StaleHandoffTests(Race, tf.FenceBase):
         self.assertEqual(self.launches(), self.before + 1)
 
 
+class IndexAndHiddenStateTests(tf.FenceBase):
+    """Finding 8: the stamp covers the index on its own, and tracked files that git status
+    hides (assume-unchanged, skip-worktree) when they exist on disk."""
+
+    def setUp(self):
+        super().setUp()
+        self.f = self.root / "f.txt"
+        self.f.write_text("base\n")
+        tw.git(self.root, "add", "f.txt")
+        self.commit("f")
+
+    def put_text(self, text):
+        self.f.write_text(text)
+
+    def stage(self, text):
+        self.put_text(text)
+        tw.git(self.root, "add", "f.txt")
+
+    def release(self, task="t1"):
+        h = self.root / "docs/agent/tasks" / task / "HANDOFF.md"
+        h.parent.mkdir(parents=True, exist_ok=True)
+        h.write_text(f"branch main\nHEAD {wf.git(self.root, 'rev-parse', 'HEAD')[:9]}\ndirty\n")
+        self.ok("release", task, "--worktree", f"path:{self.root}", "--handoff", str(h),
+                "--apply")
+
+    def switch(self):
+        return self.cli("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+
+    def test_a_different_staged_version_with_the_same_worktree_file_refuses(self):
+        self.stage("A\n")
+        self.put_text("W\n")
+        self.release()
+        self.stage("B\n")
+        self.put_text("W\n")  # status is still MM and the diff against HEAD is unchanged
+        code, out = self.switch()
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("uncommitted changes differ", out)
+        self.assertEqual(self.launches(), 0)
+
+    def test_an_unchanged_mixed_state_still_switches(self):
+        self.stage("A\n")
+        self.put_text("W\n")
+        self.release()
+        self.assertEqual(self.switch()[0], wf.OK)
+
+    def hidden(self, flag):
+        tw.git(self.root, "update-index", flag, "f.txt")
+
+    def test_an_edit_to_an_assume_unchanged_file_refuses(self):
+        self.hidden("--assume-unchanged")
+        self.put_text("edit one\n")
+        self.release()
+        self.put_text("edit two\n")
+        code, out = self.switch()
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("uncommitted changes differ", out)
+
+    def test_an_edit_to_a_skip_worktree_file_refuses(self):
+        self.hidden("--skip-worktree")
+        self.put_text("edit one\n")
+        self.release()
+        self.put_text("edit two\n")
+        code, out = self.switch()
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("uncommitted changes differ", out)
+
+    def test_a_sparse_file_absent_from_disk_does_not_block(self):
+        self.hidden("--skip-worktree")
+        self.f.unlink()
+        self.assertFalse(wf._worktree_stamp(str(self.root))["dirty"])
+        self.release()
+        self.assertEqual(self.switch()[0], wf.OK)
+
+
 if __name__ == "__main__":
     unittest.main()
