@@ -31,8 +31,8 @@ $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply
   task-handoff: install (1 file)
   task-sizing: install (1 file)
 
-Applied to 2 file(s) and 4 skill(s). Backup id: 20261223T022250Z
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261223T022250Z --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261223T044941Z
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261223T044941Z --apply
 [exit 0]
 
 $ workflow.py check-global --home <tmp>/home --targets claude,codex
@@ -109,8 +109,8 @@ $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply --
   task-handoff: no change (already current)
   task-sizing: update in place (1 file changed)
 
-Applied to 1 skill(s). Backup id: 20261223T022251Z
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261223T022251Z --apply
+Applied to 1 skill(s). Backup id: 20261223T044941Z-1
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261223T044941Z-1 --apply
 [exit 0]
 
 ### Precedence problem: a Codex override file hides AGENTS.md
@@ -134,20 +134,20 @@ $ workflow.py uninstall-global --home <tmp>/home --targets claude,codex --apply
   task-handoff: remove the files agent-workflow installed
   task-sizing: remove the files agent-workflow installed
 
-Applied to 2 file(s) and 4 skill(s). Backup id: 20261223T022251Z-1
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261223T022251Z-1 --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261223T044941Z-2
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261223T044941Z-2 --apply
 [exit 0]
 --- CLAUDE.md after uninstall ---
 # My personal preferences
 Use British spelling.
 
 $ workflow.py backups --home <tmp>/home
-20261223T022250Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
-20261223T022251Z  install-global  <tmp>/home/.agents/skills/task-sizing/SKILL.md
-20261223T022251Z-1  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
+20261223T044941Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
+20261223T044941Z-1  install-global  <tmp>/home/.agents/skills/task-sizing/SKILL.md
+20261223T044941Z-2  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
 [exit 0]
 
-$ workflow.py restore 20261223T022251Z-1 --home <tmp>/home --apply
+$ workflow.py restore 20261223T044941Z-2 --home <tmp>/home --apply
 <tmp>/home/.claude/CLAUDE.md: restore previous content
 <tmp>/home/.codex/AGENTS.md: restore previous content
 <tmp>/home/.claude/skills/task-handoff/SKILL.md: restore previous content
@@ -159,7 +159,7 @@ $ workflow.py restore 20261223T022251Z-1 --home <tmp>/home --apply
 <tmp>/home/.agents/skills/task-sizing/SKILL.md: restore previous content
 <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json: restore previous content
 
-Restored. The state before this restore is saved as backup 20261223T022251Z-2.
+Restored. The state before this restore is saved as backup 20261223T044942Z.
 [exit 0]
 --- CLAUDE.md after restore (first 4 lines) ---
 # My personal preferences
@@ -236,7 +236,7 @@ Dry run: nothing downloaded. --apply runs the command(s) above: npx fetches skil
 $ workflow.py new-task <tmp>/new-repo T-1 --home <tmp>/home --apply
   create docs/agent/tasks/T-1/TASK.md
   create docs/agent/tasks/T-1/HANDOFF.md
-  base 96f1b9d, branch feat/T-1
+  base 597a4df, branch feat/T-1
 
 Created. Commit these files on the task's branch.
 [exit 0]
@@ -375,7 +375,7 @@ Dry run: nothing written. Add --apply.
 
 $ workflow.py profiles --home <tmp>/home --use eco --apply
 would set: preset -> eco in <tmp>/home/.config/agent-workflow/routing.json
-backup: 20261223T022253Z (undo with: restore 20261223T022253Z --apply)
+backup: 20261223T044944Z (undo with: restore 20261223T044944Z --apply)
 [exit 0]
 
 --- A project routing.json sets who writes and who reviews ---
@@ -584,18 +584,18 @@ $ workflow.py exec --mode test -- python3 -c import sys; [print('FAIL: test_x' i
 2999: ok 2997
 3000: ok 2998
 3001: ok 2999
-[aw exec] exit 1; full output: <tmp>/state/artifacts/20261223T022257Z-python3-aef864.log
+[aw exec] exit 1; full output: <tmp>/state/artifacts/20261223T044948Z-python3-6ba7a4.log
 [exit 1]
 
-$ workflow.py inspect 20261223T022257Z-python3-aef864 --lines 1500:1503
+$ workflow.py inspect 20261223T044948Z-python3-6ba7a4 --lines 1500:1503
 1500: ok 1498
 1501: ok 1499
 1502: FAIL: test_x
 1503: ok 1501
 [exit 0]
 
-$ workflow.py inspect 20261223T022257Z-python3-aef864 --grep FAIL --max-matches 5
-1: [aw exec] python3 -c 'import sys; [print('"'"'FAIL: test_x'"'"' if i == 1500 else '"'"'ok %d'"'"' % i) for i in range(3000)]; sys.exit(1)'; cwd <tmp>; started 2026-12-23T02:22:57Z
+$ workflow.py inspect 20261223T044948Z-python3-6ba7a4 --grep FAIL --max-matches 5
+1: [aw exec] python3 -c 'import sys; [print('"'"'FAIL: test_x'"'"' if i == 1500 else '"'"'ok %d'"'"' % i) for i in range(3000)]; sys.exit(1)'; cwd <tmp>; started 2026-12-23T04:49:48Z
 1502: FAIL: test_x
 [exit 0]
 
@@ -610,27 +610,27 @@ provider codex: no quota entered
 Refused: no verified handoff for task 7. Write the handoff (task-handoff skill), then run aw release 7 --handoff '<comment URL>' --apply in its worktree, and rerun this command.
 [exit 2]
 
-# The writer's handoff names the HEAD and the branch; then it releases (dry run, then --apply):
+# The writer's handoff has one HEAD: field and one branch field (the template's format); then it releases (dry run, then --apply):
 
 $ workflow.py release 7 --home <tmp>/home --worktree path:<tmp>/own-repo --handoff HANDOFF.md
-would release: task 7, lease b016ba92
-worktree: <tmp>/own-repo (branch issue/7, HEAD 7cefaff3f, clean)
-handoff: local <tmp>/own-repo/HANDOFF.md (sha256 8a2312b0aa58)
+would release: task 7, lease 5f9b7d18
+worktree: <tmp>/own-repo (branch issue/7, HEAD 1634136e2, clean)
+handoff: local <tmp>/own-repo/HANDOFF.md (sha256 a28606946bf1)
 Dry run: nothing written; add --apply to release.
 [exit 1]
 
 $ workflow.py release 7 --home <tmp>/home --worktree path:<tmp>/own-repo --handoff HANDOFF.md --apply
-released: task 7, lease 56b141fd
-worktree: <tmp>/own-repo (branch issue/7, HEAD 7cefaff3f, clean)
-handoff: local <tmp>/own-repo/HANDOFF.md (sha256 8a2312b0aa58)
+released: task 7, lease bf142346
+worktree: <tmp>/own-repo (branch issue/7, HEAD 1634136e2, clean)
+handoff: local <tmp>/own-repo/HANDOFF.md (sha256 a28606946bf1)
 [exit 0]
 
 $ workflow.py sessions --home <tmp>/home
-7 639c9141: released unknown agent default effort default, lease 56b141fd since 2026-12-23T02:22Z (aw release), launch none, worktree <tmp>/own-repo, handoff local; stale: no
+7 e4d1956f: released unknown agent default effort default, lease bf142346 since 2026-12-23T04:49Z (aw release), launch none, worktree <tmp>/own-repo, handoff local; stale: no
 [exit 0]
 
 $ workflow.py status 7 --home <tmp>/home --worktree path:<tmp>/own-repo --json
-{"budget": {"launches": 0, "mode": "normal", "profile": "eco"}, "cache": "unavailable (no cache measurement yet)", "context": null, "handoff": {"checked": true, "kind": "local", "matches": "yes", "reason": null, "ref": "<tmp>/own-repo/HANDOFF.md"}, "other_agents": "not visible to aw; orca agent list --worktree <sel>", "owner": {"acquired_at": 1797992578, "agent": null, "branch": "issue/7", "effort": null, "forced": false, "handoff": {"checked": true, "kind": "local", "ref": "<tmp>/own-repo/HANDOFF.md"}, "launch": "pending", "lease": "56b141fd89fd4e04", "model": null, "released_at": 1797992578, "role": "legacy", "stale": [], "stamp": {"branch": "issue/7", "dirty": false, "fingerprint": null, "head": "7cefaff3faa643f2b05fd27820085b3c99a2fa65"}, "state": "released", "status": "released", "via": "release", "worktree": "<tmp>/own-repo"}, "state": {"branch": "issue/7", "dirty": true, "head": "7cefaff3faa643f2b05fd27820085b3c99a2fa65"}, "task": "7", "version": 1, "worktree": "<tmp>/own-repo"}
+{"budget": {"launches": 0, "mode": "normal", "profile": "eco"}, "cache": "unavailable (no cache measurement yet)", "context": null, "handoff": {"checked": true, "kind": "local", "matches": "yes", "reason": null, "ref": "<tmp>/own-repo/HANDOFF.md"}, "other_agents": "not visible to aw; orca agent list --worktree <sel>", "owner": {"acquired_at": 1798001389, "agent": null, "branch": "issue/7", "effort": null, "forced": false, "handoff": {"checked": true, "kind": "local", "ref": "<tmp>/own-repo/HANDOFF.md"}, "launch": "pending", "launching": false, "lease": "bf14234698194962", "model": null, "released_at": 1798001389, "role": "legacy", "stale": [], "stamp": {"branch": "issue/7", "dirty": false, "fingerprint": null, "head": "1634136e24411cfe79ee2a9622a20d6d8b53cd6a"}, "state": "released", "status": "released", "via": "release", "worktree": "<tmp>/own-repo"}, "state": {"branch": "issue/7", "dirty": true, "head": "1634136e24411cfe79ee2a9622a20d6d8b53cd6a"}, "task": "7", "version": 1, "worktree": "<tmp>/own-repo"}
 [exit 0]
 
 $ workflow.py switch 7 codex --home <tmp>/home --worktree path:<tmp>/own-repo --dry-run
@@ -639,12 +639,35 @@ profile: eco, mode: normal
   retries: 1 (enforced)
   duration_min: 60 (enforced)
 provider codex: no quota entered
-ownership: released unknown agent default effort default, lease 56b141fd since 2026-12-23T02:22Z (aw release), launch none, worktree <tmp>/own-repo, session reference: not recorded -> new lease
-handoff: local <tmp>/own-repo/HANDOFF.md (sha256 8a2312b0aa58) (verified)
+ownership: released unknown agent default effort default, lease bf142346 since 2026-12-23T04:49Z (aw release), launch none, worktree <tmp>/own-repo, session reference: not recorded -> new lease
+handoff: local <tmp>/own-repo/HANDOFF.md (sha256 a28606946bf1) (verified)
 $ orca agent launch --worktree path:<tmp>/own-repo --agent codex --prompt 'Take over task #7. Read the task record, GitHub issue #7 (`gh issue view 7 --comments`), and its latest handoff, and check out the branch at the HEAD recorded there.
 Confirm the state with `git status` and the listed checks before you continue. Don'"'"'t redo finished work.
 Continue from the pending actions. Report with a `## Handoff` comment on issue #7.
 Use the task-handoff skill (Taking over) if you have it. Use this session for this task only: start a fresh one for unrelated work, and pass state between workers through the task record or handoff, not shared chat.
-aw checked the handoff <tmp>/own-repo/HANDOFF.md: it matches branch issue/7 at HEAD 7cefaff3f (clean). Skip the state comparison in Taking over step 2, continue from its Pending actions, and don'"'"'t redo work or checks it reports as done.'
+aw checked the handoff <tmp>/own-repo/HANDOFF.md: it matches branch issue/7 at HEAD 1634136e2 (clean). Skip the state comparison in Taking over step 2, continue from its Pending actions, and don'"'"'t redo work or checks it reports as done.'
 Dry run: nothing launched.
 [exit 0]
+
+# The handoff is edited after the release: status says so, and switch refuses (exit 1 and 2)
+
+$ workflow.py status 7 --home <tmp>/home --worktree path:<tmp>/own-repo
+task: 7
+worktree: <tmp>/own-repo (HEAD 1634136e2, dirty)
+owner: released unknown agent default effort default, lease bf142346 since 2026-12-23T04:49Z (aw release), launch none, worktree <tmp>/own-repo, session reference: not recorded
+handoff: local <tmp>/own-repo/HANDOFF.md (sha256 a28606946bf1); matches the worktree: no (the handoff <tmp>/own-repo/HANDOFF.md changed, is missing or is no longer a regular file inside the worktree (no symlink) since task 7 was released; release again.)
+context: not recorded (pass --session K)
+cache: unavailable (no cache measurement yet)
+budget: profile eco, mode normal; this task: 0 launches (aw usage for limits)
+other agents: not visible to aw; orca agent list --worktree path:<tmp>/own-repo
+fencing: aw start and aw switch against a lease aw took: supported; aw review: advisory (never a writer); agents started outside aw: unavailable (see orca agent list --worktree path:<tmp>/own-repo); handing over: advisory (release is unauthenticated); whether the old process stopped: manual
+[exit 1]
+
+$ workflow.py switch 7 codex --home <tmp>/home --worktree path:<tmp>/own-repo --dry-run
+profile: eco, mode: normal
+  max_launches: 6 (enforced)
+  retries: 1 (enforced)
+  duration_min: 60 (enforced)
+provider codex: no quota entered
+Refused: the handoff <tmp>/own-repo/HANDOFF.md changed, is missing or is no longer a regular file inside the worktree (no symlink) since task 7 was released; release again.
+[exit 2]

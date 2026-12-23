@@ -116,10 +116,14 @@ mkdir -p "$O" && git -C "$O" init -q -b issue/7
 printf 'demo\n' > "$O/app.txt"
 (cd "$O" && $GIT add -A && $GIT commit -qm init)
 (cd "$O" && run switch 7 codex --worktree "path:$O" --dry-run)
-echo; echo "# The writer's handoff names the HEAD and the branch; then it releases (dry run, then --apply):"
-printf '# Handoff\nBranch issue/7, HEAD %s. Clean tree.\n' "$(git -C "$O" rev-parse HEAD)" > "$O/HANDOFF.md"
+echo; echo "# The writer's handoff has one HEAD: field and one branch field (the template's format); then it releases (dry run, then --apply):"
+printf '# Handoff\n- Worktree / branch: %s / issue/7\n- HEAD: %s\n' "$O" "$(git -C "$O" rev-parse HEAD)" > "$O/HANDOFF.md"
 (cd "$O" && run release 7 --home "$H" --worktree "path:$O" --handoff HANDOFF.md)
 (cd "$O" && run release 7 --home "$H" --worktree "path:$O" --handoff HANDOFF.md --apply)
 (cd "$O" && run sessions --home "$H")
 (cd "$O" && run status 7 --home "$H" --worktree "path:$O" --json)
+(cd "$O" && run switch 7 codex --home "$H" --worktree "path:$O" --dry-run)
+echo; echo "# The handoff is edited after the release: status says so, and switch refuses (exit 1 and 2)"
+printf 'edited after the release\n' >> "$O/HANDOFF.md"
+(cd "$O" && run status 7 --home "$H" --worktree "path:$O")
 (cd "$O" && run switch 7 codex --home "$H" --worktree "path:$O" --dry-run)
