@@ -345,5 +345,47 @@ class PinnedTargetTests(tf.FenceBase):
         self.assertEqual(wf._worktree_identity(d)[0], os.path.realpath(d))
 
 
+class RecordIdentityTests(tf.FenceBase):
+    """Finding 6: GitHub issue 42 and the local task `issue-42` share one record name; a record
+    is only ever read, replaced or released as its own task's."""
+
+    def setUp(self):
+        super().setUp()
+        self.started_new("42")  # record of GitHub issue 42, in the worktree issue-42
+        self.wt = self.wts / "issue-42"
+
+    def test_the_two_forms_share_a_file_name(self):
+        self.assertEqual(self.path("42"), self.path("issue-42"))
+
+    def test_releasing_the_local_task_does_not_touch_the_issue_record(self):
+        before = self.path("42").read_bytes()
+        out = self.refused("release", "issue-42", "--worktree", f"path:{self.wt}", "--apply")
+        self.assertIn("belongs to task 42", out)
+        self.assertEqual(self.path("42").read_bytes(), before)
+        self.assertEqual(self.record("42")["current"]["status"], "active")
+
+    def test_starting_the_local_task_is_refused(self):
+        out = self.refused("start", "issue-42", "codex", "do", "it")
+        self.assertIn("belongs to task 42", out)
+        self.assertEqual(self.launches(), 1)
+
+    def test_switching_the_local_task_is_refused_and_launches_nothing(self):
+        self.handed_off_in(self.wt, "42")
+        out = self.refused("switch", "issue-42", "claude", "--worktree", f"path:{self.wt}")
+        self.assertIn("belongs to task 42", out)
+        self.assertEqual(self.launches(), 1)
+        self.assertEqual(self.record("42")["current"]["status"], "released")
+
+    def test_status_of_the_local_task_does_not_report_the_issue_lease(self):
+        code, out = self.cli("status", "issue-42", "--worktree", f"path:{self.wt}")
+        self.assertIn("does not belong", out)
+        self.assertNotIn("active", out)
+
+    def test_the_same_task_still_works(self):
+        self.handed_off_in(self.wt, "42")
+        self.ok("switch", "#42", "claude", "--worktree", f"path:{self.wt}")
+        self.assertEqual(self.launches(), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -3471,6 +3471,19 @@ def _read_owner(path: Path) -> dict | None:
         raise _owner_unreadable(path, str(exc)[:200]) from None
 
 
+def _read_task_owner(path: Path, task: str, repo: Path | None) -> dict | None:
+    """The record of this task, None when there is none. A record of another task or
+    repository under the same file name (42 and issue-42 map to one name) is refused: it is
+    not this task's lease and must not be read, replaced or released as if it were."""
+    doc = _read_owner(path)
+    if doc and (doc["task"] != task or (repo and doc["repo"] and doc["repo"] != str(repo))):
+        raise Refused(f"ownership record {_visible(path)} belongs to task "
+                      f"{_visible(doc['task'])}, not task {_visible(task)} (task IDs 42 and "
+                      "issue-42 share one record name). Use one form of the ID. Nothing was "
+                      "recorded or launched.")
+    return doc
+
+
 def _write_owner(path: Path, doc: dict) -> None:
     """Validate, then write: the tool never writes what its own reader rejects."""
     try:
@@ -3817,12 +3830,12 @@ def cmd_release(args, env: dict, home: Path) -> int:
             doc = wfowner.bind(doc, cur["lease"], top, key, stamp["branch"])
         return wfowner.release(doc, doc["current"]["lease"], stamp, handoff, now), handoff, stamp
 
-    doc = _read_owner(path)
+    doc = _read_task_owner(path, task, repo)
     new, handoff, stamp = build(doc)
     changed = doc is None or _release_changed(doc, new)
     if args.apply and changed:
         with _owner_lock(home, env):
-            again = _read_owner(path)
+            again = _read_task_owner(path, task, repo)
             if _owner_sig(again) != _owner_sig(doc):
                 raise Refused(f"task {_visible(task)}'s ownership changed while this command "
                               f"ran (now: {_lease_line(again['current']) if again else 'none'}); "
@@ -3996,7 +4009,7 @@ class _Fence:
         if not self.selector.isprintable() or len(self.selector) > 1024:
             raise Refused("the worktree selector must be printable text of at most 1024 "
                           "characters")
-        doc = _read_owner(self.path)
+        doc = _read_task_owner(self.path, self.task, self.repo)
         self.snap = _owner_sig(doc)
         if target is not None:
             self.top, self.key = _worktree_identity(target)
@@ -4093,7 +4106,7 @@ class _Fence:
     def wrap(self, budget_reserve):
         def reserve():
             with _owner_lock(self.home, self.env):
-                doc = _read_owner(self.path)
+                doc = _read_task_owner(self.path, self.task, self.repo)
                 if _owner_sig(doc) != self.snap:
                     raise Refused(f"task {_visible(self.task)}'s ownership changed while this "
                                   f"command ran (now: "
@@ -4366,9 +4379,9 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
         out["state"] = {"error": str(exc).split(" (", 1)[-1].split(");")[0]}
     reason = None
     try:
-        doc = _read_owner(_owner_file(home, env, scope))
+        doc = _read_task_owner(_owner_file(home, env, scope), task, repo)
     except Refused as exc:
-        doc, reason = None, getattr(exc, "reason", None) or "unreadable"
+        doc, reason = None, getattr(exc, "reason", None) or "does not belong to this task"
         code = CHANGES
     cur = doc["current"] if doc else None
     out["owner"] = ({"state": "unreadable", "reason": reason} if reason else
