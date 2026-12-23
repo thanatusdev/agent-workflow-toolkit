@@ -4093,9 +4093,9 @@ def _handoff_ref(arg: str | None, top: str, task: str, stamp_fn) -> tuple[dict |
         stamp["dirty"])
     if problems:
         raise Refused(f"{_visible(arg)} does not follow the handoff format: {'; '.join(problems)}. "
-                      'The HEAD line must read "HEAD: <sha of HEAD>" or "HEAD: <sha> dirty: '
-                      '<files>" (one HEAD field), and the branch line "Worktree / branch: <path> '
-                      '/ <branch>". Update the handoff, then rerun.')
+                      'Each field is one whole line, once: "HEAD: <sha of HEAD>" or "HEAD: <sha> '
+                      'dirty: <files not committed>", and "Worktree / branch: <path> / <branch>". '
+                      'Update the handoff, then rerun.')
     return ({"kind": "local", "ref": real, "sha256": hashlib.sha256(data).hexdigest(),
              "checked": True, "at": int(time.time())}, stamp)
 

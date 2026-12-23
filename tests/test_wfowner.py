@@ -227,29 +227,41 @@ class OwnerTests(unittest.TestCase):
                     self.assertTrue(wfowner.names_state(text, "main", [H1], True))
                     self.assertTrue(wfowner.names_state(text, "main", [H1], False))
 
-    def test_the_label_may_be_emphasised_and_may_follow_other_text(self):
+    def test_the_label_may_be_emphasised_and_a_list_item_but_must_start_the_line(self):
         for line in (f"HEAD: {H1[:9]}", f"**HEAD:** {H1[:9]}", f"**HEAD**: {H1[:9]}",
-                     f"`HEAD:` `{H1[:9]}`", f"_HEAD_: {H1[:9]}", f"- head: ({H1[:9]})",
-                     f"Base: {H2[:9]}  HEAD: {H1[:9]}", f"Base: {H2[:9]}  **HEAD:** **{H1[:9]}**"):
+                     f"`HEAD:` `{H1[:9]}`", f"_HEAD_: {H1[:9]}", f"- head: {H1[:9]}",
+                     f"* **HEAD:** **{H1[:9]}**", f"HEAD: {H1[:9]}  "):
             with self.subTest(line=line):
                 self.assertEqual(wfowner.names_state(f"branch: main\n{line}\n", "main", [H1],
                                                      False), [])
+        for line in (f"Base: {H2[:9]}  HEAD: {H1[:9]}", f"HEAD: {H1[:9]} HEAD: {H2[:9]}",
+                     f"HEAD: {H1[:9]} (clean)", f"HEAD: ({H1[:9]})", f"HEAD: {H1[:9]}, {H2[:9]}",
+                     f"**HEAD:** {H1[:9]}**", f"HEAD:{H1[:9]}", f"HEAD:"):
+            with self.subTest(line=line):
+                self.assertTrue(wfowner.names_state(f"branch: main\n{line}\n", "main", [H1],
+                                                    False))
 
     def test_exactly_one_head_field_and_one_branch_field(self):
-        two = f"branch: main\nHEAD: {H1[:9]}\nNote HEAD: {H1[:9]}\n"
+        two = f"branch: main\nHEAD: {H1[:9]}\n- **HEAD:** {H1[:9]}\n"
         self.assertEqual(wfowner.names_state(two, "main", [H1], False), ["2 HEAD fields"])
         two = f"branch: main\nWorktree / branch: wt / main\nHEAD: {H1[:9]}\n"
         self.assertEqual(wfowner.names_state(two, "main", [H1], False), ["2 branch fields"])
-        self.assertEqual(wfowner.names_state(f"FETCH_HEAD: {H2[:9]}\nHEAD: {H1[:9]}\n", None,
-                                             [H1], False), [])
+        conflicting = f"branch: main\nHEAD: {H1[:9]}\nHEAD: {H2[:9]}\n"
+        self.assertEqual(wfowner.names_state(conflicting, "main", [H1], False), ["2 HEAD fields"])
+        # a line that does not start with a label is not a field
+        for other in ("Note HEAD: 0000000", f"FETCH_HEAD: {H2[:9]}", "| `git show HEAD:a.txt` | pass |",
+                      "git show HEAD:a.txt", "> HEAD: 0000000", "Tested on branch: other"):
+            with self.subTest(other=other):
+                self.assertEqual(wfowner.names_state(f"{other}\nbranch: main\nHEAD: {H1[:9]}\n",
+                                                     "main", [H1], False), [])
 
     def test_a_head_field_naming_another_commit_fails_even_if_base_matches(self):
-        text = f"Worktree / branch: wt / main\nBase: {H1[:9]}  HEAD: 0000000 dirty: a\n"
+        text = f"Worktree / branch: wt / main\nBase: {H1[:9]}\nHEAD: 0000000 dirty: a\n"
         self.assertEqual(wfowner.names_state(text, "main", [H1], True),
                          ["HEAD field names 0000000, not HEAD " + H1[:7]])
 
     def test_the_template_head_line_is_accepted(self):
-        text = f"Worktree / branch: wt / main\nBase: {H2[:9]}  HEAD: {H1[:9]} dirty: a.py\n"
+        text = f"Worktree / branch: wt / main\nBase: {H2[:9]}\nHEAD: {H1[:9]} dirty: a.py\n"
         self.assertEqual(wfowner.names_state(text, "main", [H1], True), [])
 
     def test_the_filled_template_passes_clean_and_dirty_with_base_behind_head(self):
@@ -265,37 +277,56 @@ class OwnerTests(unittest.TestCase):
 
     def test_dirty_is_declared_only_as_dirty_colon_in_the_head_field(self):
         base = f"branch: main\nHEAD: {H1[:9]}"
+        says_clean = ['says clean but the worktree has uncommitted changes (add "dirty: <files>")']
         for text, dirty, want in (
-                (base, True, ['says clean but the worktree has uncommitted changes (add '
-                              '"dirty: <files>")']),
-                (base + " dirty", True, ['says clean but the worktree has uncommitted changes '
-                                         '(add "dirty: <files>")']),
-                (base + "\nDirty: yes\ndirty: a.py", True, ['says clean but the worktree has '
-                                                            'uncommitted changes (add "dirty: '
-                                                            '<files>")']),
+                (base, True, says_clean),
+                (base + "\nDirty: yes\ndirty: a.py", True, says_clean),
                 (base + " dirty: a.py", True, []),
-                (base + " **dirty:** a.py", True, []),
-                (base + " (Dirty : a.py)", True, []),
+                (base + " **dirty:** a.py, b.py", True, []),
+                (base + " Dirty: a.py", True, []),
                 (base + " dirty: a.py", False, ["says dirty: but the worktree is clean"]),
                 (base + "\nDirty: false", False, [])):
             with self.subTest(text=text, dirty=dirty):
                 self.assertEqual(wfowner.names_state(text, "main", [H1], dirty), want)
 
+    def test_a_dirty_claim_must_list_files_on_the_same_line_and_nothing_else(self):
+        for tail in (" dirty", " dirty:", " dirty: ", " dirty: no", " dirty: None", " dirty: false",
+                     " dirty: n/a", " dirty: **no**", " not dirty: a.py", " (dirty: a.py)",
+                     " dirty a.py", " dirty: a.py HEAD: " + H2[:9], " dirty: a.py branch: x",
+                     " dirty: a.py dirty: b.py", " clean", " dirty:a.py"):
+            for dirty in (True, False):
+                with self.subTest(tail=tail, dirty=dirty):
+                    text = f"branch: main\nHEAD: {H1[:9]}{tail}\n"
+                    self.assertTrue(wfowner.names_state(text, "main", [H1], dirty), text)
+
     def test_the_branch_field_names_the_whole_branch_after_the_last_slash_separator(self):
         for text, want in ((f"Branch: mainline\nHEAD: {H1[:9]}", ["branch field names "
                                                                      "mainline, not main"]),
+                           (f"Branch: main_\nHEAD: {H1[:9]}", ["branch field names main_, not "
+                                                                  "main"]),
+                           (f"Worktree / branch: wt / main_\nHEAD: {H1[:9]}",
+                            ["branch field names main_, not main"]),
+                           (f"Worktree / branch: wt / _main\nHEAD: {H1[:9]}",
+                            ["branch field names _main, not main"]),
                            (f"Worktree / branch: wt / main\nHEAD: {H1[:9]}", []),
                            (f"Worktree / branch: wt / **main**\nHEAD: {H1[:9]}", []),
-                           (f"Worktree / branch: wt / `main` (pushed)\nHEAD: {H1[:9]}", []),
+                           (f"Worktree / branch: wt / _main_\nHEAD: {H1[:9]}", []),
+                           (f"- **Worktree / branch:** a / b / `main`\nHEAD: {H1[:9]}", []),
                            (f"on main\nHEAD: {H1[:9]}", ["no branch field"])):
             with self.subTest(text=text):
                 self.assertEqual(wfowner.names_state(text, "main", [H1], False), want)
+        for tail in ("main (pushed)", "main HEAD: " + H2[:9], "main, other", "**main", "main**"):
+            with self.subTest(tail=tail):
+                self.assertTrue(wfowner.names_state(f"Worktree / branch: wt / {tail}\nHEAD: "
+                                                    f"{H1[:9]}", "main", [H1], False))
         self.assertEqual(wfowner.names_state(f"Worktree / branch: wt / issue/59\nHEAD: "
                                              f"{H1[:9]}", "issue/59", [H1], False), [])
         self.assertEqual(wfowner.names_state(f"HEAD: {H1[:9]}", None, [H1], False), [])  # detached
 
     def test_head_sha_is_the_one_field_s_commit(self):
-        self.assertEqual(wfowner.head_sha(f"Base: {H2[:9]}  HEAD: `{H1[:9]}` dirty: a"), H1[:9])
+        self.assertEqual(wfowner.head_sha(f"Base: {H2[:9]}\nHEAD: `{H1[:9]}` dirty: a"), H1[:9])
+        self.assertIsNone(wfowner.head_sha(f"Base: {H2[:9]}  HEAD: {H1[:9]}"))
+        self.assertIsNone(wfowner.head_sha(f"HEAD: {H1[:9]} HEAD: {H2[:9]}"))
         self.assertIsNone(wfowner.head_sha(f"HEAD: {H1[:9]}\nHEAD: {H1[:9]}"))
         self.assertIsNone(wfowner.head_sha(f"HEAD: dirty: a {H1[:9]}"))
         self.assertIsNone(wfowner.head_sha(f"{H1[:9]}"))

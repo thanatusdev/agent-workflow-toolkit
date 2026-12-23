@@ -970,13 +970,32 @@ class LegacyHandoffContentTests(tf.FenceBase):
 
     def test_a_dirty_worktree_needs_dirty_colon_in_the_head_field(self):
         for text in (f"branch: main\nHEAD: {self.head[:9]}\nDirty: yes\n",
-                     f"branch: main\nHEAD: {self.head[:9]} dirty\n",
                      f"branch: main\nHEAD: {self.head[:9]}\ndirty: wip.txt\n"):
             with self.subTest(text=text):
                 self.refused_for(text, "says clean but the worktree has uncommitted changes")
+        self.refused_for(f"branch: main\nHEAD: {self.head[:9]} dirty\n", 'not "dirty: <files>"')
+
+    def test_review_3_the_head_and_branch_lines_are_exact_whole_lines(self):
+        h = self.head[:9]
+        for dirty_tail in (" dirty: no", " not dirty: wip.txt", " dirty:", f" HEAD: {'0' * 9}",
+                           " dirty: none", f" dirty: wip.txt HEAD: {'0' * 9}"):
+            with self.subTest(tail=dirty_tail):
+                self.refused_for(f"Worktree / branch: wt / main\nHEAD: {h}{dirty_tail}\n")
+                shutil.rmtree(self.tmp / "state", ignore_errors=True)
+        (self.root / "wip.txt").unlink()  # a clean tree: `main_` is another branch than `main`
+        for branch_line in ("Worktree / branch: wt / main_", "Branch: main_", "branch: main (pushed)"):
+            with self.subTest(branch_line=branch_line):
+                self.refused_for(f"{branch_line}\nHEAD: {h}\n", "branch field")
+                shutil.rmtree(self.tmp / "state", ignore_errors=True)
+
+    def test_a_checks_row_quoting_git_show_head_is_not_a_field(self):
+        h = self.head[:9]
+        code, out = self.switch(f"Worktree / branch: wt / main\nHEAD: {h} dirty: wip.txt\n"
+                                "| Command | Result |\n| `git show HEAD:a.txt` | pass |\n")
+        self.assertEqual(code, wf.OK, out)
 
     def test_a_handoff_that_names_the_state_is_accepted(self):
-        code, out = self.switch(f"Worktree / branch: wt / main\nBase: {self.head[:9]}  HEAD: "
+        code, out = self.switch(f"Worktree / branch: wt / main\nBase: {self.head[:9]}\nHEAD: "
                                 f"{self.head[:9]} dirty: wip.txt\n")
         self.assertEqual(code, wf.OK, out)
         self.assertEqual(self.launches(), 1)

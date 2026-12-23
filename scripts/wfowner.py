@@ -279,26 +279,72 @@ def stamp_diff(a: dict, b: dict) -> str | None:
     return None
 
 
-# The handoff grammar a local HANDOFF.md must follow (docs: README "Ownership and handoffs"):
-# exactly one `HEAD:` field whose value starts with the commit SHA, then ` dirty: <files>` when
-# the worktree has uncommitted changes; and exactly one `branch:` field (the template's
-# `Worktree / branch: <path> / <branch>`). The label may be bold, italic or in backticks and may
-# follow other text on its line (`Base: <sha>  HEAD: <sha>`). Nothing else in the text counts.
-def _field(name: str):
-    return re.compile(rf"(?i)(?<![\w-])[*_`]*{name}[*_`]*[ \t]*:[*_`]*[ \t]*(?P<v>[^\n]*)")
+# The handoff grammar a local HANDOFF.md must follow (docs: README "Ownership and handoffs").
+# A field is a whole line that starts with its label (after an optional list marker):
+#   HEAD: <sha>            or   HEAD: <sha> dirty: <files not committed>
+#   Worktree / branch: <path> / <branch>     (or `branch: <branch>`)
+# The label may be bold, italic or in backticks, and so may the SHA and the branch name, each
+# wrapped in a balanced pair. Exactly one line of each; nothing else on the line. A line that
+# does not start with a label (a checks row quoting `git show HEAD:a.txt`) is not a field.
+_W = r"(?P<w>\*\*|__|\*|_|`)?"
+_CLOSE = r"(?(w)(?:(?P=w)[ \t]*:|:(?P=w))|[ \t]*:)"
+_LEAD = r"^[ \t]*(?:[-*+][ \t]+)?"
+HEAD_LINE = re.compile(_LEAD + _W + r"head" + _CLOSE + r"(?P<rest>.*)$", re.I)
+BRANCH_LINE = re.compile(_LEAD + _W + r"(?:worktree[ \t]*/[ \t]*)?branch" + _CLOSE
+                         + r"(?P<rest>.*)$", re.I)
+SHA_VALUE = re.compile(r"[ \t]+(?P<q>\*\*|__|\*|_|`)?(?P<sha>[0-9a-f]{7,64})(?(q)(?P=q))"
+                       r"(?P<tail>.*)$")
+DIRTY_TAIL = re.compile(r"[ \t]+(?P<w>\*\*|__|\*|_|`)?dirty(?(w)(?:(?P=w)[ \t]*:|:(?P=w))"
+                        r"|[ \t]*:)[ \t]+(?P<files>\S.*?)[ \t]*$", re.I)
+OTHER_FIELD = re.compile(r"(?i)(?<![\w-])[*_`]*(?:head|branch|dirty)[*_`]*[ \t]*:")
+NO_FILES = {"no", "none", "false", "n/a", "na", "nothing", "clean", "-", "null", "nil"}
+LINES = re.compile(r"\r\n|\n|\r")
 
 
-HEAD_FIELD = _field("HEAD")
-BRANCH_FIELD = _field("branch")
-SHA_START = re.compile(r"[`*_(\[]*(?P<sha>[0-9a-f]{7,64})(?![0-9A-Za-z])")
-DIRTY_WORD = re.compile(r"(?i)(?<![\w-])[*_`]*dirty[*_`]*[ \t]*:")
+def _claims(text: str, pattern) -> list:
+    return [m for m in (pattern.match(ln) for ln in LINES.split(text)) if m]
+
+
+def _head_value(m):
+    """(sha, dirty files or None, problem) of one HEAD line."""
+    v = SHA_VALUE.match(m["rest"])
+    if not v:
+        return None, None, "the HEAD field does not start with a commit SHA"
+    tail = v["tail"]
+    if not tail.strip():
+        return v["sha"], None, None
+    d = DIRTY_TAIL.fullmatch(tail)
+    if not d:
+        return v["sha"], None, ('the HEAD field has text after the SHA that is not '
+                                '"dirty: <files>"')
+    files = d["files"]
+    if OTHER_FIELD.search(files):
+        return v["sha"], None, "the HEAD field holds a second field on its line"
+    if files.strip("*_`.() ").lower() in NO_FILES:
+        return v["sha"], None, '"dirty:" must list the uncommitted files, not say there are none'
+    return v["sha"], files, None
 
 
 def head_sha(text: str) -> str | None:
-    """The commit SHA the handoff's one HEAD field starts with, else None."""
-    fields = list(HEAD_FIELD.finditer(text))
-    m = SHA_START.match(fields[0]["v"]) if len(fields) == 1 else None
-    return m["sha"] if m else None
+    """The commit SHA of the handoff's one well-formed HEAD line, else None."""
+    fields = _claims(text, HEAD_LINE)
+    if len(fields) != 1:
+        return None
+    sha, _, problem = _head_value(fields[0])
+    return None if problem else sha
+
+
+def _branch_value(rest: str) -> str:
+    """The text after the last " / " of a branch line's value (the whole value without one)."""
+    value = rest.strip()
+    return value.rsplit(" / ", 1)[-1].strip() if " / " in value else value
+
+
+def _unwrap(token: str) -> str:
+    for w in ("**", "__", "*", "_", "`"):
+        if len(token) > 2 * len(w) and token.startswith(w) and token.endswith(w):
+            return token[len(w):-len(w)]
+    return token
 
 
 def names_state(text: str, branch: str | None, heads: list[str], dirty: bool) -> list[str]:
@@ -307,35 +353,34 @@ def names_state(text: str, branch: str | None, heads: list[str], dirty: bool) ->
     caller has accepted (the only path changed since being the handoff itself). Empty when it
     follows the grammar and matches."""
     problems = []
-    fields = list(HEAD_FIELD.finditer(text))
+    fields = _claims(text, HEAD_LINE)
     if not fields:
         problems.append("no HEAD field")
     elif len(fields) > 1:
         problems.append(f"{len(fields)} HEAD fields")
     else:
-        value = fields[0]["v"]
-        m = SHA_START.match(value)
-        if not m:
-            problems.append("the HEAD field does not start with a commit SHA")
+        sha, files, problem = _head_value(fields[0])
+        if problem:
+            problems.append(problem)
         else:
-            if not any(h.startswith(m["sha"]) for h in heads):
-                problems.append(f"HEAD field names {m['sha']}, not HEAD {heads[0][:7]}")
-            declared = DIRTY_WORD.search(value, m.end()) is not None
-            if dirty and not declared:
+            if not any(h.startswith(sha) for h in heads):
+                problems.append(f"HEAD field names {sha}, not HEAD {heads[0][:7]}")
+            if dirty and files is None:
                 problems.append('says clean but the worktree has uncommitted changes (add '
                                 '"dirty: <files>")')
-            elif declared and not dirty:
+            elif files is not None and not dirty:
                 problems.append("says dirty: but the worktree is clean")
     if branch:
-        named = list(BRANCH_FIELD.finditer(text))
+        named = _claims(text, BRANCH_LINE)
         if not named:
             problems.append("no branch field")
         elif len(named) > 1:
             problems.append(f"{len(named)} branch fields")
         else:
-            toks = named[0]["v"].split(" / ")[-1].split()
-            first = toks[0] if toks else ""
-            if branch not in (first, first.strip("`*_")):
-                problems.append(f"branch field names {first.strip('`*_') or 'nothing'}, "
-                                f"not {branch}")
+            raw = _branch_value(named[0]["rest"])
+            if re.search(r"\s", raw) or branch not in (raw, _unwrap(raw)):
+                problems.append(f"branch field names {raw or 'nothing'}, not {branch}"
+                                if not re.search(r"\s", raw) else
+                                "the branch field has more than the branch name after the last "
+                                '" / "')
     return problems
