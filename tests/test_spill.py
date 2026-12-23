@@ -513,6 +513,12 @@ class ThirdReview(SpillBase):
         import signal
         import threading
         import time
+        # The parent may have SIGINT ignored (nohup, some CI). Install a handler of our own that
+        # still interrupts, so "restored" means restored to this one, not to a default.
+        def forward(signum, frame):
+            signal.default_int_handler(signum, frame)
+        before = signal.signal(signal.SIGINT, forward)
+        self.addCleanup(signal.signal, signal.SIGINT, before)
         ready = self.tmp / "ready"
         body = ("import signal,sys,time\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\n"
                 "sys.stdout.write('AAAA');sys.stdout.flush()\n"
@@ -534,7 +540,7 @@ class ThirdReview(SpillBase):
         self.assertIn("exit 5 (interrupted)", out)
         (log,) = self.logs()
         self.assertEqual(log.read_text().splitlines()[1:3], ["AAAABBBB", "0"])
-        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+        self.assertIs(signal.getsignal(signal.SIGINT), forward)
 
     def test_huge_numeric_limits_keep_the_child_code(self):
         huge = str(10 ** 30)
