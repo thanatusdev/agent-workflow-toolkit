@@ -3137,7 +3137,8 @@ def cmd_start(args, env: dict, home: Path) -> int:
     fence = _Fence(env, home, task, _task_scope(args.task_id, repo), repo, "start",
                    (ROLE_BUDGET.get(args.role, "implementer") if args.role
                     else KIND_ROLES.get(args.kind, "implementer")),
-                   args.agent, args.model, args.effort, f"name:{name}", branch)
+                   args.agent, args.model, args.effort, f"name:{name}", branch,
+                   force=_confirm_force if args.force else None)
     fence.check(None, args.dry_run)
     reserve = fence.wrap(reserve)
     if route_line:
@@ -3227,7 +3228,8 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
         repo = _repo_root(target) if target else None
         fence = _Fence(env, home, issue_number(args.task_id) or args.task_id,
                        _task_scope(args.task_id, target), repo, "switch", "takeover", args.agent,
-                       args.model, args.effort, selector)
+                       args.model, args.effort, selector,
+                       force=_confirm_force if getattr(args, "force", False) else None)
         fence.check(target, args.dry_run)
         reserve = fence.wrap(reserve)
         prompt += fence.note
@@ -3839,6 +3841,43 @@ def _cross_task(home: Path, env: dict, key: str | None, own: Path) -> None:
                           f"{_visible(doc['task'])} first.")
 
 
+FORCE_HELP = ("replace another writer's active lease; a person must confirm at a terminal "
+              "(refused for agents)")
+
+
+def _open_tty() -> int:
+    """The controlling terminal of this process, opened for reading and writing. Agent shells
+    have none, so this raises OSError for them. Tests patch it."""
+    return os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+
+
+def _confirm_force(fence, cur: dict) -> None:
+    """--force is a person's decision: it needs stdin on a terminal AND a controlling terminal
+    to ask on, then the task ID typed back. Anything else is a refusal."""
+    no_person = Refused("--force needs a person at a terminal (no /dev/tty here). Agents must "
+                        "not force a takeover: report the refusal instead.")
+    try:
+        interactive = sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        interactive = False
+    if not interactive:
+        raise no_person
+    try:
+        fd = _open_tty()
+    except OSError:
+        raise no_person from None
+    task = _visible(fence.task)
+    # separate read and write streams: a terminal is not seekable, so "r+" would be refused
+    with os.fdopen(os.dup(fd), "w") as out, os.fdopen(fd, "r") as inp:
+        out.write(f"\nTask {task} has an active writer: {_lease_line(cur)}\n"
+                  "Forcing replaces its lease without a handoff. Only do this if you know that "
+                  f"process is gone.\nType the task ID ({task}) to continue: ")
+        out.flush()
+        answer = inp.readline(256).strip()
+    if answer != fence.task:
+        raise Refused("confirmation did not match; nothing was launched.")
+
+
 class _Fence:
     """Ownership of one launch: check (read-only), reserve (locked compare-and-swap, right
     before orca runs), after (record the outcome). A dry run only checks."""
@@ -3874,17 +3913,19 @@ class _Fence:
             if not self.force:
                 raise _owner_refusal_active(self.task, cur, self.selector)
             self.forcing = True
-            self.force(self, cur)  # a person's confirmation, or Refused
+            if not dry_run:  # a dry run asks nobody and writes nothing
+                self.force(self, cur)  # a person's confirmation, or Refused
+        if self.forcing:
+            print("ownership: --force " + ("would replace" if dry_run else "confirmed; replaces")
+                  + " the active lease (a person confirms at a terminal)")
+            print("handoff: none checked (forced)")
+            return
         if self.via == "start":
             print("ownership: new lease for task " + _visible(self.task) + " (the writer runs "
                   "aw release before the next aw switch)")
             return
         if self.top is None:
             print("ownership: not checked (worktree not resolved in a dry run)")
-            return
-        if self.forcing:
-            print("ownership: --force confirmed; the active lease will be replaced")
-            print("handoff: none checked (forced)")
             return
         handoff, label = self._verify(doc)
         self.inherited = handoff
@@ -6252,6 +6293,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--branch", help="branch name (default: task/<ID>, or issue/<n>)")
     p.add_argument("--grill", action="store_true",
                    help="the agent interviews you (grilling skill) before sizing or coding")
+    p.add_argument("--force", action="store_true", help=FORCE_HELP)
     budget_args(p)
     p.exact_only = frozenset(("--role", "--preset"))
     for name, hlp in (("install-claude-settings", "add the context-guard hook, an auto-compact "
@@ -6282,6 +6324,8 @@ def build_parser() -> argparse.ArgumentParser:
         p = launch_args(sub.add_parser(name, help=hlp))
         p.add_argument("--worktree", help="orca worktree selector (default: name:<ID>, or "
                                           "name:issue-<n>)")
+        if name == "switch":
+            p.add_argument("--force", action="store_true", help=FORCE_HELP)
         if name == "review":
             p.add_argument("--after-ci", action="store_true",
                            help="wait for the pull request's CI (polls gh, no agent running) and "

@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -565,6 +566,172 @@ class PromptAndPrivacyTests(FenceBase):
         out = self.ok("start", "t1", "codex", "x")
         self.assertIn("aw release t1 --handoff", out)
         self.assertIn("aw switch t1 <agent>", out)
+
+
+class FakeStdin:
+    def __init__(self, tty):
+        self.tty = tty
+
+    def isatty(self):
+        return self.tty
+
+
+class ForceTests(FenceBase):
+    """--force needs a person: stdin on a terminal AND a /dev/tty that opens (amendment D)."""
+
+    def person(self, answer, stdin_tty=True):
+        """Patch in a terminal the 'person' types `answer` on."""
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        os.write(master, answer.encode() + b"\n")
+        stack = [mock.patch.object(wf, "_open_tty", lambda: os.dup(slave)),
+                 mock.patch.object(sys, "stdin", FakeStdin(stdin_tty))]
+        for m in stack:
+            m.start()
+            self.addCleanup(m.stop)
+        self.addCleanup(os.close, slave)
+
+    def force_switch(self, task="t1"):
+        return self.cli("switch", task, "claude", "--worktree", f"path:{self.root}", "--force")
+
+    def test_a_confirmed_force_replaces_the_active_lease(self):
+        self.started()
+        self.person("t1")
+        code, out = self.force_switch()
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("--force confirmed", out)
+        doc = self.record()
+        self.assertEqual([h["ended"] for h in doc["history"]], ["forced"])
+        self.assertEqual((doc["current"]["forced"], doc["current"]["status"],
+                          doc["current"]["via"]), (True, "active", "switch"))
+        self.assertEqual(doc["retries"], 1)
+        self.assertEqual(self.launches(), 2)
+        self.assertNotIn("aw checked the handoff", self.last_prompt())  # nothing was verified
+
+    def test_a_force_on_start_works_the_same_way(self):
+        self.started()
+        self.person("t1")
+        self.ok("start", "t1", "codex", "again", "--force")
+        self.assertEqual(self.record()["current"]["forced"], True)
+
+    def test_a_wrong_answer_launches_nothing_and_writes_nothing(self):
+        self.started()
+        before = self.path().read_bytes()
+        self.person("t2")
+        out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}",
+                           "--force")
+        self.assertIn("confirmation did not match", out)
+        self.assertEqual((self.path().read_bytes(), self.launches()), (before, 1))
+
+    def test_no_controlling_terminal_is_refused(self):
+        self.started()
+        before = self.path().read_bytes()
+
+        def no_tty():
+            raise OSError(6, "Device not configured")
+
+        with mock.patch.object(wf, "_open_tty", no_tty), \
+                mock.patch.object(sys, "stdin", FakeStdin(True)):
+            out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}",
+                               "--force")
+        self.assertIn("needs a person at a terminal", out)
+        self.assertEqual((self.path().read_bytes(), self.launches()), (before, 1))
+
+    def test_a_tty_that_opens_is_not_enough_when_stdin_is_not_a_terminal(self):
+        # amendment D: an agent whose stdin is a pipe must not pass by opening /dev/tty
+        self.started()
+        self.person("t1", stdin_tty=False)
+        out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}",
+                           "--force")
+        self.assertIn("needs a person at a terminal", out)
+        self.assertEqual(self.launches(), 1)
+
+    def test_open_tty_fails_without_controlling_terminal(self):
+        # the real function, in a child with no controlling terminal: the OSError path runs
+        code = ("import sys; sys.path.insert(0, %r); import workflow\n"
+                "try:\n    workflow._open_tty()\nexcept OSError as e:\n    print('OSERROR')\n"
+                "else:\n    print('OPENED')\n" % str(SCRIPT.parent))
+        done = subprocess.run([sys.executable, "-c", code], start_new_session=True,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=60)
+        self.assertEqual(done.stdout.strip(), "OSERROR", done.stderr)
+
+    def test_a_person_at_a_real_terminal_can_force(self):
+        # no mocks: a child with a controlling pty, the way a person's shell has one
+        import pty
+        import select
+        self.started()
+        env = dict(self.env, PATH=f"{self.bin}:{os.environ['PATH']}")
+        pid, fd = pty.fork()
+        if pid == 0:  # child
+            os.chdir(self.root)
+            os.execve(sys.executable, [sys.executable, str(SCRIPT), "switch", "t1", "claude",
+                                       "--home", str(self.home), "--worktree",
+                                       f"path:{self.root}", "--force"], env)
+        seen = b""
+        sent = False
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            ready, _, _ = select.select([fd], [], [], 1)
+            if ready:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                seen += chunk
+                if b"to continue:" in seen and not sent:
+                    os.write(fd, b"t1\n")
+                    sent = True
+        _, status = os.waitpid(pid, 0)
+        os.close(fd)
+        self.assertEqual(os.WEXITSTATUS(status), 0, seen.decode(errors="replace"))
+        self.assertTrue(sent, seen.decode(errors="replace"))
+        self.assertTrue(self.record()["current"]["forced"])
+
+    def test_a_forced_switch_with_no_terminal_is_refused_end_to_end(self):
+        self.started()
+        env = dict(self.env, PATH=f"{self.bin}:{os.environ['PATH']}")
+        done = subprocess.run(
+            [sys.executable, str(SCRIPT), "switch", "t1", "claude", "--home", str(self.home),
+             "--worktree", f"path:{self.root}", "--force"], env=env, cwd=self.root,
+            start_new_session=True, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=60)
+        self.assertEqual(done.returncode, wf.REFUSED, done.stdout)
+        self.assertIn("needs a person at a terminal", done.stdout)
+        self.assertEqual(self.launches(), 1)
+
+    def test_a_dry_run_force_asks_nobody_and_writes_nothing(self):
+        self.started()
+        before = self.path().read_bytes()
+
+        def never():
+            raise AssertionError("a dry run must not open the terminal")
+
+        with mock.patch.object(wf, "_open_tty", never):
+            code, out = self.cli("switch", "t1", "claude", "--worktree", f"path:{self.root}",
+                                 "--force", "--dry-run")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("would replace", out)
+        self.assertEqual(self.path().read_bytes(), before)
+
+    def test_force_without_an_active_lease_asks_nothing(self):
+        self.handed_off("t1")
+
+        def never():
+            raise AssertionError("no lease is active: nothing to confirm")
+
+        with mock.patch.object(wf, "_open_tty", never):
+            self.ok("switch", "t1", "claude", "--worktree", f"path:{self.root}", "--force")
+        self.assertFalse(self.record()["current"]["forced"])
+
+    def test_a_force_does_not_override_another_tasks_worktree(self):
+        self.started("t1")
+        self.person("t2")
+        out = self.refused("switch", "t2", "claude", "--worktree", f"path:{self.root}",
+                           "--force")
+        self.assertIn("held by task t1", out)
 
 
 if __name__ == "__main__":
