@@ -819,3 +819,28 @@ class Pure(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Issue86Review(unittest.TestCase):
+    def test_cr_inside_osc_does_not_expose_payload(self):
+        for raw in (b"ab\x1b]0;x\rSECRET\x07z", b"x\x1b]8;;\rSECRET"):
+            out = wfspill.sanitize(raw)
+            self.assertNotIn("SECRET", out)
+            self.assertNotIn("\x1b", out)
+        self.assertEqual(wfspill.sanitize(b"a\rb\x1b]0;t\x07c\r"), "bc\n")
+
+    def test_cr_inside_osc_in_held_fragment_and_at_eof(self):
+        data = b"\x1b]0;x\rSECRET" + b"y" * (wfspill.LINE_HOLD * 2)
+        s = wfspill.Sanitizer()
+        out = s.feed(data) + s.finish()
+        self.assertNotIn(b"SECRET", out)
+        s = wfspill.Sanitizer()
+        self.assertNotIn(b"SECRET", s.feed(b"q\x1b]0;x\rSECRET") + s.finish())
+
+    def test_inspect_grep_shows_late_match_that_depends_on_the_newline(self):
+        n = wfspill.INSPECT_LINE
+        line = "a" * (n - 3) + "NEEDLE" + "b" * 50 + "\n"
+        for pat in (r"NEEDLE\s", r"NEEDLE(?=\n)", "NEEDLEb"):
+            ln = line if pat != r"NEEDLE\s" and pat != r"NEEDLE(?=\n)" else "a" * (n + 10) + "NEEDLE\n"
+            out, _ = wfspill.inspect_lines([ln], None, pat, 5, False)
+            self.assertIn("NEEDLE", out[0], pat)

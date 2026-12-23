@@ -82,11 +82,12 @@ def sanitize(raw: bytes) -> str:
     and control characters (except tab) removed, CRLF normalized, a carriage-return
     overwrite (progress bar) reduced to its last segment."""
     text = raw.decode("utf-8", errors="replace").rstrip("\n")
+    text = _ANSI.sub("", text)  # first: a CR inside an OSC must not hide its opener
     if text.endswith("\r"):
         text = text[:-1]
     if "\r" in text:
         text = text.rsplit("\r", 1)[1]
-    return _CTRL.sub("", _ANSI.sub("", text)) + "\n"
+    return _CTRL.sub("", text) + "\n"
 
 
 def read_line(fh, limit: int = MAX_PHYSICAL_LINE) -> bytes:
@@ -439,13 +440,13 @@ def parse_span(spec: str) -> tuple[int, int | None]:
     return start, end
 
 
-def _inspect_row(line: str, rx) -> str:
-    """A line cut to INSPECT_LINE; for --grep, around the match when it lies past the cut."""
+def _inspect_row(line: str, m) -> str:
+    """A line cut to INSPECT_LINE; for --grep, around the match `m` (found on the line as
+    read, newline included) when it reaches past the cut."""
     line = line.rstrip("\n")
-    m = rx.search(line) if rx is not None and len(line) > INSPECT_LINE else None
-    if m is None or m.start() < INSPECT_LINE - 20:
+    if m is None or len(line) <= INSPECT_LINE or m.end() <= INSPECT_LINE:
         return cut(line, INSPECT_LINE)
-    lo = m.start() - 20
+    lo = max(m.start() - 20, 0)
     hi = lo + INSPECT_LINE
     return f"…{line[lo:hi]}" + (f"…[+{len(line) - hi} chars]" if hi < len(line) else "")
 
@@ -474,12 +475,13 @@ def inspect_lines(lines, span: tuple[int, int | None] | None, grep: str | None,
             if rx is None:
                 break
             continue
-        if rx is not None and not rx.search(line):
+        m = rx.search(line) if rx is not None else None
+        if rx is not None and m is None:
             continue
         matches += 1
         if truncated or (rx is not None and matches > max_matches):
             continue
-        row = f"{n}: {_inspect_row(line, rx)}"
+        row = f"{n}: {_inspect_row(line, m)}"
         rb = len(row.encode("utf-8")) + 1
         if size + rb > INSPECT_MAX_BYTES - 256:  # leaves room for the notices
             truncated = True
