@@ -3725,7 +3725,8 @@ def _local_handoff(path_arg: str, top: str, task: str) -> tuple[str, str, bytes]
 
 def _accepted_heads(top: str, text: str, head: str, rel: str | None) -> list[str]:
     """HEAD, plus the commits the handoff names that are ancestors of HEAD when the only path
-    changed since is the handoff file itself (a handoff cannot name the commit holding it)."""
+    changed since is the handoff file itself (a handoff cannot name the commit holding it). Rename
+    detection is off: a rename into the handoff also deletes its source, which must show."""
     heads = [head]
     if not rel:
         return heads
@@ -3738,7 +3739,7 @@ def _accepted_heads(top: str, text: str, head: str, rel: str | None) -> list[str
             continue
         tried += 1
         anc = _own_git(Path(top), "merge-base", "--is-ancestor", full, head)
-        diff = _own_git(Path(top), "diff", "--name-only", "-z", full, head)
+        diff = _own_git(Path(top), "diff", "--no-renames", "--name-only", "-z", full, head)
         if anc is not None and anc.returncode == 0 and diff is not None and diff.returncode == 0 \
                 and diff.stdout.decode("utf-8", "replace").split("\0")[:-1] == [rel]:
             heads.append(full)

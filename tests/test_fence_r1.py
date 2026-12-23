@@ -537,5 +537,39 @@ class LegacyHandoffContentTests(tf.FenceBase):
         self.assertEqual(code, wf.OK, out)
 
 
+class RenamedHandoffTests(tf.FenceBase):
+    """Finding 10: a handoff naming an ancestor commit is accepted only when the handoff is the
+    one path changed since; a rename into it removes another file and must not hide that."""
+
+    def test_a_rename_into_the_handoff_is_refused(self):
+        src = self.root / "src.txt"
+        src.write_text("".join(f"line {i}\n" for i in range(40)))
+        tw.git(self.root, "add", "src.txt")
+        self.commit("add src")
+        parent = wf.git(self.root, "rev-parse", "HEAD")
+        h = self.root / "docs/agent/tasks/t1/HANDOFF.md"
+        h.parent.mkdir(parents=True)
+        os.rename(src, h)
+        h.write_text(h.read_text() + f"branch: main\nHEAD: {parent[:9]}\n")
+        tw.git(self.root, "add", "-A")
+        self.commit("move src into the handoff")
+        renamed = wf.git(self.root, "diff", "--name-status", "-M", "HEAD~1", "HEAD")
+        self.assertTrue(renamed.startswith("R"), renamed)  # the setup is a detected rename
+        code, out = self.cli("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("does not name", out)
+        self.assertEqual(self.launches(), 0)
+
+    def test_a_handoff_added_alone_after_the_named_commit_is_accepted(self):
+        parent = wf.git(self.root, "rev-parse", "HEAD")
+        h = self.root / "docs/agent/tasks/t1/HANDOFF.md"
+        h.parent.mkdir(parents=True)
+        h.write_text(f"branch: main\nHEAD: {parent[:9]}\n")
+        tw.git(self.root, "add", "-A")
+        self.commit("handoff")
+        code, out = self.cli("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.assertEqual(code, wf.OK, out)
+
+
 if __name__ == "__main__":
     unittest.main()
