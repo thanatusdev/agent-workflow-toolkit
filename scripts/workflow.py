@@ -3694,6 +3694,38 @@ def _own_git_env(top) -> dict:
     return _git_env(_GIT_BASE_CONFIG)
 
 
+def _refuse_populated_submodules(cwd, env: dict) -> None:
+    """Refuse (Refused) a checkout with a populated submodule: an index entry of mode 160000
+    whose directory holds a checkout of its own (a `.git` inside). git status descends into one,
+    reads its config and runs a filter that config names, which _refuse_local_filters (it reads
+    this checkout's config only) cannot see; accepting its dirty or moved state unread would
+    vouch for what nobody looked at. A submodule that is not initialized (an empty directory)
+    is never opened and verifies. ls-files reads the index and does not descend; a listing that
+    cannot be read refuses."""
+    def fail(why):
+        return Refused(f"cannot read the submodules of {_visible(cwd)} ({why}); nothing was "
+                       "verified.")
+    r = _own_git(cwd, "rev-parse", "--show-toplevel", env=env)
+    if r is None or r.returncode != 0:
+        raise fail("not a git checkout")
+    top = os.fsdecode(r.stdout[:-1] if r.stdout.endswith(b"\n") else r.stdout)
+    r = _own_git(top, "ls-files", "--stage", "-z", env=env)
+    if r is None or r.returncode != 0:
+        raise fail("git ls-files failed")
+    found = []
+    for entry in r.stdout.split(b"\0"):
+        meta, _, rel = entry.partition(b"\t")
+        if meta.startswith(b"160000 ") and os.path.lexists(
+                os.path.join(os.fsencode(top), rel, b".git")):
+            found.append(_visible(os.fsdecode(rel)))
+    if found:
+        raise Refused(f"the checkout has populated submodule(s) ({', '.join(sorted(set(found)))}): "
+                      "git would open each to read its state and run what its own git config "
+                      "names, and a dirty or moved submodule would pass unseen, so aw does not "
+                      "verify through them. Verify this task's checkout by hand, or deinitialize "
+                      "the submodules (git submodule deinit --all).")
+
+
 def _own_git(cwd, *argv: str, env: dict | None = None) -> subprocess.CompletedProcess | None:
     """Run git in `cwd` under the sanitized environment (`env`, from _own_git_env, when the
     caller makes several calls on one checkout). None when git cannot run or `cwd` is no
@@ -6239,16 +6271,20 @@ def _verify_done(task: dict, commit: str | None, selector: str, env: dict,
     if cwd is None or not head:
         return fail(f"cannot verify: worktree {selector} not found")
     def status(genv):
-        r = _own_git(cwd, "status", "--porcelain", "--untracked-files=all", env=genv)
+        # the submodule check comes first: status of a populated submodule opens it, and git
+        # would run a filter its own config names; dirty-only keeps git out of its files
+        _refuse_populated_submodules(cwd, genv)
+        r = _own_git(cwd, "status", "--porcelain", "--untracked-files=all",
+                     "--ignore-submodules=dirty", env=genv)
         if r is None or r.returncode != 0:
             return None
         return os.fsdecode(r.stdout).strip()
 
     try:  # a checkout whose own config defines a filter is refused: status would run it
         genv = _own_git_env(cwd)
+        dirty = status(genv)
     except Refused as exc:
         return fail(str(exc), head)
-    dirty = status(genv)
     if dirty is None:  # a failed status is not a clean tree
         return fail("cannot read the worktree's git status", head)
     if dirty:
