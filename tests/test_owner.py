@@ -248,9 +248,10 @@ class ReleaseTests(OwnerBase):
 
     def put(self, launch="started", handoff=None, status="active", worktree=True):
         top, key = wf._checkout(self.root)[:2]
-        cur = wfowner.lease("0123456789abcdef", "start", "implementer", "claude", None, None,
-                            "name:t1", top if worktree else None, key if worktree else None,
-                            "main", self.head, 1, handoff)
+        cur = wfowner.lease("0123456789abcdef", "switch" if handoff else "start", "implementer",
+                            "claude", None, None, "name:t1", top if worktree else None,
+                            key if worktree else None, "main", self.head, 1, handoff,
+                            took_over=wfowner.handoff_identity(handoff) if handoff else None)
         cur["launch"] = launch
         wf._write_owner(self.path, wfowner.acquire(None, cur, "t1", self.scope,
                                                          wf._checkout(self.root).common))

@@ -4052,14 +4052,15 @@ def cmd_release(args, env: dict, home: Path) -> int:
         if cur and cur["status"] == "active" and cur["launch"] == "pending" \
                 and _launch_busy(path):
             raise _busy_refusal(task, cur)
-        inherited = cur and cur["status"] == "active" and cur["handoff"]
+        took = cur["took_over"] if cur else None  # fixed at acquire; survives every release
         want = args.handoff
-        reuse = bool(not want and inherited and cur["launch"] != "started")
+        reuse = bool(not want and cur and cur["status"] == "active" and cur["handoff"]
+                     and cur["launch"] != "started")
         if reuse:  # the takeover never started: the handoff it took over from still stands
-            want = inherited["ref"]
+            want = cur["handoff"]["ref"]
         handoff, stamp = _handoff_ref(want, top, task, lambda ex: _worktree_stamp(top, ex))
-        if handoff and inherited and cur["launch"] == "started" and _same_handoff(
-                handoff, inherited):
+        if handoff and took and cur["launch"] == "started" \
+                and wfowner.handoff_identity(handoff) == took:
             raise Refused(f"{_visible(handoff['ref'])} is the handoff this lease took over from; "
                           "write a new one.")
         _cross_task(home, env, key, path, repo, top, unbound=False)  # as switch would
@@ -4114,14 +4115,6 @@ def _owner_sig(doc: dict | None):
     """The whole record, so any change between a read and a locked write (a re-release, a new
     handoff, a rebound checkout) is seen, not only a new lease or status."""
     return json.dumps(doc, sort_keys=True) if doc else None
-
-
-def _same_handoff(a: dict, b: dict) -> bool:
-    """The same handoff: equal content for a local file (wherever it now lives), the same comment
-    URL for GitHub."""
-    if a["kind"] != b["kind"]:
-        return False
-    return a["sha256"] == b["sha256"] if a["kind"] == "local" else a["ref"] == b["ref"]
 
 
 def _release_changed(old: dict, new: dict) -> bool:
@@ -4513,7 +4506,9 @@ class _Fence:
                 self.branch_taken = self._branch_exists()
             new = wfowner.lease(self.lease_id, self.via, self.role, self.agent, self.model,
                                 self.effort, self.selector, self.top, self.key, self.branch,
-                                self.base, int(time.time()), self.inherited, self.existing)
+                                self.base, int(time.time()), self.inherited, self.existing,
+                                wfowner.handoff_identity(self.inherited)
+                                if self.inherited and self.via == "switch" else None)
             self.prev = doc
             if self.forcing:
                 _write_owner(self.path, wfowner.force(doc, new))

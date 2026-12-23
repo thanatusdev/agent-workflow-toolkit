@@ -23,9 +23,10 @@ STALE_SECONDS = 24 * 3600
 TOP_KEYS = {"version", "scope", "task", "repo", "retries", "current", "history"}
 LEASE_KEYS = {"lease", "status", "launch", "via", "role", "agent", "model", "effort", "selector",
               "worktree", "key", "branch", "base", "acquired_at", "released_at", "stamp",
-              "handoff", "forced", "session", "existing"}
+              "handoff", "forced", "session", "existing", "took_over"}
 STAMP_KEYS = {"branch", "head", "dirty", "fingerprint"}
 HANDOFF_KEYS = {"kind", "ref", "sha256", "checked", "at"}
+TOOK_OVER_ID = {"local": re.compile(r"[0-9a-f]{64}"), "github": re.compile(r"0|[1-9][0-9]{0,19}")}
 KEY_RE = re.compile(r"[0-9]{1,30}:[0-9]{1,30}")
 HEAD_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 GITHUB_COMMENT_RE = re.compile(
@@ -85,6 +86,12 @@ def _check_lease(c, ended: bool) -> None:
                            or len(ex) > EXISTING_MAX or len(set(ex)) != len(ex)
                            or not all(isinstance(k, str) and KEY_RE.fullmatch(k) for k in ex)):
         _fail("existing worktrees are not valid")
+    t = c["took_over"]
+    if t is not None and (c["via"] != "switch" or not isinstance(t, dict)
+                          or set(t) != {"kind", "id"} or t["kind"] not in HANDOFF_KINDS
+                          or not isinstance(t["id"], str)
+                          or not TOOK_OVER_ID[t["kind"]].fullmatch(t["id"])):
+        _fail("took_over is not valid")
     _text(c["branch"], "branch", 255, null=True, printable=True)
     if c["base"] is not None and not (isinstance(c["base"], str) and HEAD_RE.fullmatch(c["base"])):
         _fail("base is not a commit id")
@@ -156,14 +163,27 @@ def check(doc) -> dict:
 def lease(lease_id: str, via: str, role: str, agent: str, model: str | None,
           effort: str | None, selector: str, worktree: str | None, key: str | None,
           branch: str | None, base: str | None, now: int, handoff: dict | None = None,
-          existing: list | None = None) -> dict:
+          existing: list | None = None, took_over: dict | None = None) -> dict:
     """`existing`: for a `start` lease, the worktrees (keys) that existed when it began, so a
-    worktree that did not can be recognised as the one it is creating; None: not recorded."""
+    worktree that did not can be recognised as the one it is creating; None: not recorded.
+    `took_over`: for a `switch` lease, the identity of the handoff it took over from. It is fixed
+    for the life of the lease: every release keeps it."""
     return {"lease": lease_id, "status": "active", "launch": "pending", "via": via,
             "role": role, "agent": agent, "model": model, "effort": effort,
             "selector": selector, "worktree": worktree, "key": key, "branch": branch,
             "base": base, "acquired_at": int(now), "released_at": None, "stamp": None,
-            "handoff": handoff, "forced": False, "session": None, "existing": existing}
+            "handoff": handoff, "forced": False, "session": None, "existing": existing,
+            "took_over": took_over}
+
+
+def handoff_identity(h: dict) -> dict:
+    """What makes two handoffs the same one: the content digest of a local file (wherever it
+    lives), the numeric comment id of a GitHub comment (comment ids are global, so the owner, the
+    repository and leading zeros of the URL cannot make an alias)."""
+    if h["kind"] == "local":
+        return {"kind": "local", "id": h["sha256"]}
+    m = GITHUB_COMMENT_RE.fullmatch(h["ref"])
+    return {"kind": "github", "id": str(int(m.group(4)))}
 
 
 def _push(doc: dict, ended: str) -> list:

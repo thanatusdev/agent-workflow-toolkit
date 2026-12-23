@@ -458,5 +458,86 @@ class LaunchLockTests(OwnerFiles):
         self.assertEqual(self.record()["current"]["status"], "released")
 
 
+class TookOverTests(OwnerFiles):
+    """RC6 (F9): the handoff a switch took over from is part of its lease, fixed at acquire and
+    kept by every release; a started lease cannot release with that handoff again."""
+
+    def write(self, rel, text=None, extra=""):
+        p = self.root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text or f"branch: main\nHEAD: {wf.git(self.root, 'rev-parse', 'HEAD')[:9]}\n"
+                     + extra)
+        return p
+
+    def rel(self, *extra):
+        return self.cli("release", "t1", "--worktree", f"path:{self.root}", *extra, "--apply")
+
+    def took_over(self, p):
+        self.started()
+        self.ok("release", "t1", "--worktree", f"path:{self.root}", "--handoff", str(p), "--apply")
+        self.ok("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        cur = self.record()["current"]
+        self.assertEqual((cur["launch"], cur["took_over"]["kind"]), ("started", "local"))
+
+    def test_the_identity_survives_a_release_with_a_new_handoff_and_a_restore(self):
+        h = self.write("notes/h.md")
+        original = h.read_text()
+        self.took_over(h)
+        h.write_text(original + "finished the work\n")  # a new version of the handoff
+        code, out = self.rel("--handoff", str(h))
+        self.assertEqual(code, wf.OK, out)
+        self.assertIsNotNone(self.record()["current"]["took_over"])
+        h.write_text(original)  # restore the handoff the lease took over from
+        code, out = self.rel("--handoff", str(h))
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("took over from", out)
+        self.assertNotEqual(self.record()["current"]["handoff"]["sha256"],
+                            wf.hashlib.sha256(original.encode()).hexdigest())
+
+    def test_a_release_without_a_handoff_does_not_forget_it_either(self):
+        h = self.write("notes/h.md")
+        self.took_over(h)
+        self.assertEqual(self.rel()[0], wf.OK)  # no artifact: nothing recorded
+        self.assertIsNone(self.record()["current"]["handoff"])
+        code, out = self.rel("--handoff", str(h))
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("took over from", out)
+
+    def test_the_same_content_at_another_path_is_the_same_handoff(self):
+        h = self.write("notes/h.md")
+        self.took_over(h)
+        text = h.read_text()
+        h.unlink()
+        copy = self.write("notes/copy.md", text=text)
+        self.assertEqual(self.rel("--handoff", str(copy))[0], wf.REFUSED)
+
+    def test_a_failed_launch_may_release_with_the_handoff_it_took_over_from(self):
+        h = self.write("notes/h.md")
+        self.started()
+        self.ok("release", "t1", "--worktree", f"path:{self.root}", "--handoff", str(h), "--apply")
+        self.cli("switch", "t1", "claude", "--worktree", f"path:{self.root}",
+                 env=dict(self.env, ORCA_EXIT="1"))
+        cur = self.record()["current"]
+        self.assertEqual((cur["launch"], cur["took_over"] is not None), ("unknown", True))
+        self.assertEqual(self.rel("--handoff", str(h))[0], wf.OK)
+        self.ok("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+
+    def test_a_github_comment_is_the_same_handoff_whatever_its_owner_case_or_zeros(self):
+        tw.git(self.root, "remote", "add", "origin", "https://github.com/o/r.git")
+        self.ok("start", "42", "codex")
+        rel = lambda url: self.cli("release", "42", "--worktree", f"path:{self.root}",  # noqa: E731
+                                   "--handoff", url, "--apply")
+        self.assertEqual(rel("https://github.com/o/r/issues/42#issuecomment-123")[0], wf.OK)
+        self.ok("switch", "42", "claude", "--worktree", f"path:{self.root}")
+        self.assertEqual(self.record("42")["current"]["took_over"], {"kind": "github", "id": "123"})
+        for url in ("https://github.com/O/r/issues/42#issuecomment-123",
+                    "https://github.com/o/r/issues/42#issuecomment-0123",
+                    "https://github.com/o/R/issues/42#issuecomment-00000123"):
+            code, out = rel(url)
+            self.assertEqual(code, wf.REFUSED, (url, out))
+            self.assertIn("took over from", out)
+        self.assertEqual(rel("https://github.com/o/r/issues/42#issuecomment-124")[0], wf.OK)
+
+
 if __name__ == "__main__":
     unittest.main()

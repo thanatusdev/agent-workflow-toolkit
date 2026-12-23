@@ -49,6 +49,45 @@ class OwnerTests(unittest.TestCase):
         with self.assertRaises(wfowner.Invalid):
             wfowner.check(d)
 
+    def test_took_over_is_fixed_for_the_life_of_the_lease(self):
+        ho = handoff()
+        t = wfowner.handoff_identity(ho)
+        self.assertEqual(t, {"kind": "local", "id": "c" * 64})
+        d = wfowner.acquire(None, new(via="switch", handoff=ho, took_over=t), "59",
+                            "issue-59@abcd1234", "/repo")
+        wfowner.check(d)
+        d = wfowner.mark(d, "0123456789abcdef", "started")
+        d = wfowner.release(d, "0123456789abcdef", stamp(), None, 2000)
+        d = wfowner.release(d, "0123456789abcdef", stamp(), handoff(), 3000)
+        d = wfowner.bind(d, "0123456789abcdef", "/wt", "5:6", "issue/59")
+        self.assertEqual(wfowner.check(d)["current"]["took_over"], t)
+
+    def test_a_github_identity_is_the_comment_number_alone(self):
+        for ref in ("https://github.com/o/r/issues/42#issuecomment-123",
+                    "https://github.com/O/R/issues/7#issuecomment-0123"):
+            h = {"kind": "github", "ref": ref, "sha256": None, "checked": False, "at": 1}
+            self.assertEqual(wfowner.handoff_identity(h), {"kind": "github", "id": "123"})
+        h["ref"] = "https://github.com/o/r/issues/42#issuecomment-0"
+        self.assertEqual(wfowner.handoff_identity(h)["id"], "0")
+        d = wfowner.acquire(None, new(via="switch", took_over=wfowner.handoff_identity(h)), "59",
+                            "issue-59@abcd1234", "/repo")
+        wfowner.check(d)  # what the tool writes it can read back
+
+    def test_took_over_is_valid_only_on_a_switch_lease_with_a_well_formed_identity(self):
+        good = {"kind": "local", "id": "c" * 64}
+        for bad, via in ((good, "start"), ("x", "switch"), ({"kind": "local"}, "switch"),
+                         ({"kind": "other", "id": "1"}, "switch"),
+                         ({"kind": "local", "id": "C" * 64}, "switch"),
+                         ({"kind": "local", "id": "1"}, "switch"),
+                         ({"kind": "github", "id": "0123"}, "switch"),
+                         ({"kind": "github", "id": "1" * 21}, "switch"),
+                         ({"kind": "github", "id": 5}, "switch"),
+                         ({"kind": "github", "id": "1", "x": 1}, "switch")):
+            d = wfowner.acquire(None, new(via=via), "59", "issue-59@abcd1234", "/repo")
+            d["current"]["took_over"] = bad
+            with self.assertRaises(wfowner.Invalid, msg=(bad, via)):
+                wfowner.check(d)
+
     def test_binding_clears_the_existing_list(self):
         d = wfowner.acquire(None, new(existing=["1:2"]), "59", "issue-59@abcd1234", "/repo")
         wfowner.check(d)
