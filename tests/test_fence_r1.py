@@ -204,6 +204,98 @@ class GitProgramTests(tf.FenceBase):
         self.assertFalse(self.marker.exists())
 
 
+class StampIntegrityTests(tf.FenceBase):
+    """Review 2, findings 8 and 13: a changed gitlink is not hidden by configuration, a symlink
+    and a file of the same bytes are different states, and a branch the record cannot hold is
+    refused instead of reading as a detached HEAD."""
+
+    def submodule(self):
+        sub = self.tmp / "subsrc"
+        sub.mkdir()
+        tw.git(sub, "init", "-q", "-b", "main")
+        (sub / "f").write_text("x\n")
+        tw.git(sub, "add", "-A")
+        tw.git(sub, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-qm", "s")
+        tw.git(self.root, "-c", "protocol.file.allow=always", "submodule", "add", "-q",
+               str(sub), "mod")
+        self.commit("mod")
+
+    def handoff_committed_with_a_gitlink_change(self):
+        """A handoff naming the parent commit, committed together with a new commit of `mod`."""
+        parent = wf.git(self.root, "rev-parse", "HEAD")
+        tw.git(self.root / "mod", "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+               "commit", "-q", "--allow-empty", "-m", "moved")
+        h = self.root / "docs/agent/tasks/t1/HANDOFF.md"
+        h.parent.mkdir(parents=True)
+        h.write_text(f"branch: main\nHEAD: {parent[:9]}\n")
+        tw.git(self.root, "add", "-A")
+        tw.git(self.root, "add", "-f", "mod")  # -A skips a submodule marked ignore=all
+        self.commit("handoff and a new submodule commit")
+        self.assertIn("mod", wf.git(self.root, "diff", "--name-only", "--ignore-submodules=none",
+                                    "HEAD~1", "HEAD"))
+
+    def refused_switch(self):
+        code, out = self.cli("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("does not name", out)
+        self.assertEqual(self.launches(), 0)
+
+    def test_a_gitlink_change_with_the_handoff_is_not_hidden_by_diff_ignore_submodules(self):
+        self.submodule()
+        tw.git(self.root, "config", "diff.ignoreSubmodules", "all")
+        self.handoff_committed_with_a_gitlink_change()
+        self.refused_switch()
+
+    def test_a_gitlink_change_with_the_handoff_is_not_hidden_by_gitmodules_ignore(self):
+        self.submodule()
+        tw.git(self.root, "config", "-f", ".gitmodules", "submodule.mod.ignore", "all")
+        tw.git(self.root, "add", ".gitmodules")
+        self.commit("ignore the submodule")
+        self.handoff_committed_with_a_gitlink_change()
+        self.refused_switch()
+
+    def test_a_handoff_alone_after_a_gitlink_is_still_accepted(self):
+        self.submodule()
+        tw.git(self.root, "config", "diff.ignoreSubmodules", "all")
+        parent = wf.git(self.root, "rev-parse", "HEAD")
+        h = self.root / "docs/agent/tasks/t1/HANDOFF.md"
+        h.parent.mkdir(parents=True)
+        h.write_text(f"branch: main\nHEAD: {parent[:9]}\n")
+        tw.git(self.root, "add", "-A")
+        self.commit("handoff")
+        self.ok("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+
+    def test_a_symlink_replacing_an_untracked_file_of_the_same_bytes_changes_the_fingerprint(self):
+        u = self.root / "u"
+        u.write_bytes(b"target")
+        as_file = wf._worktree_stamp(str(self.root))
+        self.handed_off("t1", text=f"Worktree / branch: main\nHEAD: {as_file['head'][:9]} dirty: u\n")
+        u.unlink()
+        os.symlink("target", u)
+        as_link = wf._worktree_stamp(str(self.root))
+        self.assertTrue(as_file["dirty"] and as_link["dirty"])
+        self.assertNotEqual(as_file["fingerprint"], as_link["fingerprint"])
+        code, out = self.cli("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("uncommitted changes differ", out)
+
+    def test_a_branch_the_record_cannot_hold_is_refused_not_read_as_detached(self):
+        long = "/".join(c * 100 for c in "abc")
+        tw.git(self.root, "checkout", "-q", "-b", long)
+        with self.assertRaises(wf.Refused) as cm:
+            wf._worktree_stamp(str(self.root))
+        self.assertIn("cannot be recorded", str(cm.exception))
+        self.assertIn("rename the branch", str(cm.exception))
+        h = self.root / "docs/agent/tasks/t1/HANDOFF.md"
+        h.parent.mkdir(parents=True)
+        h.write_text(f"branch: {long}\nHEAD: {wf.git(self.root, 'rev-parse', 'HEAD')[:9]}\n")
+        code, out = self.cli("release", "t1", "--worktree", f"path:{self.root}", "--handoff",
+                             str(h), "--apply")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("rename the branch", out)
+        self.assertFalse(self.path().exists())
+
+
 class StartBindingTests(tf.FenceBase):
     """Finding 2: until a start lease is bound to the worktree it created, a switch of another
     task into a worktree that did not exist at its start is refused."""

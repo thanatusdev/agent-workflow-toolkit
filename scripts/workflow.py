@@ -3655,6 +3655,8 @@ def _hash_path(h, top: str, label: bytes, rel: bytes, seen: int) -> int:
     p = os.path.join(os.fsencode(top), rel)
     try:
         st = os.lstat(p)
+        # a type tag first: a symlink to `target` and a file holding `target` are not one state
+        h.update(b"L" if stat.S_ISLNK(st.st_mode) else b"F" if stat.S_ISREG(st.st_mode) else b"O")
         if stat.S_ISLNK(st.st_mode):
             h.update(os.readlink(p))
         elif stat.S_ISREG(st.st_mode):
@@ -3678,8 +3680,11 @@ def _worktree_stamp(top: str, exclude: str | None = None) -> dict:
     change the state it describes. Any failure refuses (fail closed)."""
     spec = ["--", ".", *([f":(exclude,literal){exclude}"] if exclude else [])]
     env = _own_git_env(top)
-    branch = _bounded(_stamp_git(top, env, "branch", "--show-current")
-                      .decode("utf-8", "replace").strip())
+    raw = _stamp_git(top, env, "branch", "--show-current").decode("utf-8", "replace").strip()
+    branch = _bounded(raw)
+    if raw and branch is None:  # else a long branch would read as a detached HEAD
+        raise Refused(f"branch name of {_visible(top)} cannot be recorded (over 255 characters or "
+                      "not printable); rename the branch. Nothing was recorded or launched.")
     head = _stamp_git(top, env, "rev-parse", "--verify", "-q", "HEAD") \
         .decode("ascii", "replace").strip()
     if not re.fullmatch(HEAD_PATTERN, head):
@@ -3846,7 +3851,9 @@ def _accepted_heads(top: str, text: str, head: str, rel: str | None) -> list[str
             continue
         tried += 1
         anc = _own_git(Path(top), "merge-base", "--is-ancestor", full, head)
-        diff = _own_git(Path(top), "diff", "--no-renames", "--name-only", "-z", full, head)
+        # a changed gitlink is a path too: config must not hide it (diff.ignoreSubmodules, .gitmodules)
+        diff = _own_git(Path(top), "diff", "--no-renames", "--name-only", "-z",
+                        "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", full, head)
         if anc is not None and anc.returncode == 0 and diff is not None and diff.returncode == 0 \
                 and diff.stdout.decode("utf-8", "replace").split("\0")[:-1] == [rel]:
             heads.append(full)
