@@ -2,6 +2,7 @@
 HOME and a fake orca only."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -203,6 +204,134 @@ class StartBindingTests(OwnerFiles):
         self.assertEqual((cur["branch"], cur["key"]),
                          ("task/t1", wf._checkout(self.wts / "t1").key))
         self.assertEqual(cur["base"], wf.git(self.wts / "t1", "rev-parse", "HEAD"))
+
+
+class VerdictTests(OwnerFiles):
+    """RC7: `status` and `switch` decide by one function, so they cannot disagree; an owners
+    directory that cannot be read is not an empty one."""
+
+    def status(self, task="t1", wt=None):
+        code, out = self.cli("status", task, "--worktree", f"path:{wt or self.root}", "--json")
+        return code, json.loads(out)["handoff"]
+
+    def test_a_changed_origin_is_no_for_status_and_refused_by_switch(self):
+        tw.git(self.root, "remote", "add", "origin", "https://github.com/o/r.git")
+        self.ok("start", "42", "codex")
+        self.ok("release", "42", "--worktree", f"path:{self.root}", "--handoff",
+                "https://github.com/o/r/issues/42#issuecomment-123", "--apply")
+        self.assertEqual(self.status("42")[1]["matches"], "yes")
+        tw.git(self.root, "remote", "set-url", "origin", "https://github.com/fork/r.git")
+        code, h = self.status("42")
+        self.assertEqual((code, h["matches"]), (wf.CHANGES, "no"), h)
+        self.assertIn("GitHub remote", h["reason"])
+        self.refused("switch", "42", "claude", "--worktree", f"path:{self.root}")
+
+    def test_a_checkout_that_an_unbound_start_may_be_creating_is_no_for_status_too(self):
+        (self.bin / "orca").write_text(tf.FAKE_ORCA.replace(tw.SHOW_OK, '[ "$2" = show ] && exit 1'))
+        self.ok("start", "t1", "codex", "x")  # unbound: orca could not say where it made it
+        self.assertIsNone(self.record("t1")["current"]["key"])
+        self.wts = self.tmp / "wts"
+        self.wts.mkdir()
+        new = self.new_worktree("w2")  # made after the start began
+        self.handed_off_in(new, "t2")
+        code, h = self.status("t2", new)
+        self.assertEqual((code, h["matches"]), (wf.CHANGES, "no"), h)
+        self.assertIn("may be the one task t1 is creating", h["reason"])
+        self.refused("switch", "t2", "claude", "--worktree", f"path:{new}")
+
+    def test_an_unreadable_owners_directory_is_reported_not_shown_as_empty(self):
+        self.started("t1")
+        real = os.listdir
+        owners = str(self.owners())
+
+        def listdir(path=".", *a, **k):
+            if os.fspath(path) == owners:
+                raise PermissionError(13, "Permission denied")
+            return real(path, *a, **k)
+
+        with mock.patch.object(os, "listdir", listdir):
+            code, out = self.cli("sessions", "--json")
+        self.assertEqual(code, wf.CHANGES, out)
+        doc = json.loads(out)
+        self.assertEqual(doc["sessions"], [])
+        self.assertEqual(len(doc["unreadable"]), 1, doc)
+        self.assertIn("Permission denied", doc["unreadable"][0]["reason"])
+
+    def test_the_stamp_is_compared_again_at_the_locked_reserve_without_a_record(self):
+        (self.root / "u.txt").write_text("one\n")
+        h = self.root / "docs/agent/tasks/t1/HANDOFF.md"
+        h.parent.mkdir(parents=True)
+        h.write_text("Worktree / branch: x / main\nHEAD: "
+                     f"{wf.git(self.root, 'rev-parse', 'HEAD')[:9]} dirty: u.txt\n")
+        real = wf._owner_lock
+
+        @contextlib.contextmanager
+        def lock(home, env):
+            (self.root / "u.txt").write_text("two\n")  # between the check and the reserve
+            with real(home, env):
+                yield
+
+        with mock.patch.object(wf, "_owner_lock", lock):
+            out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.assertIn("changed while this command ran", out)
+        self.assertEqual(self.launches(), 0)
+        self.assertEqual(self.files(), [])
+
+    def test_status_says_yes_exactly_when_a_switch_would_launch(self):
+        git = tw.git
+        cases = {}
+
+        def case(name):
+            def deco(fn):
+                cases[name] = fn
+                return fn
+            return deco
+
+        @case("released clean")
+        def _(t):
+            self.handed_off(t)
+
+        @case("worktree moved on")
+        def _(t):
+            self.handed_off(t)
+            self.commit("later")
+
+        @case("handoff edited")
+        def _(t):
+            self.handed_off(t)
+            p = self.root / "docs/agent/tasks" / t / "HANDOFF.md"
+            p.write_text(p.read_text() + "edited\n")
+
+        @case("handoff deleted")
+        def _(t):
+            self.handed_off(t)
+            (self.root / "docs/agent/tasks" / t / "HANDOFF.md").unlink()
+
+        @case("no record, legacy handoff")
+        def _(t):
+            p = self.root / "docs/agent/tasks" / t / "HANDOFF.md"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("Worktree / branch: x / " + wf.git(self.root, "branch", "--show-current")
+                         + "\nHEAD: " + wf.git(self.root, "rev-parse", "HEAD")[:9] + "\n")
+
+        @case("no record, no handoff")
+        def _(t):
+            pass
+
+        @case("released without a handoff")
+        def _(t):
+            self.ok("release", t, "--worktree", f"path:{self.root}", "--apply")
+
+        for i, (name, setup) in enumerate(cases.items()):
+            t = f"c{i}"
+            with self.subTest(name):
+                setup(t)
+                code, h = self.status(t)
+                dry, out = self.cli("switch", t, "claude", "--worktree", f"path:{self.root}",
+                                    "--dry-run")
+                self.assertEqual(h["matches"] == "yes", dry == wf.OK, (h, out))
+                self.assertEqual(code == wf.CHANGES, h["matches"] == "no", h)
+                git(self.root, "status", "--porcelain")  # the fixtures leave the repo usable
 
 
 if __name__ == "__main__":

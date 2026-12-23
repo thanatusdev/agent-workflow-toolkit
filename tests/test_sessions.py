@@ -223,7 +223,8 @@ class StatusTests(FenceBase):
         self.commit("later")
         code, out = self.cli("status", "t1")
         self.assertEqual(code, wf.CHANGES, out)
-        self.assertIn("matches the worktree: no (HEAD moved from ", out)
+        self.assertIn("matches the worktree: no (the worktree changed since task t1 was released at ", out)
+        self.assertIn(": HEAD moved from ", out)
         doc = json.loads(self.cli("status", "t1", "--json")[1])
         self.assertEqual(doc["handoff"]["matches"], "no")
 
@@ -234,11 +235,12 @@ class StatusTests(FenceBase):
         h.write_text(h.read_text() + "edited\n")
         code, out = self.cli("status", "t1")
         self.assertEqual(code, wf.CHANGES, out)
-        self.assertIn("no (the handoff file changed since the release)", out)
+        self.assertIn("no (the handoff ", out)
+        self.assertIn("changed, is missing or is no longer a regular file", out)
         h.unlink()
         code, out = self.cli("status", "t1")
         self.assertEqual(code, wf.CHANGES, out)
-        self.assertIn("missing or unreadable", out)
+        self.assertIn("is missing or is no longer a regular file", out)
 
     def test_uncommitted_edit_after_release_does_not_match(self):
         self.started("t1")

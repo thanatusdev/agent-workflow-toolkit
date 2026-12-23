@@ -4202,6 +4202,72 @@ def _confirm_force(fence, cur: dict) -> None:
         raise Refused("confirmation did not match; nothing was launched.")
 
 
+def _no_handoff(task: str) -> Refused:
+    t = _visible(task)
+    d = _handoff_default(task)
+    ref = f"<comment URL or {d}>" if d else "<comment URL>"
+    return Refused(f"no verified handoff for task {t}. Write the handoff (task-handoff "
+                   f"skill), then run {_sh('aw', 'release', task, '--handoff', ref, '--apply')} "
+                   "in its worktree, and rerun this command.")
+
+
+def _takeover_verdict(home: Path, env: dict, task: str, ck, doc: dict | None, own: Path,
+                      repo: str | None) -> tuple:
+    """(verdict, reason, handoff, stamp, label): would a switch into `ck` for `task` take over
+    `doc`'s lease? `aw switch` decides by this call and `aw status` shows it, with the same
+    arguments, so they cannot disagree. The verdict is "yes", "no" (a refusal: `reason` is its
+    message) or "active" (the lease has no release: a writer, `--force` or a refusal follows).
+    A Refused from reading the identity or the git state propagates: the answer is unknown."""
+    top = ck.top
+    try:
+        _cross_task(home, env, ck.key, own, repo, top)
+    except Refused as exc:
+        return "no", str(exc), None, None, ""
+    cur = doc["current"] if doc else None
+    if cur and cur["status"] == "active":
+        return "active", "the lease is still active, nothing was released", None, None, ""
+    if cur is None:
+        if issue_number(task):
+            return "no", str(_no_handoff(task)), None, None, ""
+        try:
+            handoff, stamp = _handoff_ref(None, top, task, lambda ex: _worktree_stamp(top, ex))
+        except Refused as exc:
+            return "no", str(exc), None, None, ""
+        if not handoff:
+            return "no", str(_no_handoff(task)), None, None, ""
+        return "yes", None, handoff, stamp, "verified by content, no release record"
+    if cur["key"] and cur["key"] != ck.key:
+        return "no", (f"task {_visible(task)}'s lease is for worktree {_visible(cur['worktree'])}, "
+                      f"not {_visible(top)}; pass "
+                      f"{_sh('--worktree', 'path:' + cur['worktree'])}."), None, None, ""
+    handoff = cur["handoff"]
+    if not handoff:
+        return "no", str(_no_handoff(task)), None, None, ""
+    ex = None
+    if handoff["kind"] == "local":
+        rp = os.path.realpath(top)
+        ex = os.path.relpath(handoff["ref"], rp) if handoff["ref"].startswith(rp + os.sep) else None
+    stamp = _worktree_stamp(top, ex)
+    why = wfowner.stamp_diff(cur["stamp"], stamp)
+    if why:
+        return "no", (f"the worktree changed since task {_visible(task)} was released at "
+                      f"{_ts(cur['released_at'])}: {why}. Someone may still be writing. If the "
+                      "change is intended, release again so the handoff describes it."), \
+            None, None, ""
+    if handoff["kind"] == "local":
+        data = _read_handoff_file(handoff["ref"], top)
+        if data is None or hashlib.sha256(data).hexdigest() != handoff["sha256"]:
+            return "no", (f"the handoff {_visible(handoff['ref'])} changed, is missing or is no "
+                          "longer a regular file inside the worktree (no symlink) since task "
+                          f"{_visible(task)} was released; release again."), None, None, ""
+        return "yes", None, handoff, stamp, "verified"
+    try:
+        _check_github_handoff(handoff["ref"], top, task)
+    except Refused as exc:
+        return "no", str(exc), None, None, ""
+    return "yes", None, handoff, stamp, "attested, content not checked"
+
+
 class _Fence:
     """Ownership of one launch: check (read-only), reserve (locked compare-and-swap, right
     before orca runs), after (record the outcome). A dry run only checks."""
@@ -4214,6 +4280,7 @@ class _Fence:
         self.selector, self.branch, self.force = selector, branch, force
         self.path = _owner_file(home, env, scope)
         self.top = self.key = self.snap = self.prev = self.inherited = self.base = None
+        self.stamp = None
         self.ck = ck  # the checkout the command pinned (None: `start`, whose worktree is not made)
         self.existing = None
         self.branch_taken = False  # the requested branch existed when the start reserved
@@ -4235,9 +4302,17 @@ class _Fence:
             raise Refused(f"cannot resolve the worktree {_visible(self.selector)} to a git "
                           "checkout, so ownership cannot be fenced; nothing was recorded or "
                           "launched. Check the selector or use path:<dir>.")
-        _cross_task(self.home, self.env, self.key, self.path, self.repo, self.top)
         cur = doc["current"] if doc else None
-        if cur and cur["status"] == "active":
+        verdict, label, handoff, stamp = "start", "", None, None
+        if self.via == "switch" and self.top is not None:
+            verdict, why, handoff, stamp, label = self._verdict(doc)
+            if verdict == "no":
+                raise Refused(why)
+        else:
+            _cross_task(self.home, self.env, self.key, self.path, self.repo, self.top)
+            if cur and cur["status"] == "active":
+                verdict = "active"
+        if verdict == "active":
             if not self.force:
                 raise _owner_refusal_active(self.task, cur, self.selector)
             self.forcing = True
@@ -4255,8 +4330,10 @@ class _Fence:
         if self.top is None:
             print("ownership: not checked (worktree not resolved in a dry run)")
             return
-        handoff, label = self._verify(doc)
-        self.inherited = handoff
+        self.inherited, self.stamp = handoff, stamp
+        self.branch, self.base = stamp["branch"], stamp["head"]
+        self._state = ("clean" if not stamp["dirty"]
+                       else f"uncommitted changes, fingerprint {stamp['fingerprint']}")
         self.verified = True
         print(f"ownership: {_lease_line(cur) if cur else 'no record'} -> new lease")
         print(f"handoff: {_handoff_label(handoff)} ({label})")
@@ -4271,58 +4348,9 @@ class _Fence:
                          "Skip the state comparison in Taking over step 2, continue from its "
                          "Pending actions, and don't redo work or checks it reports as done.")
 
-    def _verify(self, doc):
-        top, key, task = self.top, self.key, self.task
-        cur = doc["current"] if doc else None
-        if cur is None:
-            if issue_number(task):
-                raise self._r3()
-            handoff, stamp = _handoff_ref(None, top, task, lambda ex: _worktree_stamp(top, ex))
-            if not handoff:
-                raise self._r3()
-            label = "verified by content, no release record"
-        else:
-            if cur["key"] and cur["key"] != key:
-                raise Refused(f"task {_visible(task)}'s lease is for worktree "
-                              f"{_visible(cur['worktree'])}, not {_visible(top)}; pass "
-                              f"{_sh('--worktree', 'path:' + cur['worktree'])}.")
-            handoff = cur["handoff"]
-            if not handoff:
-                raise self._r3()
-            ex = None
-            if handoff["kind"] == "local":
-                rp = os.path.realpath(top)
-                ex = os.path.relpath(handoff["ref"], rp) if handoff["ref"].startswith(rp + os.sep) else None
-            stamp = _worktree_stamp(top, ex)
-            why = wfowner.stamp_diff(cur["stamp"], stamp)
-            if why:
-                raise Refused(f"the worktree changed since task {_visible(task)} was released at "
-                              f"{_ts(cur['released_at'])}: {why}. Someone may still be writing. "
-                              "If the change is intended, release again so the handoff "
-                              "describes it.")
-            if handoff["kind"] == "local":
-                data = _read_handoff_file(handoff["ref"], top)
-                if data is None or hashlib.sha256(data).hexdigest() != handoff["sha256"]:
-                    raise Refused(f"the handoff {_visible(handoff['ref'])} changed, is missing or "
-                                  "is no longer a regular file inside the worktree (no symlink) "
-                                  f"since task {_visible(task)} was released; release again.")
-                label = "verified"
-            else:
-                _check_github_handoff(handoff["ref"], top, task)
-                label = "attested, content not checked"
-        self.branch = stamp["branch"]
-        self.base = stamp["head"]
-        self._state = ("clean" if not stamp["dirty"]
-                       else f"uncommitted changes, fingerprint {stamp['fingerprint']}")
-        return handoff, label
-
-    def _r3(self):
-        t = _visible(self.task)
-        d = _handoff_default(self.task)
-        ref = f"<comment URL or {d}>" if d else "<comment URL>"
-        return Refused(f"no verified handoff for task {t}. Write the handoff (task-handoff "
-                       f"skill), then run {_sh('aw', 'release', self.task, '--handoff', ref, '--apply')} "
-                       "in its worktree, and rerun this command.")
+    def _verdict(self, doc):
+        return _takeover_verdict(self.home, self.env, self.task, self.ck, doc, self.path,
+                                 self.repo)
 
     # -- the locked step, right before orca runs
     def wrap(self, budget_reserve):
@@ -4338,13 +4366,18 @@ class _Fence:
                     raise Refused(f"the worktree {_visible(self.top)} changed while this command "
                                   "ran (it no longer names the checkout that was checked); "
                                   "nothing was launched. Rerun it.")
-                _cross_task(self.home, self.env, self.key, self.path, self.repo, self.top)
                 if self.verified:  # the checkout and the handoff may have changed since check
-                    again, _label = self._verify(doc)
+                    verdict, why, again, stamp, _label = self._verdict(doc)
+                    if verdict != "yes":
+                        raise Refused(why)
                     if {k: v for k, v in again.items() if k != "at"} != {
-                            k: v for k, v in self.inherited.items() if k != "at"}:
-                        raise Refused(f"the handoff of task {_visible(self.task)} changed while "
-                                      "this command ran; nothing was launched. Rerun it.")
+                            k: v for k, v in self.inherited.items() if k != "at"} \
+                            or stamp != self.stamp:
+                        raise Refused(f"the handoff or the worktree of task "
+                                      f"{_visible(self.task)} changed while this command ran; "
+                                      "nothing was launched. Rerun it.")
+                else:
+                    _cross_task(self.home, self.env, self.key, self.path, self.repo, self.top)
                 if self.via == "start":
                     self.existing = self._existing_worktrees()
                     self.branch_taken = self._branch_exists()
@@ -4497,8 +4530,10 @@ def _owner_docs(home: Path, env: dict) -> list:
     d = _owners_dir(home, env)
     try:
         names = sorted(n for n in os.listdir(d) if n.endswith(".json"))
-    except OSError:
+    except FileNotFoundError:
         return []
+    except OSError as exc:  # an unreadable directory is not an empty one
+        return [("owners", None, f"cannot list {d.name}: {exc.strerror or 'error'}")]
     out = []
     for n in names:
         try:
@@ -4576,42 +4611,6 @@ def _task_from_branch(branch: str | None) -> str | None:
     return None
 
 
-def _handoff_match(cur: dict, top: str, key: str | None = None, held=None
-                   ) -> tuple[str, str | None]:
-    """(verdict, reason): would a switch into this worktree accept the release? The verdict is
-    yes, no or unknown. `key` is the worktree's identity; `held` runs the check that no other
-    task holds the checkout and raises Refused when one does."""
-    if cur["status"] != "released" or not cur["stamp"]:
-        return "unknown", "the lease is still active, nothing was released"
-    h = cur["handoff"]
-    if not h:
-        return "unknown", "released without a handoff"
-    if key and cur["key"] and cur["key"] != key:
-        return "no", (f"the lease is for worktree {cur['worktree']}, not {top}")
-    if held:
-        try:
-            held()
-        except Refused as exc:
-            return "no", str(exc).split(";")[0]
-    exclude = None
-    if h["kind"] == "local":
-        realtop = os.path.realpath(top)
-        if (h["ref"] + os.sep).startswith(realtop + os.sep):
-            exclude = os.path.relpath(h["ref"], realtop)
-        data = _read_handoff_file(h["ref"], top)
-        if data is None:
-            return "no", ("the handoff file is missing or unreadable, or no longer a regular "
-                          "file inside the worktree (no symlink)")
-        if hashlib.sha256(data).hexdigest() != h["sha256"]:
-            return "no", "the handoff file changed since the release"
-    try:
-        now = _worktree_stamp(top, exclude)
-    except Refused as exc:
-        return "unknown", str(exc).split(";")[0]
-    why = wfowner.stamp_diff(cur["stamp"], now)
-    return ("no", why) if why else ("yes", None)
-
-
 def cmd_task_status(args, env: dict, home: Path) -> int:
     session = args.session
     if session is not None and not CONTEXT_SESSION.match(session):
@@ -4644,10 +4643,21 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
     out["owner"] = ({"state": "unreadable", "reason": reason} if reason else
                     {"state": "none"} if cur is None else
                     {"state": cur["status"], **_lease_view(cur, time.time())})
-    match, why = ("unknown", "no ownership record") if cur is None else (
-        ("unknown", "the ownership record is unreadable") if reason else _handoff_match(
-            cur, top, key, lambda: _cross_task(home, env, key, _owner_file(home, env, scope),
-                                               repo, top, unbound=False)))
+    if reason:
+        match, why = "unknown", "the ownership record is unreadable"
+    else:
+        try:
+            match, why, *_rest = _takeover_verdict(home, env, task, ck, doc,
+                                                   _owner_file(home, env, scope), repo)
+        except Refused as exc:
+            match, why = "unknown", str(exc).split(" (", 1)[-1].split(");")[0]
+        if match == "active":
+            match = "unknown"
+        elif match == "no" and (cur is None or not cur["handoff"]):
+            match = "unknown"  # nothing was released: not a changed state
+            why = "no ownership record" if cur is None else "released without a handoff"
+        elif match == "yes":
+            why = None
     if match == "no":
         code = CHANGES
     h = cur["handoff"] if cur else None
