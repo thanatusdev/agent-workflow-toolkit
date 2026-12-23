@@ -86,8 +86,18 @@ class OwnerTests(unittest.TestCase):
                          "0123456789abcdef", "/w", "1:2", "x")
         wfowner.check(d)
         self.assertEqual((d["current"]["launch"], d["current"]["worktree"],
-                          d["current"]["branch"]), ("unknown", "/w", "issue/59"))
+                          d["current"]["branch"]), ("unknown", "/w", "x"))  # the observed one
         self.assertIsNone(wfowner.rollback(d, "0123456789abcdef", None))
+
+    def test_bind_records_the_observed_branch_and_base(self):
+        d = self.doc()
+        self.assertIsNone(d["current"]["base"])
+        bound = wfowner.bind(d, "0123456789abcdef", "/w", "1:2", "issue/59-2", H2)
+        wfowner.check(bound)
+        self.assertEqual((bound["current"]["branch"], bound["current"]["base"]),
+                         ("issue/59-2", H2))
+        kept = wfowner.bind(bound, "0123456789abcdef", "/w", "1:2", None)  # no base given: kept
+        self.assertEqual((kept["current"]["branch"], kept["current"]["base"]), (None, H2))
 
     def test_force_moves_active_to_history(self):
         d = self.doc()

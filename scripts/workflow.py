@@ -4216,6 +4216,7 @@ class _Fence:
         self.top = self.key = self.snap = self.prev = self.inherited = self.base = None
         self.ck = ck  # the checkout the command pinned (None: `start`, whose worktree is not made)
         self.existing = None
+        self.branch_taken = False  # the requested branch existed when the start reserved
         self.verified = False
         self.note = ""
         self.lease_id = _lease_id()
@@ -4346,6 +4347,7 @@ class _Fence:
                                       "this command ran; nothing was launched. Rerun it.")
                 if self.via == "start":
                     self.existing = self._existing_worktrees()
+                    self.branch_taken = self._branch_exists()
                 new = wfowner.lease(self.lease_id, self.via, self.role, self.agent, self.model,
                                     self.effort, self.selector, self.top, self.key, self.branch,
                                     self.base, int(time.time()), self.inherited, self.existing)
@@ -4388,6 +4390,15 @@ class _Fence:
             keys.append(f"{st.st_dev}:{st.st_ino}")
         keys = sorted(set(keys))
         return keys if len(keys) <= EXISTING_MAX else None
+
+    def _branch_exists(self) -> bool:
+        """Whether the branch a start asks for exists now. Orca then suffixes the name, so the
+        branch it made is `<requested>-<n>`. Unknown counts as not existing: only the exact name
+        then binds."""
+        if not self.repo or not self.branch:
+            return False
+        r = _own_git(Path(self.repo), "rev-parse", "--verify", "-q", f"refs/heads/{self.branch}")
+        return r is not None and r.returncode == 0
 
     def _rollback(self) -> None:
         with _owner_lock(self.home, self.env):
@@ -4444,7 +4455,11 @@ class _Fence:
                   f"{_sh('aw', 'release', t, '--worktree', 'path:' + _main_checkout(self.repo), '--apply')}.")
 
     def _resolve_new(self):
-        """((top, key, branch) of the checkout the start made, None) or (None, why not)."""
+        """((top, key, branch, base) of the checkout the start made, None) or (None, why not).
+        Orca names the worktree by a lookup the toolkit cannot confirm, so the result binds only
+        when git shows it is the checkout this start made: of this repository, not there when the
+        start began, on the branch the start asked for (or its `-<n>` suffix, only when the
+        requested name was taken), with a readable HEAD."""
         target = _selector_repo(self.selector, self.env)
         if target is None:
             return None, "orca did not say where it is"
@@ -4458,7 +4473,16 @@ class _Fence:
         if self.existing is None or key in self.existing:
             return None, "it existed before this start began, or the worktrees that existed " \
                          "were not recorded"
-        return (top, key, _bounded(_own_git_text(Path(top), "branch", "--show-current"))), None
+        seen = _bounded(_own_git_text(Path(top), "branch", "--show-current"))
+        want = self.branch
+        if not (seen and want and (seen == want or (
+                self.branch_taken and re.fullmatch(re.escape(want) + r"-[0-9]{1,6}", seen)))):
+            return None, (f"its branch is {_visible(seen) if seen else 'not a branch'}, not the "
+                          f"requested {_visible(want)}")
+        head = _own_git_text(Path(top), "rev-parse", "HEAD")
+        if not (head and re.fullmatch(HEAD_PATTERN, head)):
+            return None, "its HEAD cannot be read"
+        return (top, key, seen, head), None
 
 
 # ----- `aw sessions` and `aw status`: read-only views of the ownership records

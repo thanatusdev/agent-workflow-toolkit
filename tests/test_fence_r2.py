@@ -149,5 +149,61 @@ class PinnedCheckoutTests(OwnerFiles):
         self.assertEqual((cur["worktree"], cur["key"]), tuple(wf._checkout(a)[:2]))
 
 
+class StartBindingTests(OwnerFiles):
+    """RC4 (F3): a start binds to the checkout the name lookup gave only when git shows it is the
+    one the start made; the lease records the branch and HEAD observed there."""
+
+    def setUp(self):
+        super().setUp()
+        self.real_orca()
+
+    def other_orca(self, suffix):
+        """`worktree create` makes the branch `<requested>-2` instead of `<requested>`."""
+        (self.bin / "orca").write_text(tf.BINDING_ORCA.replace(
+            '-b "$br" "$d"', '-b "$br-2" "$d"' if suffix else '-b "$br" "$d"'))
+
+    def test_a_lookup_that_lands_on_another_new_checkout_does_not_bind(self):
+        nested = self.tmp / "nested.sh"
+        nested.write_text('"$GIT" -C "$ROOT" worktree add -q -b other-br "$WTS/other"\n')
+        self.env.update(NESTED=str(nested), NEST_OUT=str(self.tmp / "nest.out"),
+                        SHOW_PATH=str(self.wts / "other"))
+        self.ok("start", "t1", "codex", "do", "it")
+        cur = self.record("t1")["current"]
+        self.assertIsNone(cur["key"])  # the fence stays provisional
+        self.assertIsNotNone(cur["existing"])
+        self.assertTrue((self.wts / "other").is_dir() and (self.wts / "t1").is_dir())
+        # a second task cannot take t1's real checkout while the start is unbound
+        self.handed_off_in(self.wts / "t1", "t2")
+        out = self.refused("switch", "t2", "claude", "--worktree", f"path:{self.wts / 't1'}")
+        self.assertIn("may be the one task t1 is creating", out)
+        self.assertEqual(self.launches(), 1)
+
+    def test_a_suffixed_branch_binds_as_observed_when_the_requested_one_existed(self):
+        tw.git(self.root, "branch", "task/t1")
+        self.other_orca(True)
+        self.env.pop("SHOW_PATH", None)
+        self.ok("start", "t1", "codex", "do", "it")
+        cur = self.record("t1")["current"]
+        self.assertEqual(cur["branch"], "task/t1-2")
+        self.assertEqual(cur["key"], wf._checkout(self.wts / "t1").key)
+        self.assertIsNone(cur["existing"])
+        self.assertEqual(cur["base"], wf.git(self.wts / "t1", "rev-parse", "HEAD"))
+        self.assertRegex(cur["base"], r"^[0-9a-f]{40}$")
+
+    def test_a_suffixed_branch_does_not_bind_when_the_requested_one_did_not_exist(self):
+        self.other_orca(True)
+        out = self.ok("start", "t1", "codex", "do", "it")
+        cur = self.record("t1")["current"]
+        self.assertIsNone(cur["key"])
+        self.assertIn("its branch is task/t1-2, not the requested task/t1", out)
+
+    def test_the_exact_branch_binds_and_records_the_base(self):
+        self.ok("start", "t1", "codex", "do", "it")
+        cur = self.record("t1")["current"]
+        self.assertEqual((cur["branch"], cur["key"]),
+                         ("task/t1", wf._checkout(self.wts / "t1").key))
+        self.assertEqual(cur["base"], wf.git(self.wts / "t1", "rev-parse", "HEAD"))
+
+
 if __name__ == "__main__":
     unittest.main()

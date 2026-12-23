@@ -207,11 +207,14 @@ def mark(doc: dict, lease_id: str, launch: str) -> dict:
     return dict(doc, current=dict(_own(doc, lease_id), launch=launch))
 
 
-def bind(doc: dict, lease_id: str, worktree: str, key: str, branch: str | None) -> dict:
-    """Record which worktree a `start` lease launched into, once it is known."""
+def bind(doc: dict, lease_id: str, worktree: str, key: str, branch: str | None,
+         base: str | None = None) -> dict:
+    """Record which worktree a `start` lease launched into, once it is known. The branch is the
+    one observed there (not the one requested: Orca may suffix a taken name); `base` is the
+    observed HEAD, kept as it was when none is given."""
     cur = _own(doc, lease_id)
-    return dict(doc, current=dict(cur, worktree=worktree, key=key, existing=None,
-                                  branch=cur["branch"] or branch))
+    return dict(doc, current=dict(cur, worktree=worktree, key=key, existing=None, branch=branch,
+                                  base=base if base is not None else cur["base"]))
 
 
 def rollback(doc: dict, lease_id: str, previous: dict | None) -> dict | None:
