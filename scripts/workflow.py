@@ -3817,23 +3817,73 @@ def _ts(t) -> str:
     return dt.datetime.fromtimestamp(int(t), dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
 
 
-def _launch_text(cur: dict) -> str:
+def _launch_path(owner_path: Path) -> Path:
+    """The lock a launching process holds from writing `launch: pending` until it records the
+    outcome. It is never deleted, and a dead process leaves it free."""
+    return owner_path.with_suffix(".launch")
+
+
+def _launch_busy(owner_path: Path) -> bool:
+    """Whether a process is launching under this record right now: its launch lock is held.
+    Creates nothing (a missing file is free). Where flock is missing nothing can be told, so
+    nothing is held; any other failure counts as busy, which only refuses a takeover."""
+    try:
+        import fcntl
+    except ImportError:
+        return False
+    try:
+        fd = os.open(_launch_path(owner_path), os.O_RDONLY | _NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return True
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _doc_busy(home: Path, env: dict, doc: dict | None) -> bool:
+    """Whether the record's current lease is a launch some process is still making."""
+    cur = doc["current"] if doc else None
+    return bool(cur and cur["status"] == "active" and cur["launch"] == "pending"
+                and cur["via"] != "release" and _launch_busy(_owner_file(home, env, doc["scope"])))
+
+
+def _launch_text(cur: dict, busy: bool = False) -> str:
     """What a lease says about its launch. A lease made by `release` never launched anything, so
-    it has no launch to have been interrupted; a start or switch still pending was."""
+    it has no launch to have been interrupted; a start or switch still pending was, unless the
+    process that holds its launch lock is still at it."""
     if cur["via"] == "release":
         return "launch none"
-    return f"launch {cur['launch']}" + (
-        " (launch outcome not recorded: aw stopped during the launch)"
-        if cur["launch"] == "pending" else "")
+    if cur["launch"] != "pending":
+        return f"launch {cur['launch']}"
+    return "launch pending (" + ("aw is launching it now" if busy else
+                                 "launch outcome not recorded: aw stopped during the launch") + ")"
 
 
-def _lease_line(cur: dict) -> str:
+def _lease_line(cur: dict, busy: bool = False) -> str:
     """The one summary of a lease that every message, `sessions` and `status` print."""
     return _visible(
         f"{cur['status']} {cur['agent'] or 'unknown agent'} {cur['model'] or 'default'} effort "
         f"{cur['effort'] or 'default'}, lease {cur['lease'][:8]} since {_ts(cur['acquired_at'])} "
-        f"(aw {cur['via']}), {_launch_text(cur)}"
+        f"(aw {cur['via']}), {_launch_text(cur, busy)}"
         f", worktree {cur['worktree'] or 'unresolved'}, session reference: not recorded")
+
+
+def _busy_refusal(task: str, cur: dict) -> Refused:
+    t = _visible(task)
+    return Refused(f"task {t} is being launched by another aw process right now (lease "
+                   f"{cur['lease'][:8]}, launch pending). Wait for it to finish, then check "
+                   f"{_sh('aw', 'status', task)}. Do not release or force it while it runs. "
+                   "Nothing was recorded or launched.")
 
 
 def _handoff_default(task: str) -> str | None:
@@ -3999,6 +4049,9 @@ def cmd_release(args, env: dict, home: Path) -> int:
             raise Refused(f"task {_visible(task)}'s lease is for worktree "
                           f"{_visible(cur['worktree'])}, not {_visible(top)}; pass "
                           f"{_sh('--worktree', 'path:' + cur['worktree'])}.")
+        if cur and cur["status"] == "active" and cur["launch"] == "pending" \
+                and _launch_busy(path):
+            raise _busy_refusal(task, cur)
         inherited = cur and cur["status"] == "active" and cur["handoff"]
         want = args.handoff
         reuse = bool(not want and inherited and cur["launch"] != "started")
@@ -4030,6 +4083,8 @@ def cmd_release(args, env: dict, home: Path) -> int:
                 raise Refused(f"task {_visible(task)}'s ownership changed while this command "
                               f"ran (now: {_lease_line(again['current']) if again else 'none'}); "
                               "nothing was recorded. Rerun it.")
+            if _doc_busy(home, env, again):  # the launcher may still spawn: leave its lease be
+                raise _busy_refusal(task, again["current"])
             _cross_task(home, env, key, path, repo, top, unbound=False)
             _write_owner(path, new)
     cur = new["current"]
@@ -4091,7 +4146,9 @@ def _target_arg(path: str | None, selector: str | None = None) -> str:
     return f"path:{path}" if path else (selector or "path:<its path>")
 
 
-def _owner_refusal_active(task: str, cur: dict, sel: str) -> Refused:
+def _owner_refusal_active(task: str, cur: dict, sel: str, busy: bool = False) -> Refused:
+    if busy:  # its launcher is still running: nothing to recover yet
+        return _busy_refusal(task, cur)
     wt = cur["worktree"]
     check = _sh("git", "-C", wt, "status") if wt else "git status in its worktree"
     own = _sh("aw", "release", task, "--handoff", "<URL or path>", "--apply")
@@ -4141,14 +4198,15 @@ def _cross_task(home: Path, env: dict, key: str | None, own: Path | None,
         cur = doc["current"] if doc else None
         if not cur or cur["status"] != "active":
             continue
+        line = _lease_line(cur, _doc_busy(home, env, doc))
         if unresolved:
             raise Refused(f"the worktree cannot be resolved to a git checkout, and task "
-                          f"{_visible(doc['task'])} has an active writer ({_lease_line(cur)}), "
+                          f"{_visible(doc['task'])} has an active writer ({line}), "
                           "so aw cannot rule out a second writer in it. Use path:<dir> of an "
                           "existing checkout, or release that task first.")
         if cur["key"] == key:
             raise Refused(f"worktree {_visible(cur['worktree'])} is held by task "
-                          f"{_visible(doc['task'])} ({_lease_line(cur)}); one writer per "
+                          f"{_visible(doc['task'])} ({line}); one writer per "
                           f"worktree. Use this task's own worktree, or release task "
                           f"{_visible(doc['task'])} first.")
         if unbound and cur["key"] is None and doc["repo"] == repo_s and (
@@ -4156,7 +4214,7 @@ def _cross_task(home: Path, env: dict, key: str | None, own: Path | None,
             t = _visible(doc["task"])
             raise Refused(
                 f"this worktree may be the one task {t} is creating: its aw start lease "
-                f"({_lease_line(cur)}) has no worktree yet and this one did not exist when it "
+                f"({line}) has no worktree yet and this one did not exist when it "
                 f"began. Wait for that launch to finish and rerun. If it already finished and "
                 f"this is task {t}'s worktree, run "
                 f"{_sh('aw', 'release', doc['task'], '--worktree', 'path:' + (top or main), '--apply')}"
@@ -4288,6 +4346,7 @@ class _Fence:
         self.note = ""
         self.lease_id = _lease_id()
         self.forcing = False
+        self.launch_fd = None  # the launch lock, held from the pending lease to the outcome
 
     # -- read-only check
     def check(self, dry_run: bool) -> None:
@@ -4313,8 +4372,9 @@ class _Fence:
             if cur and cur["status"] == "active":
                 verdict = "active"
         if verdict == "active":
-            if not self.force:
-                raise _owner_refusal_active(self.task, cur, self.selector)
+            busy = cur["launch"] == "pending" and _launch_busy(self.path)
+            if busy or not self.force:
+                raise _owner_refusal_active(self.task, cur, self.selector, busy)
             self.forcing = True
             if not dry_run:  # a dry run asks nobody and writes nothing
                 self.force(self, cur)  # a person's confirmation, or Refused
@@ -4354,56 +4414,112 @@ class _Fence:
 
     # -- the locked step, right before orca runs
     def wrap(self, budget_reserve):
+        """The reserve order: the budget first (it may block for a long time and has written
+        nothing of ours), then the launch lock, then the owner lock for the last checks and the
+        pending lease. The launch lock stays held until `after` records the outcome, so no
+        command takes over a lease whose launcher can still spawn."""
         def reserve():
-            with _owner_lock(self.home, self.env):
-                doc = _read_task_owner(self.path, self.task, self.repo)
-                if _owner_sig(doc) != self.snap:
-                    raise Refused(f"task {_visible(self.task)}'s ownership changed while this "
-                                  f"command ran (now: "
-                                  f"{_lease_line(doc['current']) if doc else 'none'}); nothing "
-                                  "was launched. Rerun it.")
-                if self.ck is not None and _checkout(self.top) != self.ck:
-                    raise Refused(f"the worktree {_visible(self.top)} changed while this command "
-                                  "ran (it no longer names the checkout that was checked); "
-                                  "nothing was launched. Rerun it.")
-                if self.verified:  # the checkout and the handoff may have changed since check
-                    verdict, why, again, stamp, _label = self._verdict(doc)
-                    if verdict != "yes":
-                        raise Refused(why)
-                    if {k: v for k, v in again.items() if k != "at"} != {
-                            k: v for k, v in self.inherited.items() if k != "at"} \
-                            or stamp != self.stamp:
-                        raise Refused(f"the handoff or the worktree of task "
-                                      f"{_visible(self.task)} changed while this command ran; "
-                                      "nothing was launched. Rerun it.")
-                else:
-                    _cross_task(self.home, self.env, self.key, self.path, self.repo, self.top)
-                if self.via == "start":
-                    self.existing = self._existing_worktrees()
-                    self.branch_taken = self._branch_exists()
-                new = wfowner.lease(self.lease_id, self.via, self.role, self.agent, self.model,
-                                    self.effort, self.selector, self.top, self.key, self.branch,
-                                    self.base, int(time.time()), self.inherited, self.existing)
-                self.prev = doc
-                if self.forcing:
-                    _write_owner(self.path, wfowner.force(doc, new))
-                else:
-                    _write_owner(self.path, wfowner.acquire(doc, new, self.task, self.scope,
-                                                            self.repo))
+            undo_budget = budget_reserve() if budget_reserve else None
             try:
-                undo_budget = budget_reserve() if budget_reserve else None
+                self._take_launch_lock()
+                try:
+                    self._reserve_owner()
+                except BaseException:
+                    self._close_launch()
+                    raise
             except BaseException:
-                self._rollback()
+                if undo_budget:
+                    undo_budget()  # outside both locks
                 raise
 
             def undo():
                 try:
+                    self._rollback()
+                finally:
+                    self._close_launch()
                     if undo_budget:
                         undo_budget()
-                finally:
-                    self._rollback()
             return undo
         return reserve
+
+    def _take_launch_lock(self) -> None:
+        try:
+            import fcntl
+        except ImportError:  # no flock here: a pending lease cannot be told from a live launch
+            return
+        _ensure_owners_dir(self.path.parent)
+        try:
+            fd = os.open(_launch_path(self.path),
+                         os.O_RDWR | os.O_CREAT | _NOFOLLOW | os.O_NONBLOCK, 0o600)
+        except OSError as exc:
+            raise Refused(f"cannot open the launch lock {_visible(_launch_path(self.path))} "
+                          f"({exc.strerror or 'error'}); nothing was recorded or launched.") \
+                from None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise Refused(f"{_visible(_launch_path(self.path))} is not a regular file; "
+                              "nothing was recorded or launched.")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                doc = _read_task_owner(self.path, self.task, self.repo)
+                cur = doc["current"] if doc else None
+                if cur and cur["status"] == "active":
+                    raise _busy_refusal(self.task, cur) from None
+                raise Refused(f"task {_visible(self.task)} is being launched by another aw "
+                              "process right now. Wait for it to finish, then check "
+                              f"{_sh('aw', 'status', self.task)}. Nothing was recorded or "
+                              "launched.") from None
+            except OSError as exc:
+                raise Refused(f"cannot lock {_visible(_launch_path(self.path))} "
+                              f"({exc.strerror or 'error'}); nothing was recorded or launched.") \
+                    from None
+        except BaseException:
+            os.close(fd)
+            raise
+        self.launch_fd = fd
+
+    def _close_launch(self) -> None:
+        fd, self.launch_fd = self.launch_fd, None
+        if fd is not None:
+            os.close(fd)
+
+    def _reserve_owner(self) -> None:
+        with _owner_lock(self.home, self.env):
+            doc = _read_task_owner(self.path, self.task, self.repo)
+            if _owner_sig(doc) != self.snap:
+                raise Refused(f"task {_visible(self.task)}'s ownership changed while this "
+                              f"command ran (now: "
+                              f"{_lease_line(doc['current']) if doc else 'none'}); nothing "
+                              "was launched. Rerun it.")
+            if self.ck is not None and _checkout(self.top) != self.ck:
+                raise Refused(f"the worktree {_visible(self.top)} changed while this command "
+                              "ran (it no longer names the checkout that was checked); "
+                              "nothing was launched. Rerun it.")
+            if self.verified:  # the checkout and the handoff may have changed since check
+                verdict, why, again, stamp, _label = self._verdict(doc)
+                if verdict != "yes":
+                    raise Refused(why)
+                if {k: v for k, v in again.items() if k != "at"} != {
+                        k: v for k, v in self.inherited.items() if k != "at"} \
+                        or stamp != self.stamp:
+                    raise Refused(f"the handoff or the worktree of task "
+                                  f"{_visible(self.task)} changed while this command ran; "
+                                  "nothing was launched. Rerun it.")
+            else:
+                _cross_task(self.home, self.env, self.key, self.path, self.repo, self.top)
+            if self.via == "start":
+                self.existing = self._existing_worktrees()
+                self.branch_taken = self._branch_exists()
+            new = wfowner.lease(self.lease_id, self.via, self.role, self.agent, self.model,
+                                self.effort, self.selector, self.top, self.key, self.branch,
+                                self.base, int(time.time()), self.inherited, self.existing)
+            self.prev = doc
+            if self.forcing:
+                _write_owner(self.path, wfowner.force(doc, new))
+            else:
+                _write_owner(self.path, wfowner.acquire(doc, new, self.task, self.scope,
+                                                        self.repo))
 
     def _existing_worktrees(self) -> list | None:
         """The worktrees of the repository that exist now (device:inode), or None when they
@@ -4449,6 +4565,8 @@ class _Fence:
             self._after(rc)
         except (Refused, wfowner.Conflict, OSError) as exc:
             print(f"ownership: could not record the launch outcome ({_visible(exc)})")
+        finally:
+            self._close_launch()
 
     def _after(self, rc: int) -> None:
         bound, problem = None, None
@@ -4543,9 +4661,10 @@ def _owner_docs(home: Path, env: dict) -> list:
     return out
 
 
-def _lease_view(c: dict, now: float) -> dict:
+def _lease_view(c: dict, now: float, busy: bool = False) -> dict:
     wt = c["worktree"]
-    return {"status": c["status"], "launch": c["launch"], "via": c["via"], "role": c["role"],
+    return {"status": c["status"], "launch": c["launch"], "launching": busy, "via": c["via"],
+            "role": c["role"],
             "agent": c["agent"], "model": c["model"], "effort": c["effort"], "lease": c["lease"],
             "acquired_at": c["acquired_at"], "released_at": c["released_at"], "worktree": wt,
             "branch": c["branch"], "stamp": c["stamp"], "forced": c["forced"],
@@ -4558,7 +4677,7 @@ def _session_text(task: str, scope: str, v: dict) -> str:
     return _visible(
         f"{task} {scope.rsplit('@', 1)[-1]}: {v['status']} {v['agent'] or 'unknown agent'} "
         f"{v['model'] or 'default'} effort {v['effort'] or 'default'}, lease {v['lease'][:8]} "
-        f"since {_ts(v['acquired_at'])} (aw {v['via']}), {_launch_text(v)}, worktree "
+        f"since {_ts(v['acquired_at'])} (aw {v['via']}), {_launch_text(v, v['launching'])}, worktree "
         f"{v['worktree'] or 'unresolved'}, handoff "
         f"{v['handoff']['kind'] if v['handoff'] else 'none'}; stale: "
         f"{', '.join(v['stale']) or 'no'}")
@@ -4580,7 +4699,8 @@ def cmd_sessions(args, env: dict, home: Path) -> int:
         if repo is not None and doc["repo"] != repo:
             continue
         entry = {"task": doc["task"], "scope": doc["scope"], "repo": doc["repo"],
-                 "retries": doc["retries"], **_lease_view(doc["current"], now)}
+                 "retries": doc["retries"],
+                 **_lease_view(doc["current"], now, _doc_busy(home, env, doc))}
         if args.history:
             entry["history"] = [{**_lease_view(h, now), "ended": h["ended"]}
                                 for h in doc["history"]]
@@ -4642,7 +4762,9 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
     cur = doc["current"] if doc else None
     out["owner"] = ({"state": "unreadable", "reason": reason} if reason else
                     {"state": "none"} if cur is None else
-                    {"state": cur["status"], **_lease_view(cur, time.time())})
+                    {"state": cur["status"],
+                                            **_lease_view(cur, time.time(),
+                                                          _doc_busy(home, env, doc))})
     if reason:
         match, why = "unknown", "the ownership record is unreadable"
     else:
@@ -4702,7 +4824,7 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
         f"(HEAD {stt['head'][:9]}, {'dirty' if stt['dirty'] else 'clean'})" if "head" in stt
         else f"(state unreadable: {_visible(stt['error'])})"))
     print("owner: " + (f"unreadable ({_visible(reason)})" if reason else
-                       "none" if cur is None else _lease_line(cur)))
+                       "none" if cur is None else _lease_line(cur, _doc_busy(home, env, doc))))
     if h:
         label = _handoff_label(h)
         print(f"handoff: {label}; matches the worktree: {match}"

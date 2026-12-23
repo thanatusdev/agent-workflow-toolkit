@@ -49,7 +49,7 @@ class SessionsTests(FenceBase):
         self.assertEqual([s["task"] for s in doc["sessions"]], ["t1", "t2"])
         keys = {"task", "scope", "repo", "status", "launch", "via", "role", "agent", "model",
                 "effort", "lease", "acquired_at", "released_at", "worktree", "branch", "stamp",
-                "handoff", "stale", "retries", "forced"}
+                "handoff", "stale", "retries", "forced", "launching"}
         self.assertEqual(set(doc["sessions"][0]), keys)
         self.assertEqual(doc["sessions"][1]["status"], "active")
         self.assertEqual(doc["unreadable"], [])

@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -332,6 +334,128 @@ class VerdictTests(OwnerFiles):
                 self.assertEqual(h["matches"] == "yes", dry == wf.OK, (h, out))
                 self.assertEqual(code == wf.CHANGES, h["matches"] == "no", h)
                 git(self.root, "status", "--porcelain")  # the fixtures leave the repo usable
+
+
+class LaunchLockTests(OwnerFiles):
+    """RC2 (F2): from the pending lease to the recorded outcome the launching process holds a
+    flock, and no command takes the lease over while it is held. Real aw processes."""
+
+    def setUp(self):
+        super().setUp()
+        self.go = self.tmp / "go"
+        (self.bin / "orca").write_text(tf.FAKE_ORCA.replace(
+            '[ -n "$ORCA_SLEEP" ] && sleep "$ORCA_SLEEP"',
+            'while [ -n "$GO" ] && [ ! -e "$GO" ]; do sleep 0.05; done'))
+        self.proc_env = dict(self.env, PATH=f"{self.bin}:{os.environ['PATH']}")
+        self.procs = []
+        self.addCleanup(self.reap)
+
+    def reap(self):
+        self.go.touch()
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+            try:
+                p.communicate()
+            except ValueError:  # already collected by the test
+                pass
+
+    def switch_proc(self, task="t1", block=False):
+        env = dict(self.proc_env, **({"GO": str(self.go)} if block else {}))
+        p = subprocess.Popen(
+            [sys.executable, str(tf.SCRIPT), "switch", task, "claude", "--home", str(self.home),
+             "--worktree", f"path:{self.root}"], env=env, cwd=self.root,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.procs.append(p)
+        return p
+
+    def wait_for(self, cond, what, seconds=20):
+        end = time.time() + seconds
+        while time.time() < end:
+            if cond():
+                return
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for {what}")
+
+    def released(self, task="t1"):
+        self.started(task)
+        self.handed_off(task)
+        return self.launches()
+
+    def test_a_recovery_during_the_budget_wait_cannot_let_two_launchers_through(self):
+        before = self.released()
+        ledger = wf._scope_file(self.home, self.env, wf._task_scope("t1", self.root))
+        with wf._locked(ledger):  # the budget wait of both switches is open-ended
+            a = self.switch_proc()
+            time.sleep(2)
+            self.assertIsNone(a.poll(), "switch A should wait for the budget ledger")
+            code, out = self.cli("release", "t1", "--worktree", f"path:{self.root}", "--apply")
+            self.assertEqual(code, wf.OK, out)
+            self.assertIn("already released", out)  # nothing was written yet: nothing to recover
+            b = self.switch_proc()
+            time.sleep(2)
+        outs = [p.communicate(timeout=60)[0] for p in (a, b)]
+        self.assertEqual(sorted([a.returncode, b.returncode]), [wf.OK, wf.REFUSED], outs)
+        self.assertEqual(self.launches(), before + 1)
+
+    def test_a_live_launcher_cannot_be_released_forced_or_mistaken_for_a_dead_one(self):
+        before = self.released()
+        a = self.switch_proc(block=True)
+        self.wait_for(lambda: self.launches() == before + 1, "switch A to reach orca")
+        self.assertEqual(self.record()["current"]["launch"], "pending")
+        code, out = self.cli("release", "t1", "--worktree", f"path:{self.root}", "--apply")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("is being launched by another aw process right now", out)
+        self.assertEqual(self.record()["current"]["status"], "active")
+        code, out = self.cli("sessions")
+        self.assertIn("launch pending (aw is launching it now)", out)
+        self.assertNotIn("aw stopped", out)
+        self.assertIn("aw is launching it now", self.cli("status", "t1")[1])
+        with mock.patch.object(wf, "_confirm_force") as confirm:
+            out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}",
+                               "--force")
+        confirm.assert_not_called()  # nobody is asked to force a live launch
+        self.assertIn("is being launched by another aw process right now", out)
+        self.go.touch()
+        out = a.communicate(timeout=60)[0]
+        self.assertEqual(a.returncode, wf.OK, out)
+        self.assertEqual(self.record()["current"]["launch"], "started")
+        self.assertEqual(self.launches(), before + 1)
+
+    def test_a_launcher_that_died_can_be_recovered_without_force(self):
+        before = self.released()
+        a = self.switch_proc(block=True)
+        self.wait_for(lambda: self.launches() == before + 1, "switch A to reach orca")
+        a.kill()
+        self.go.touch()  # the orphaned fake orca (it holds A's pipe) and later launches finish
+        a.communicate()
+        code, out = self.cli("sessions")
+        self.assertIn("aw stopped during the launch", out)
+        self.assertNotIn("aw is launching it now", out)
+        code, out = self.cli("release", "t1", "--worktree", f"path:{self.root}", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(self.record()["current"]["status"], "released")
+        self.ok("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.assertEqual(self.launches(), before + 2)
+
+    def test_dry_runs_create_no_launch_lock(self):
+        self.ok("start", "t9", "codex", "x", "--dry-run")
+        self.assertFalse(self.owners().exists())
+        self.handed_off("t2")
+        self.ok("switch", "t2", "claude", "--worktree", f"path:{self.root}", "--dry-run")
+        self.ok("sessions")
+        self.ok("status", "t2")
+        self.assertEqual([p.name for p in self.owners().glob("*.launch")], [])
+
+    def test_a_launch_lock_that_is_not_a_regular_file_refuses_the_launch(self):
+        self.released()
+        self.path().with_suffix(".launch").unlink()
+        os.mkfifo(self.path().with_suffix(".launch"))
+        before = self.launches()
+        out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.assertIn(".launch is not a regular file", out)
+        self.assertEqual(self.launches(), before)
+        self.assertEqual(self.record()["current"]["status"], "released")
 
 
 if __name__ == "__main__":

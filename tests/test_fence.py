@@ -609,7 +609,8 @@ class ConcurrencyTests(FenceBase):
         self.assertEqual(self.launches(), 2)  # the start, and exactly one takeover
         loser = outs[0] if procs[0].returncode else outs[1]
         self.assertTrue("ownership changed while this command ran" in loser
-                        or "active writer" in loser, loser)
+                        or "active writer" in loser
+                        or "is being launched by another aw process" in loser, loser)
 
 
 class PromptAndPrivacyTests(FenceBase):
