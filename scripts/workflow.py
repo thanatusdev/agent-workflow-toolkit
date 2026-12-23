@@ -3436,9 +3436,11 @@ def _owner_file(home: Path, env: dict, scope: str) -> Path:
 
 
 def _owner_unreadable(path, reason) -> Refused:
-    return Refused(f"ownership record {_visible(path)} is unreadable ({_visible(reason)}), so aw "
-                   "cannot tell who is writing. Inspect it; remove it only if no agent is "
-                   "writing in that task's worktree.")
+    exc = Refused(f"ownership record {_visible(path)} is unreadable ({_visible(reason)}), so aw "
+                  "cannot tell who is writing. Inspect it; remove it only if no agent is "
+                  "writing in that task's worktree.")
+    exc.reason = str(reason)
+    return exc
 
 
 def _read_owner(path: Path) -> dict | None:
@@ -4080,6 +4082,221 @@ class _Fence:
         except Refused:
             return None
         return top, key, _bounded(_git_text(Path(top), "branch", "--show-current"))
+
+
+# ----- `aw sessions` and `aw status`: read-only views of the ownership records
+FENCING_LEVELS = ("fencing: aw start and aw switch against a lease aw took: supported; "
+                  "aw review: advisory (never a writer); agents started outside aw: unavailable "
+                  "(see orca agent list --worktree <sel>); handing over: advisory (release is "
+                  "unauthenticated); whether the old process stopped: manual")
+
+
+def _owner_docs(home: Path, env: dict) -> list:
+    """[(file name, doc or None, reason or None)] for every record. Creates nothing."""
+    d = _owners_dir(home, env)
+    try:
+        names = sorted(n for n in os.listdir(d) if n.endswith(".json"))
+    except OSError:
+        return []
+    out = []
+    for n in names:
+        try:
+            out.append((n, _read_owner(d / n), None))
+        except Refused as exc:
+            out.append((n, None, getattr(exc, "reason", None) or "unreadable"))
+    return out
+
+
+def _lease_view(c: dict, now: float) -> dict:
+    wt = c["worktree"]
+    return {"status": c["status"], "launch": c["launch"], "via": c["via"], "role": c["role"],
+            "agent": c["agent"], "model": c["model"], "effort": c["effort"], "lease": c["lease"],
+            "acquired_at": c["acquired_at"], "released_at": c["released_at"], "worktree": wt,
+            "branch": c["branch"], "stamp": c["stamp"], "forced": c["forced"],
+            "handoff": ({k: c["handoff"][k] for k in ("kind", "ref", "checked")}
+                        if c["handoff"] else None),
+            "stale": wfowner.stale(c, now, wt is None or os.path.isdir(wt))}
+
+
+def _session_text(task: str, scope: str, v: dict) -> str:
+    return _visible(
+        f"{task} {scope.rsplit('@', 1)[-1]}: {v['status']} {v['agent'] or 'unknown agent'} "
+        f"{v['model'] or 'default'} effort {v['effort'] or 'default'}, lease {v['lease'][:8]} "
+        f"since {_ts(v['acquired_at'])} (aw {v['via']}), launch {v['launch']}, worktree "
+        f"{v['worktree'] or 'unresolved'}, handoff "
+        f"{v['handoff']['kind'] if v['handoff'] else 'none'}; stale: "
+        f"{', '.join(v['stale']) or 'no'}")
+
+
+def cmd_sessions(args, env: dict, home: Path) -> int:
+    repo = None
+    if not args.all:
+        repo = _repo_root(Path.cwd())
+        if repo is None:
+            raise Refused("not in a git repository; run it inside one or pass --all")
+    now = time.time()
+    sessions, bad = [], []
+    for name, doc, reason in _owner_docs(home, env):
+        if doc is None:
+            bad.append({"file": name, "reason": reason})
+            continue
+        if repo is not None and doc["repo"] != str(repo):
+            continue
+        entry = {"task": doc["task"], "scope": doc["scope"], "repo": doc["repo"],
+                 "retries": doc["retries"], **_lease_view(doc["current"], now)}
+        if args.history:
+            entry["history"] = [{**_lease_view(h, now), "ended": h["ended"]}
+                                for h in doc["history"]]
+        sessions.append(entry)
+    if args.json:
+        print(json.dumps({"version": 1, "sessions": sessions, "unreadable": bad},
+                         ensure_ascii=True, sort_keys=True))
+    else:
+        for s in sessions:
+            print(_session_text(s["task"], s["scope"], s))
+            for h in s.get("history", []):
+                print(_visible(f"  earlier: {h['agent'] or 'unknown agent'} lease "
+                               f"{h['lease'][:8]} since {_ts(h['acquired_at'])}, ended "
+                               f"{h['ended']}"))
+        for b in bad:
+            print(_visible(f"{b['file']}: unreadable ({b['reason']})"))
+        if not sessions and not bad:
+            print("no sessions recorded" + ("" if args.all else " for this repository"))
+    return CHANGES if bad else OK
+
+
+def _task_from_branch(branch: str | None) -> str | None:
+    """The hook's rules: issue/<n> (n a plain positive number) or task/<id>; else none."""
+    for pat in (r"issue/([1-9][0-9]{0,9})", r"task/([A-Za-z0-9][A-Za-z0-9._-]{0,63})"):
+        m = re.fullmatch(pat, branch or "")
+        if m:
+            return issue_number(m.group(1)) or m.group(1)
+    return None
+
+
+def _handoff_match(cur: dict, top: str) -> tuple[str, str | None]:
+    """(verdict, reason): does the worktree still match what the release recorded? The verdict
+    is yes, no or unknown."""
+    if cur["status"] != "released" or not cur["stamp"]:
+        return "unknown", "the lease is still active, nothing was released"
+    h = cur["handoff"]
+    if not h:
+        return "unknown", "released without a handoff"
+    exclude = None
+    if h["kind"] == "local":
+        real = os.path.realpath(h["ref"])
+        realtop = os.path.realpath(top)
+        if (real + os.sep).startswith(realtop + os.sep):
+            exclude = os.path.relpath(real, realtop)
+        try:
+            with open(real, "rb") as fh:
+                digest = hashlib.sha256(fh.read(HANDOFF_MAX + 1)).hexdigest()
+        except OSError:
+            return "no", "the handoff file is missing or unreadable"
+        if digest != h["sha256"]:
+            return "no", "the handoff file changed since the release"
+    try:
+        now = _worktree_stamp(top, exclude)
+    except Refused as exc:
+        return "unknown", str(exc).split(";")[0]
+    why = wfowner.stamp_diff(cur["stamp"], now)
+    return ("no", why) if why else ("yes", None)
+
+
+def cmd_task_status(args, env: dict, home: Path) -> int:
+    session = args.session
+    if session is not None and not CONTEXT_SESSION.match(session):
+        raise Refused("--session must be 1 to 64 letters, digits, `_` or `-`")
+    target = _resolve_target(args, env)
+    top, key = _worktree_identity(target)
+    task = args.task_id
+    if task is None:
+        task = _task_from_branch(_bounded(_git_text(Path(top), "branch", "--show-current")))
+        if task is None:
+            raise Refused("no task: give an ID or run it on an issue/<n> or task/<id> branch")
+    task = issue_number(task) or task
+    if not issue_number(args.task_id or ""):
+        check_task_id(task)
+    repo = _repo_root(Path(top))
+    scope = _task_scope(task, repo)
+    code = OK
+    out: dict = {"version": 1, "task": task, "worktree": top}
+    try:
+        st = _worktree_stamp(top)
+        out["state"] = {"head": st["head"], "branch": st["branch"], "dirty": st["dirty"]}
+    except Refused as exc:
+        out["state"] = {"error": str(exc).split(" (", 1)[-1].split(");")[0]}
+    reason = None
+    try:
+        doc = _read_owner(_owner_file(home, env, scope))
+    except Refused as exc:
+        doc, reason = None, getattr(exc, "reason", None) or "unreadable"
+        code = CHANGES
+    cur = doc["current"] if doc else None
+    out["owner"] = ({"state": "unreadable", "reason": reason} if reason else
+                    {"state": "none"} if cur is None else
+                    {"state": cur["status"], **_lease_view(cur, time.time())})
+    match, why = ("unknown", "no ownership record") if cur is None else (
+        ("unknown", "the ownership record is unreadable") if reason else _handoff_match(cur, top))
+    if match == "no":
+        code = CHANGES
+    h = cur["handoff"] if cur else None
+    out["handoff"] = ({"kind": h["kind"], "ref": h["ref"], "checked": h["checked"],
+                       "matches": match, "reason": why} if h else
+                      {"kind": None, "matches": match, "reason": why})
+    ctx = "not recorded (pass --session K)"
+    out["context"] = None
+    if session:
+        try:
+            cs = _read_context_state(state_dir(home, env), session)
+        except Refused as exc:
+            cs, ctx = None, f"unreadable ({exc})"
+        if cs:
+            out["context"] = {k: cs.get(k) for k in ("tokens", "strategy", "compactions",
+                                                     "observed_at")}
+            ctx = (f"tokens {cs.get('tokens', 'unknown')}, strategy {cs['strategy'] or 'none'}, "
+                   f"compactions {cs['compactions']}, observed {_ts(cs['observed_at'])}")
+        elif cs is None and not ctx.startswith("unreadable"):
+            ctx = f"no observation recorded for session {session}"
+    out["context_text"] = ctx
+    try:
+        bctx = _budget_ctx(args, env, home, Path(top))
+        led = _read_budget_json(_scope_file(home, env, scope), "budget ledger")
+        n = len(led.get("launches", [])) if isinstance(led.get("launches"), list) else 0
+        out["budget"] = {"profile": bctx["profile"], "mode": bctx["mode"], "launches": n}
+        btext = (f"profile {bctx['profile']}, mode {bctx['mode']}; this task: {n} launches "
+                 "(aw usage for limits)")
+    except Refused as exc:
+        out["budget"] = {"error": str(exc)}
+        btext = f"unreadable ({exc})"
+    out["cache"] = "unavailable (no cache measurement yet)"
+    out["other_agents"] = "not visible to aw; orca agent list --worktree <sel>"
+    if args.json:
+        out.pop("context_text")
+        print(json.dumps(out, ensure_ascii=True, sort_keys=True))
+        return code
+    stt = out["state"]
+    print(f"task: {_visible(task)}")
+    print(f"worktree: {_visible(top)} " + (
+        f"(HEAD {stt['head'][:9]}, {'dirty' if stt['dirty'] else 'clean'})" if "head" in stt
+        else f"(state unreadable: {_visible(stt['error'])})"))
+    print("owner: " + (f"unreadable ({_visible(reason)})" if reason else
+                       "none" if cur is None else _lease_line(cur)))
+    if h:
+        label = _handoff_label(h)
+        print(f"handoff: {label}; matches the worktree: {match}"
+              + (f" ({_visible(why)})" if why else "")
+              + ("" if h["kind"] == "local" else "; GitHub comment not read"))
+    else:
+        print(f"handoff: none; matches the worktree: {match}"
+              + (f" ({_visible(why)})" if why else ""))
+    print(f"context: {_visible(ctx)}")
+    print("cache: " + out["cache"])
+    print("budget: " + _visible(btext))
+    print("other agents: " + out["other_agents"].replace("<sel>", _visible(
+        f"path:{top}")))
+    print(FENCING_LEVELS.replace("<sel>", _visible(f"path:{top}")))
+    return code
 
 
 # --------------------------------------------------------------------------- bounded review
@@ -6356,6 +6573,19 @@ def build_parser() -> argparse.ArgumentParser:
                         "issues/<n>#issuecomment-<id> URL of the ## Handoff comment")
     p.add_argument("--apply", action="store_true", help="write (default: dry run)")
     p.add_argument("--json", action="store_true", help="print one JSON object")
+    p = common(sub.add_parser("sessions", help="list the recorded writers (leases) of this "
+                                               "repository: read-only"), targets=False)
+    p.add_argument("--all", action="store_true", help="every repository, not just this one")
+    p.add_argument("--history", action="store_true", help="also the earlier leases of each task")
+    p.add_argument("--json", action="store_true", help="print one JSON object")
+    p = common(sub.add_parser("status", help="who owns a task's worktree, whether its handoff "
+                                             "still matches, context and budget: read-only"),
+               targets=False)
+    p.add_argument("task_id", nargs="?", help="default: from the issue/<n> or task/<id> branch")
+    p.add_argument("--worktree", help="orca worktree selector (default: the current directory)")
+    p.add_argument("--session", metavar="K", help="session key of a recorded context observation")
+    p.add_argument("--profile", help="budget profile to show (default: the configured one)")
+    p.add_argument("--json", action="store_true", help="print one JSON object")
     p = common(sub.add_parser("exec", help="run a command; print small output verbatim, else an "
                                            "excerpt and the path of the full output (put the "
                                            "command after --); exits with the command's code"),
@@ -6534,7 +6764,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         handler = {"check-global": cmd_check_global, "backups": cmd_backups,
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release,
+                   "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
                    "review": cmd_review, "review-gate": cmd_review_gate,
                    "review-record": cmd_review_record, "install-extras": cmd_install_extras,
                    "workflow": cmd_workflow}[args.cmd]
