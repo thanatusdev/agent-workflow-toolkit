@@ -65,6 +65,29 @@ class Base(unittest.TestCase):
         self.codex = self.home / ".codex" / "AGENTS.md"
         self.gemini = self.home / ".gemini" / "GEMINI.md"
 
+    def work(self):
+        """The git checkout a test runs in (`root` or `repo`, whichever the class made)."""
+        return getattr(self, "root", None) or self.repo
+
+    def free(self, task):
+        """Yield the task's lease with no handoff (a person releasing a stopped writer)."""
+        code, out = self.cli("release", task, "--worktree", f"path:{self.work()}", "--apply")
+        self.assertEqual(code, wf.OK, out)
+
+    def handed_off(self, task, text=None):
+        """The writer's handoff step: write a HANDOFF.md naming the state, then really release."""
+        top = wf.git(self.work(), "rev-parse", "--show-toplevel")
+        path = Path(top) / "docs" / "agent" / "tasks" / task.lstrip("#") / "HANDOFF.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        branch = wf.git(self.work(), "branch", "--show-current")
+        head = wf.git(self.work(), "rev-parse", "HEAD")
+        self._handoffs = getattr(self, "_handoffs", 0) + 1  # each handoff is a new one (R13)
+        path.write_text(text or f"Worktree / branch: {branch}\nHEAD: {head[:9]} (or dirty)\n"
+                                f"Handoff number {self._handoffs}\n")
+        code, out = self.cli("release", task, "--worktree", f"path:{self.work()}",
+                             "--handoff", str(path), "--apply")
+        self.assertEqual(code, wf.OK, out)
+
     def cli(self, *argv, env=None):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -1094,6 +1117,8 @@ class RoutingBase(Base):
         self.repo = self.tmp / "proj"
         self.repo.mkdir()
         git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+            "commit", "-q", "--allow-empty", "-m", "init")
         cwd = os.getcwd()
         os.chdir(self.repo)
         self.addCleanup(os.chdir, cwd)
@@ -1394,11 +1419,19 @@ class RoleStartTests(RoutingBase):
 
 class ConfiguredRoleTests(RoleStartTests):
     """#57 addendum: review, switch and plain start default to the configured roles."""
+    handed: set
+
+    def setUp(self):
+        super().setUp()
+        self.handed = set()
     ROLES = {"roles": {
         "implementer": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "medium"},
         "reviewer": {"provider": "claude", "model": "claude-opus-5-5", "effort": "high"}}}
 
     def dry(self, *argv):
+        if argv[0] == "switch":  # a switch needs the old writer's verified handoff
+            self.handed_off(argv[1]) if argv[1] not in self.handed else None
+            self.handed.add(argv[1])
         code, out = self.cli(*argv, "--dry-run")
         return code, out
 
@@ -1446,6 +1479,8 @@ class ConfiguredRoleTests(RoleStartTests):
 
     def test_agent_after_an_option_still_parses(self):
         for cmd in ("review", "switch"):
+            if cmd == "switch":
+                self.handed_off("57")
             code, out = self.cli(cmd, "57", "--dry-run", "codex")
             self.assertEqual((code, self.opts(out)["agent"]), (wf.OK, "codex"), out)
 
@@ -1819,6 +1854,9 @@ class OrcaShortcutTests(Base):
         doc = self.root / "docs/agent/MULTI_AGENT.md"
         doc.parent.mkdir(parents=True)
         doc.write_text("**Takeover**\n```\nCustom takeover <ID>.\n```\n")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "doc")
+        self.handed_off("t3")
         self.assertEqual(self.cli("switch", "t3", "claude")[0], wf.OK)
         args = self.orca_args()
         self.assertEqual(args[:2], ["agent", "launch"])
@@ -1944,6 +1982,7 @@ class OrcaShortcutTests(Base):
         env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1"}
         self.assertEqual(self.cli("review", "t3", "codex")[0], wf.OK)
         self.assertEqual(self.orca_args()[:2], ["agent", "launch"])
+        self.handed_off("t3")
         self.assertEqual(self.cli("switch", "t3", "claude", env=env)[0], wf.OK)
         self.assertEqual(self.orca_args()[:2], ["agent", "launch"])  # takeover is not supervised
 
@@ -1952,8 +1991,10 @@ class OrcaShortcutTests(Base):
         args = self.orca_args()
         self.assertEqual(args[args.index("--model") + 1], "opusplan")
         self.assertEqual(args[args.index("--effort") + 1], "high")
+        self.free("t")
         self.assertEqual(self.cli("start", "t", "claude", "x", "--model", "sonnet")[0], wf.OK)
         self.assertEqual(self.orca_args()[self.orca_args().index("--model") + 1], "sonnet")
+        self.free("t")
         self.assertEqual(self.cli("start", "t", "codex", "x")[0], wf.OK)
         self.assertNotIn("--model", self.orca_args())
         self.assertEqual(self.cli("review", "t", "claude")[0], wf.OK)
@@ -1966,6 +2007,7 @@ class OrcaShortcutTests(Base):
         self.assertEqual(args[args.index("--model") + 1], "claude-sonnet-5-5")
         self.assertEqual(args[args.index("--effort") + 1], "medium")
         self.assertIn("Task t: x", args[args.index("--prompt") + 1])
+        self.free("t")
         code, out = self.cli("start", "t", "--kind", "fix", "--effort", "high", "x")
         self.assertEqual(code, wf.OK, out)
         args = self.orca_args()
@@ -1973,6 +2015,7 @@ class OrcaShortcutTests(Base):
         self.assertEqual(args[args.index("--model") + 1], "gpt-6.2-sol")
         self.assertEqual(args[args.index("--effort") + 1], "high")
         # an agent whose effort path is unchecked (gemini): model passed, effort advisory
+        self.free("t")
         code, out = self.cli("start", "t", "--kind", "fix", "--agent", "gemini", "--model", "m",
                              "--effort", "high", "x")
         self.assertEqual(code, wf.OK, out)
@@ -2043,6 +2086,7 @@ class OrcaShortcutTests(Base):
 
     def test_start_switch_review_with_an_issue_number(self):
         for ref in ("42", "#42"):
+            self.free("42") if ref == "#42" else None
             code, out = self.cli("start", ref, "codex")
             self.assertEqual(code, wf.OK, out)
             args = self.orca_args()
@@ -2053,10 +2097,12 @@ class OrcaShortcutTests(Base):
             self.assertIn("`gh issue view 42 --comments`", opt("--prompt"))
             self.assertNotIn("Also from me", opt("--prompt"))
             self.assertIn("aw switch 42 <agent>", out)
+        self.free("42")
         self.cli("start", "42", "codex", "only", "the", "API", "part", "--grill")
         prompt = self.orca_args()[-1]
         self.assertIn("Also from me: only the API part", prompt)
         self.assertIn("the issue body for a GitHub task", prompt)
+        self.handed_off("42")
         self.assertEqual(self.cli("switch", "#42", "claude")[0], wf.OK)
         args = self.orca_args()
         self.assertEqual(args[args.index("--worktree") + 1], "name:issue-42")
@@ -2245,6 +2291,7 @@ class OrcaShortcutTests(Base):
     def test_start_grill_adds_the_interview_step(self):
         self.assertEqual(self.cli("start", "g1", "codex", "x")[0], wf.OK)
         self.assertNotIn("grilling", self.orca_args()[-1])
+        self.free("g1")
         code, out = self.cli("start", "g1", "codex", "x", "--grill")
         self.assertEqual(code, wf.OK, out)
         prompt = self.orca_args()[-1]
@@ -6073,11 +6120,20 @@ class BudgetCommandTests(Base):
         exe.chmod(0o755)
         self.env["AGENT_WORKFLOW_STATE_DIR"] = str(self.tmp / "state")
         self.env.pop("AW_PROFILE", None)
+        self.repo = self.tmp / "proj"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+            "commit", "-q", "--allow-empty", "-m", "init")
+        cwd = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, cwd)
 
     def launches(self):
         return len(self.log.read_text().splitlines()) if self.log.exists() else 0
 
     def switch(self, *extra, task="22"):
+        self.handed_off(task)  # the previous writer's release, so only the budget is under test
         return self.cli("switch", task, "codex", *extra)
 
     def test_header_comes_first_and_labels_limits(self):
@@ -6285,7 +6341,7 @@ class BudgetCommandTests(Base):
         out = self.cli("start", "22", "--kind", "fix", "--dry-run")[1]
         self.assertLess(out.index("profile:"), out.index("Route fix"))
         out = self.switch("--dry-run")[1]
-        self.assertLess(out.index("profile:"), out.index("Before switching"))
+        self.assertLess(out.index("profile:"), out.index("ownership:"))  # replaces the old preamble
 
     # ---- reviewer findings, round 3
     def repo_with_cap(self, name, cap):

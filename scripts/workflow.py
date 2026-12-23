@@ -1684,7 +1684,7 @@ REVIEW_NOTE = ("\n<base> is the Base recorded in TASK.md or the latest handoff; 
 
 
 def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
-              supervised: bool = False, reserve=None) -> int:
+              supervised: bool = False, reserve=None, after=None) -> int:
     line = "$ " + " ".join(shlex.quote(c) for c in cmd)
     if supervised:  # a temp path the terminal cannot encode must not stop the launch
         enc = getattr(sys.stdout, "encoding", None) or "utf-8"
@@ -1707,6 +1707,8 @@ def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
         if not supervised:  # the shortcut launches keep their earlier behaviour
             raise
         raise Refused(f"could not run {exe_name}: {exc}; nothing was launched")
+    if after:
+        after(rc)
     if rc != 0:
         print(f"orca exited with status {rc}")
         return REFUSED
@@ -3131,15 +3133,23 @@ def cmd_start(args, env: dict, home: Path) -> int:
                            (ROLE_BUDGET.get(args.role, "implementer") if args.role
                             else KIND_ROLES.get(args.kind, "implementer")),
                            args.agent, args.task_id, repo)
+    task = n or args.task_id
+    fence = _Fence(env, home, task, _task_scope(args.task_id, repo), repo, "start",
+                   (ROLE_BUDGET.get(args.role, "implementer") if args.role
+                    else KIND_ROLES.get(args.kind, "implementer")),
+                   args.agent, args.model, args.effort, f"name:{name}", branch)
+    fence.check(None, args.dry_run)
+    reserve = fence.wrap(reserve)
     if route_line:
         print(route_line)  # after the budget summary, which comes first
     for note in dropped:
         print(note)
-    rc = _run_orca(cmd, env, args.dry_run, reserve=reserve)
+    rc = _run_orca(cmd, env, args.dry_run, reserve=reserve, after=fence.after)
     if rc == OK:
         tid = n or args.task_id
-        print(f"Next: aw switch {tid} <agent> to hand it over, "
-              f"aw review {tid} <agent> for an independent review.")
+        print(f"Next: when it stops, it runs aw release {tid} --handoff <comment URL or "
+              f"HANDOFF.md path> --apply; then aw switch {tid} <agent>, or aw review {tid} "
+              "<agent>.")
     return rc
 
 
@@ -3194,6 +3204,8 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
               ctx: dict | None = None, role_line: str | None = None,
               cfg_role: str | None = None) -> int:
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
+    if role == "takeover":
+        _check_selector(selector)
     # the budget and ledger are the target repo's; with a context already printed, that context's
     # repo is the target, so one launch never mixes two lookups
     target = (Path(ctx["repo"]) if ctx["repo"] else None) if ctx else _selector_repo(
@@ -3207,11 +3219,20 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
     supervised = role == "reviewer" and any(env.get(v) for v in ORCA_SESSION_ENVS)
     dropped = _degrade(args)
-    # An agent's own workspace is "current"; a derived name:<worktree> may not exist.
-    cmd = None if supervised else _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
     reserve = _budget_gate(args, env, home, _task_scope(args.task_id, target),
                            "reviewer" if role == "reviewer" else "implementer", args.agent,
                            args.task_id, target, ctx)
+    fence = None
+    if role == "takeover":  # a writer: fenced like `start`
+        repo = _repo_root(target) if target else None
+        fence = _Fence(env, home, issue_number(args.task_id) or args.task_id,
+                       _task_scope(args.task_id, target), repo, "switch", "takeover", args.agent,
+                       args.model, args.effort, selector)
+        fence.check(target, args.dry_run)
+        reserve = fence.wrap(reserve)
+        prompt += fence.note
+    # An agent's own workspace is "current"; a derived name:<worktree> may not exist.
+    cmd = None if supervised else _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
     if role_line:
         print(role_line)
     if preamble:
@@ -3221,7 +3242,8 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
     if supervised:
         return _run_worker(args.worktree or "current", args.agent, args.model, args.effort, prompt,
                            env, args.dry_run, reserve)
-    return _run_orca(cmd, env, args.dry_run, reserve=reserve)
+    return _run_orca(cmd, env, args.dry_run, reserve=reserve,
+                     after=fence.after if fence else None)
 
 
 # Orca documents no single "inside an agent session" marker. ORCA_TERMINAL_HANDLE is documented
@@ -3265,9 +3287,7 @@ def _unlink_quietly(path: str) -> None:
 
 
 def cmd_switch(args, env: dict, home: Path) -> int:
-    return _relaunch(args, env, "takeover", SWITCH_NOTE, home, cfg_role="implementer", preamble=
-                     "Before switching: the current agent has written its handoff (task-handoff "
-                     "skill) and has stopped, so two agents never edit the same worktree.")
+    return _relaunch(args, env, "takeover", SWITCH_NOTE, home, cfg_role="implementer")
 
 
 CI_POLL_SECONDS = 30
@@ -3778,6 +3798,247 @@ def _owner_sig(doc: dict | None):
 def _release_changed(old: dict, new: dict) -> bool:
     a, b = old["current"], new["current"]
     return any(a[k] != b[k] for k in ("status", "stamp", "handoff", "worktree", "key"))
+
+
+# ----- fencing the launchers: one active writer per task and per worktree
+def _owner_refusal_active(task: str, cur: dict, sel: str) -> Refused:
+    wt = _visible(cur["worktree"] or sel)
+    return Refused(
+        f"task {_visible(task)} already has an active writer: {_lease_line(cur)}. If it is "
+        f"still working, let it finish: it writes its handoff and runs aw release "
+        f"{_visible(task)} --handoff <URL or path> --apply. If it stopped without releasing: "
+        f"check git -C {wt} status, write or check the handoff, then run aw release "
+        f"{_visible(task)} --worktree path:{wt} --handoff <URL or path> --apply yourself. "
+        "A person who knows its process is gone can rerun with --force at a terminal. Agents: "
+        "do not release or force another agent's lease; report this message.")
+
+
+def _cross_task(home: Path, env: dict, key: str | None, own: Path) -> None:
+    """R2: another task's active lease on the same checkout. Another task's unreadable record
+    is skipped here (`aw sessions` lists it)."""
+    if not key:
+        return
+    d = _owners_dir(home, env)
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return
+    for name in names:
+        p = d / name
+        if p == own or not name.endswith(".json"):
+            continue
+        try:
+            doc = _read_owner(p)
+        except Refused:
+            continue
+        cur = doc["current"] if doc else None
+        if cur and cur["status"] == "active" and cur["key"] == key:
+            raise Refused(f"worktree {_visible(cur['worktree'])} is held by task "
+                          f"{_visible(doc['task'])} ({_lease_line(cur)}); one writer per "
+                          f"worktree. Use this task's own worktree, or release task "
+                          f"{_visible(doc['task'])} first.")
+
+
+class _Fence:
+    """Ownership of one launch: check (read-only), reserve (locked compare-and-swap, right
+    before orca runs), after (record the outcome). A dry run only checks."""
+
+    def __init__(self, env, home, task, scope, repo, via, role, agent, model, effort,
+                 selector, branch=None, force=None):
+        self.env, self.home, self.task, self.scope = env, home, task, scope
+        self.repo, self.via, self.role = repo, via, role
+        self.agent, self.model, self.effort = agent, model, effort
+        self.selector, self.branch, self.force = selector, branch, force
+        self.path = _owner_file(home, env, scope)
+        self.top = self.key = self.snap = self.prev = self.inherited = self.base = None
+        self.note = ""
+        self.lease_id = _lease_id()
+        self.forcing = False
+
+    # -- read-only check
+    def check(self, target: Path | None, dry_run: bool) -> None:
+        if not self.selector.isprintable() or len(self.selector) > 1024:
+            raise Refused("the worktree selector must be printable text of at most 1024 "
+                          "characters")
+        doc = _read_owner(self.path)
+        self.snap = _owner_sig(doc)
+        if target is not None:
+            self.top, self.key = _worktree_identity(target)
+        elif self.via == "switch" and not dry_run:
+            raise Refused(f"cannot resolve the worktree {_visible(self.selector)} to a git "
+                          "checkout, so ownership cannot be fenced; nothing was recorded or "
+                          "launched. Check the selector or use path:<dir>.")
+        _cross_task(self.home, self.env, self.key, self.path)
+        cur = doc["current"] if doc else None
+        if cur and cur["status"] == "active":
+            if not self.force:
+                raise _owner_refusal_active(self.task, cur, self.selector)
+            self.forcing = True
+            self.force(self, cur)  # a person's confirmation, or Refused
+        if self.via == "start":
+            print("ownership: new lease for task " + _visible(self.task) + " (the writer runs "
+                  "aw release before the next aw switch)")
+            return
+        if self.top is None:
+            print("ownership: not checked (worktree not resolved in a dry run)")
+            return
+        if self.forcing:
+            print("ownership: --force confirmed; the active lease will be replaced")
+            print("handoff: none checked (forced)")
+            return
+        handoff, label = self._verify(doc)
+        self.inherited = handoff
+        print(f"ownership: {_lease_line(cur) if cur else 'no record'} -> new lease")
+        print(f"handoff: {_handoff_label(handoff)} ({label})")
+        self.note = ("\naw checked the handoff " + handoff["ref"] + ": it matches branch "
+                     f"{self.branch or 'detached'} at HEAD {self.base[:9]} "
+                     f"({self._state}). Skip the state comparison in Taking over step 2, "
+                     "continue from its Pending actions, and don't redo work or checks it "
+                     "reports as done.")
+
+    def _verify(self, doc):
+        top, key, task = self.top, self.key, self.task
+        cur = doc["current"] if doc else None
+        if cur is None:
+            if issue_number(task):
+                raise self._r3()
+            handoff, stamp = _handoff_ref(None, top, task, lambda ex: _worktree_stamp(top, ex))
+            if not handoff:
+                raise self._r3()
+            label = "verified by content, no release record"
+        else:
+            if cur["key"] and cur["key"] != key:
+                raise Refused(f"task {_visible(task)}'s lease is for worktree "
+                              f"{_visible(cur['worktree'])}, not {_visible(top)}; pass "
+                              f"--worktree path:{_visible(cur['worktree'])}.")
+            handoff = cur["handoff"]
+            if not handoff:
+                raise self._r3()
+            ex = None
+            if handoff["kind"] == "local":
+                rp = os.path.realpath(top)
+                ex = os.path.relpath(handoff["ref"], rp) if handoff["ref"].startswith(rp + os.sep) else None
+            stamp = _worktree_stamp(top, ex)
+            why = wfowner.stamp_diff(cur["stamp"], stamp)
+            if why:
+                raise Refused(f"the worktree changed since task {_visible(task)} was released at "
+                              f"{_ts(cur['released_at'])}: {why}. Someone may still be writing. "
+                              "If the change is intended, release again so the handoff "
+                              "describes it.")
+            if handoff["kind"] == "local":
+                try:
+                    with open(handoff["ref"], "rb") as fh:
+                        ok = hashlib.sha256(fh.read(HANDOFF_MAX + 1)).hexdigest() == handoff["sha256"]
+                except OSError:
+                    ok = False
+                if not ok:
+                    raise Refused(f"the handoff {_visible(handoff['ref'])} changed or is missing "
+                                  f"since task {_visible(task)} was released; release again.")
+                label = "verified"
+            else:
+                label = "attested, content not checked"
+        self.branch = stamp["branch"]
+        self.base = stamp["head"]
+        self._state = ("clean" if not stamp["dirty"]
+                       else f"uncommitted changes, fingerprint {stamp['fingerprint']}")
+        return handoff, label
+
+    def _r3(self):
+        t = _visible(self.task)
+        d = _handoff_default(self.task) or "<comment URL>"
+        return Refused(f"no verified handoff for task {t}. Write the handoff (task-handoff "
+                       f"skill), then run aw release {t} --handoff <comment URL or {d}> "
+                       "--apply in its worktree, and rerun this command.")
+
+    # -- the locked step, right before orca runs
+    def wrap(self, budget_reserve):
+        def reserve():
+            with _owner_lock(self.home, self.env):
+                doc = _read_owner(self.path)
+                if _owner_sig(doc) != self.snap:
+                    raise Refused(f"task {_visible(self.task)}'s ownership changed while this "
+                                  f"command ran (now: "
+                                  f"{_lease_line(doc['current']) if doc else 'none'}); nothing "
+                                  "was launched. Rerun it.")
+                _cross_task(self.home, self.env, self.key, self.path)
+                new = wfowner.lease(self.lease_id, self.via, self.role, self.agent, self.model,
+                                    self.effort, self.selector, self.top, self.key, self.branch,
+                                    self.base, int(time.time()), self.inherited)
+                self.prev = doc
+                scope_repo = str(self.repo) if self.repo else None
+                if self.forcing:
+                    _write_owner(self.path, wfowner.force(doc, new))
+                else:
+                    _write_owner(self.path, wfowner.acquire(doc, new, self.task, self.scope,
+                                                            scope_repo))
+            try:
+                undo_budget = budget_reserve() if budget_reserve else None
+            except BaseException:
+                self._rollback()
+                raise
+
+            def undo():
+                try:
+                    if undo_budget:
+                        undo_budget()
+                finally:
+                    self._rollback()
+            return undo
+        return reserve
+
+    def _rollback(self) -> None:
+        with _owner_lock(self.home, self.env):
+            doc = _read_owner(self.path)
+            if doc and doc["current"]["lease"] == self.lease_id:
+                prev = wfowner.rollback(doc, self.lease_id, self.prev)
+                if prev is None:
+                    _unlink_owner(self.path)
+                else:
+                    _write_owner(self.path, prev)
+
+    # -- after orca returned
+    def after(self, rc: int) -> None:
+        try:
+            self._after(rc)
+        except (Refused, wfowner.Conflict, OSError) as exc:
+            print(f"ownership: could not record the launch outcome ({_visible(exc)})")
+
+    def _after(self, rc: int) -> None:
+        bound = None
+        if rc == 0 and self.top is None:  # `start` made the worktree: find it now
+            bound = self._resolve_new()
+        with _owner_lock(self.home, self.env):
+            doc = _read_owner(self.path)
+            if not doc or doc["current"]["lease"] != self.lease_id:
+                print("ownership: the lease changed during the launch; not updated")
+                return
+            doc = wfowner.mark(doc, self.lease_id, "started" if rc == 0 else "unknown")
+            if bound:
+                doc = wfowner.bind(doc, self.lease_id, *bound)
+            _write_owner(self.path, doc)
+        if rc != 0:
+            t, sel = _visible(self.task), _visible(self.selector)
+            if self.inherited:
+                again = (f"aw release {t} --worktree {sel} --handoff "
+                         f"{_visible(self.inherited['ref'])} --apply")
+            else:
+                again = f"aw release {t} --worktree path:{_visible(self.repo)} --apply"
+            print(f"ownership kept: orca exited with status {rc} after the launch began, so an "
+                  f"agent may be running. If none started (orca agent list --worktree {sel}), "
+                  f"run {again} and then rerun the command that failed.")
+        elif self.top is None and not bound:
+            print("ownership: the new worktree could not be resolved; the lease is recorded by "
+                  "task only until aw release or aw switch finds it")
+
+    def _resolve_new(self):
+        target = _selector_repo(self.selector, self.env)
+        if target is None:
+            return None
+        try:
+            top, key = _worktree_identity(target)
+        except Refused:
+            return None
+        return top, key, _bounded(_git_text(Path(top), "branch", "--show-current"))
 
 
 # --------------------------------------------------------------------------- bounded review

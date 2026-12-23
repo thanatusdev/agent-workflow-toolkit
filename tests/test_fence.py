@@ -1,0 +1,571 @@
+"""Fencing `aw start` and `aw switch` with ownership leases (issue #59). Temp dirs, a fake HOME and
+a fake orca only: no real agent is ever launched."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_workflow as tw  # noqa: E402
+
+wf = tw.wf
+wfowner = wf.wfowner
+SCRIPT = Path(wf.__file__).resolve()
+
+# every launch appends its arguments and a marker; ORCA_SLEEP holds the launch, ORCA_EXIT fails it
+FAKE_ORCA = ('#!/bin/sh\n' + tw.SHOW_OK + '\n'
+             'for a in "$@"; do printf \'%s\\n--\\n\' "$a"; done >> "$ORCA_LOG"\n'
+             'echo "==LAUNCH==" >> "$ORCA_LOG"\n'
+             '[ -n "$ORCA_SLEEP" ] && sleep "$ORCA_SLEEP"\n'
+             'exit "${ORCA_EXIT:-0}"\n')
+
+
+class FenceBase(tw.Base):
+    def setUp(self):
+        super().setUp()
+        self.log = self.tmp / "orca.log"
+        orca = self.bin / "orca"
+        orca.write_text(FAKE_ORCA)
+        orca.chmod(0o755)
+        self.env["ORCA_LOG"] = str(self.log)
+        self.root = self.tmp / "repo"
+        self.root.mkdir()
+        tw.git(self.root, "init", "-q", "-b", "main")
+        self.commit("init")
+        cwd = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, cwd)
+
+    def commit(self, msg="c"):
+        tw.git(self.root, "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+               "commit", "-q", "--allow-empty", "-m", msg)
+
+    def launches(self):
+        return self.log.read_text().count("==LAUNCH==") if self.log.exists() else 0
+
+    def last_prompt(self):
+        text = self.log.read_text().split("==LAUNCH==\n")[-2]
+        args = text.split("\n--\n")
+        return args[args.index("--prompt") + 1]
+
+    def path(self, task="t1", repo=None):
+        return wf._owner_file(self.home, self.env, wf._task_scope(task, repo or self.root))
+
+    def record(self, task="t1"):
+        return wf._read_owner(self.path(task))
+
+    def owners(self):
+        return self.tmp / "state" / "owners"
+
+    def ok(self, *argv, env=None):
+        code, out = self.cli(*argv, env=env)
+        self.assertEqual(code, wf.OK, out)
+        return out
+
+    def refused(self, *argv, env=None):
+        code, out = self.cli(*argv, env=env)
+        self.assertEqual(code, wf.REFUSED, out)
+        return out
+
+    def started(self, task="t1", agent="codex"):
+        self.ok("start", task, agent, "do", "it")
+
+    def put(self, task="t1", launch="started", status="active", via="start", worktree=True,
+            handoff=None):
+        top, key = wf._worktree_identity(self.root)
+        cur = wfowner.lease("0123456789abcdef", via, "implementer", "claude", None, None,
+                            f"name:{task}", top if worktree else None, key if worktree else None,
+                            "main", wf.git(self.root, "rev-parse", "HEAD"), 1, handoff)
+        cur["launch"] = launch
+        doc = wfowner.acquire(None, cur, task, wf._task_scope(task, self.root), str(self.root))
+        wf._write_owner(self.path(task), doc)
+
+
+class DuplicateWriterTests(FenceBase):
+    def test_start_then_start_is_refused_naming_the_owner(self):
+        self.started()
+        out = self.refused("start", "t1", "claude", "again")
+        for word in ("active writer", "codex", "lease ", "session reference: not recorded",
+                     "aw release t1", "--force", "do not release or force"):
+            self.assertIn(word, out)
+        self.assertEqual(self.launches(), 1)
+
+    def test_start_then_switch_is_refused(self):
+        self.started()
+        out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.assertIn("active writer", out)
+        self.assertEqual(self.launches(), 1)
+
+    def test_a_second_task_cannot_take_a_worktree_a_start_just_launched_into(self):
+        # amendment A: start made the worktree inside orca; its lease must name it at once
+        self.started("t1")
+        cur = self.record("t1")["current"]
+        top, key = wf._worktree_identity(self.root)
+        self.assertEqual((cur["worktree"], cur["key"], cur["launch"]), (top, key, "started"))
+        self.handed_off("t2")
+        out = self.refused("switch", "t2", "claude", "--worktree", f"path:{self.root}")
+        self.assertIn("worktree", out)
+        self.assertIn("held by task t1", out)
+        self.assertIn("one writer per worktree", out)
+        self.assertEqual(self.launches(), 1)
+
+    def test_start_in_an_unresolvable_worktree_keeps_the_lease_and_says_so(self):
+        orca = self.bin / "orca"  # `worktree show` finds nothing
+        orca.write_text(FAKE_ORCA.replace(tw.SHOW_OK, '[ "$2" = show ] && exit 1'))
+        out = self.ok("start", "t1", "codex", "x")
+        self.assertIn("could not be resolved", out)
+        cur = self.record("t1")["current"]
+        self.assertEqual((cur["status"], cur["launch"], cur["worktree"], cur["key"]),
+                         ("active", "started", None, None))
+        self.refused("start", "t1", "codex", "x")  # still fenced by task
+
+    def test_the_same_worktree_through_alias_and_subdirectory_is_refused(self):
+        self.started("t1")
+        (self.root / "sub").mkdir()
+        alias = self.tmp / "alias"
+        alias.symlink_to(self.root)
+        for sel in (f"path:{alias}", f"path:{self.root / 'sub'}", f"path:{alias / 'sub'}"):
+            self.handed_off("t2")
+            out = self.refused("switch", "t2", "claude", "--worktree", sel)
+            self.assertIn("held by task t1", out, sel)
+        self.assertEqual(self.launches(), 1)
+
+    def test_a_nested_repository_is_its_own_worktree(self):
+        self.started("t1")
+        nested = self.root / "nested"
+        nested.mkdir()
+        tw.git(nested, "init", "-q", "-b", "main")
+        tw.git(nested, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q",
+               "--allow-empty", "-m", "i")
+        hf = nested / "docs/agent/tasks/t2/HANDOFF.md"
+        hf.parent.mkdir(parents=True)
+        hf.write_text("branch main\nHEAD: " + wf.git(nested, "rev-parse", "HEAD")[:9] + "\n")
+        out = self.ok("switch", "t2", "claude", "--worktree", f"path:{nested}")
+        self.assertIn("handoff:", out)
+        self.assertEqual(self.launches(), 2)
+
+    def test_a_review_is_never_fenced(self):
+        self.started("t1")
+        self.ok("review", "t1", "claude")
+        self.assertEqual(self.launches(), 2)
+
+    def test_another_task_is_checked_inside_the_locked_reserve(self):
+        # task t2's early check passes; t1 takes the worktree before t2's reserve runs
+        self.handed_off("t2")
+        real = wf._run_orca
+
+        def racing(cmd, env, dry_run, **kw):
+            if not dry_run:
+                self.put("t1")  # lands between t2's check and its reserve
+            return real(cmd, env, dry_run, **kw)
+
+        with mock.patch.object(wf, "_run_orca", racing):
+            out = self.refused("switch", "t2", "claude", "--worktree", f"path:{self.root}")
+        self.assertIn("held by task t1", out)
+        self.assertEqual(self.launches(), 0)
+        self.assertEqual(self.record("t2")["current"]["status"], "released")
+
+    def test_a_non_dry_run_that_cannot_resolve_the_worktree_refuses(self):
+        self.handed_off("t1")
+        bare = dict(self.env, PATH=str(self.tmp / "empty"))
+        out = self.refused("switch", "t1", "claude", env=bare)
+        self.assertIn("cannot resolve the worktree", out)
+        self.assertEqual(self.launches(), 0)
+        self.assertEqual(self.record("t1")["current"]["status"], "released")
+        # a selector orca cannot resolve is refused the same way
+        orca = self.bin / "orca"
+        orca.write_text(FAKE_ORCA.replace(tw.SHOW_OK, '[ "$2" = show ] && exit 1'))
+        out = self.refused("switch", "t1", "claude", "--worktree", "name:gone")
+        self.assertIn("gone", out)
+        self.assertEqual(self.launches(), 0)
+
+    def test_switch_with_a_non_printable_selector_is_refused(self):
+        self.refused("switch", "t1", "claude", "--worktree", "path:/x\x1b[31m")
+        self.refused("switch", "t1", "claude", "--worktree", "path:/" + "a" * 2000)
+        self.assertFalse(self.owners().exists())
+
+
+class HandoffVerificationTests(FenceBase):
+    def release(self, task="t1", *extra):
+        return self.ok("release", task, "--worktree", f"path:{self.root}", *extra, "--apply")
+
+    def hf_path(self, task="t1"):
+        return self.root / "docs/agent/tasks" / task / "HANDOFF.md"
+
+    def write_handoff(self, task="t1", text=None):
+        p = self.hf_path(task)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        head = wf.git(self.root, "rev-parse", "HEAD")
+        p.write_text(text or f"branch: main\nHEAD: {head[:9]}\n")
+        return p
+
+    def switch(self, task="t1", *extra):
+        return self.cli("switch", task, "claude", "--worktree", f"path:{self.root}", *extra)
+
+    def test_a_verified_handoff_passes_and_the_prompt_says_so(self):
+        self.started()
+        self.write_handoff()
+        self.release()
+        code, out = self.switch()
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("handoff: local", out)
+        self.assertIn("(verified)", out)
+        self.assertIn("aw checked the handoff", self.last_prompt())
+        self.assertIn("don't redo work", self.last_prompt())
+        self.assertIn("at HEAD " + wf.git(self.root, "rev-parse", "HEAD")[:9],
+                      self.last_prompt())
+
+    def test_takeover_records_history_retries_and_base(self):
+        self.started()
+        self.write_handoff()
+        self.release()
+        released_head = wf.git(self.root, "rev-parse", "HEAD")
+        self.ok("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        doc = self.record()
+        self.assertEqual(doc["retries"], 1)
+        self.assertEqual([h["ended"] for h in doc["history"]], ["released"])
+        cur = doc["current"]
+        self.assertEqual((cur["status"], cur["via"], cur["launch"], cur["base"]),
+                         ("active", "switch", "started", released_head))
+        out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.assertIn("active writer", out)
+
+    def test_no_release_means_no_takeover(self):
+        self.started()
+        self.write_handoff()
+        out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.assertIn("active writer", out)
+
+    def test_released_without_a_handoff_gives_r3(self):
+        self.started()
+        self.release()
+        out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.assertIn("no verified handoff for task t1", out)
+        self.assertIn("aw release t1 --handoff", out)
+
+    def refused_after(self, change, why):
+        (self.root / "a.txt").write_text("v1\n")
+        tw.git(self.root, "add", "a.txt")
+        self.commit("a")
+        self.put("t1")
+        self.write_handoff()
+        self.release()
+        change()
+        out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.assertIn("worktree changed since task t1 was released", out)
+        self.assertIn(why, out)
+        self.assertIn("release again", out)
+        self.assertEqual(self.launches(), 0)
+
+    def test_head_moving_since_the_release_is_refused(self):
+        self.refused_after(lambda: self.commit("more"), "HEAD moved")
+
+    def test_a_branch_change_since_the_release_is_refused(self):
+        self.refused_after(lambda: tw.git(self.root, "checkout", "-q", "-b", "other"),
+                           "branch changed")
+
+    def test_an_edited_tracked_file_since_the_release_is_refused(self):
+        self.refused_after(lambda: (self.root / "a.txt").write_text("v2\n"),
+                           "uncommitted changes differ")
+
+    def test_a_new_untracked_file_since_the_release_is_refused(self):
+        self.refused_after(lambda: (self.root / "new.txt").write_text("x\n"),
+                           "uncommitted changes differ")
+
+    def test_untracked_content_changing_under_the_same_name_is_caught(self):
+        (self.root / "u.txt").write_text("one\n")
+        self.put("t1")
+        self.write_handoff(text="branch main\nHEAD: " + wf.git(self.root, "rev-parse", "HEAD")[:9]
+                           + "\n dirty\n")
+        self.release()
+        (self.root / "u.txt").write_text("two\n")
+        out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.assertIn("uncommitted changes differ", out)
+
+    def test_the_handoff_file_changing_or_going_missing_is_refused(self):
+        for mutate in (lambda p: p.write_text(p.read_text() + "more\n"), lambda p: p.unlink()):
+            self.put("t1")
+            p = self.write_handoff()
+            self.release()
+            mutate(p)
+            out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+            self.assertIn("changed or is missing since task t1 was released", out)
+            for f in self.owners().glob("*.json"):
+                f.unlink()
+
+    def test_a_committed_handoff_may_name_its_parent_commit(self):
+        # amendment B, through release and through switch
+        self.put("t1")
+        parent = wf.git(self.root, "rev-parse", "HEAD")
+        p = self.write_handoff(text=f"branch: main\nHEAD: {parent[:9]}\n")
+        tw.git(self.root, "add", "-A")
+        self.commit("handoff")
+        self.release()
+        out = self.ok("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.assertIn("(verified)", out)
+        self.assertTrue(p.exists())
+
+    def test_a_committed_handoff_naming_an_older_commit_with_other_changes_is_refused(self):
+        self.put("t1")
+        parent = wf.git(self.root, "rev-parse", "HEAD")
+        (self.root / "code.py").write_text("x = 1\n")
+        self.write_handoff(text=f"branch: main\nHEAD: {parent[:9]}\n")
+        tw.git(self.root, "add", "-A")
+        self.commit("code and handoff")
+        out = self.refused("release", "t1", "--worktree", f"path:{self.root}", "--apply")
+        self.assertIn("does not name", out)
+
+    def test_legacy_no_record_a_local_handoff_naming_the_state_passes(self):
+        self.write_handoff("t9")
+        out = self.ok("switch", "t9", "claude", "--worktree", f"path:{self.root}")
+        self.assertIn("verified by content, no release record", out)
+        self.assertIn("aw checked the handoff", self.last_prompt())
+        self.assertEqual(self.record("t9")["current"]["via"], "switch")
+
+    def test_legacy_committed_handoff_naming_its_parent_passes(self):
+        parent = wf.git(self.root, "rev-parse", "HEAD")
+        self.write_handoff("t9", text=f"branch: main\nHEAD: {parent[:9]}\n")
+        tw.git(self.root, "add", "-A")
+        self.commit("handoff")
+        out = self.ok("switch", "t9", "claude", "--worktree", f"path:{self.root}")
+        self.assertIn("verified by content", out)
+
+    def test_legacy_handoff_that_misses_the_state_is_refused(self):
+        self.write_handoff("t9", text="branch: main\nHEAD: 1234567\n")
+        out = self.refused("switch", "t9", "claude", "--worktree", f"path:{self.root}")
+        self.assertIn("does not name", out)
+
+    def test_legacy_issue_task_without_a_record_gives_r3(self):
+        out = self.refused("switch", "42", "claude", "--worktree", f"path:{self.root}")
+        self.assertIn("no verified handoff for task 42", out)
+
+    def test_a_github_handoff_passes_labelled_attested(self):
+        tw.git(self.root, "remote", "add", "origin", "https://github.com/o/r.git")
+        url = "https://github.com/o/r/issues/42#issuecomment-123"
+        self.ok("start", "42", "codex")
+        self.ok("release", "42", "--worktree", f"path:{self.root}", "--handoff", url, "--apply")
+        out = self.ok("switch", "42", "claude", "--worktree", f"path:{self.root}")
+        self.assertIn("attested, content not checked", out)
+        self.assertIn(url, self.last_prompt())
+
+    def test_a_dry_run_refuses_like_a_real_run_and_writes_nothing(self):
+        out = self.refused("switch", "42", "claude", "--worktree", f"path:{self.root}",
+                           "--dry-run")
+        self.assertIn("no verified handoff", out)
+        self.write_handoff("t9")
+        out = self.ok("switch", "t9", "claude", "--worktree", f"path:{self.root}", "--dry-run")
+        self.assertIn("verified by content", out)
+        self.assertFalse(self.owners().exists())
+        self.assertEqual(self.launches(), 0)
+
+    def test_release_then_head_moves_then_release_again(self):
+        # stale state across runs (e)
+        self.started()
+        self.write_handoff()
+        self.release()
+        self.commit("later")
+        self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.write_handoff()
+        self.release()
+        self.write_handoff()  # same content; HEAD in it is current now
+        self.ok("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+
+
+def shutil_rmtree(p):
+    import shutil
+    shutil.rmtree(p, ignore_errors=True)
+
+
+class LaunchOutcomeTests(FenceBase):
+    def test_orca_failing_after_start_keeps_the_lease_and_prints_the_recovery(self):
+        env = dict(self.env, ORCA_EXIT="3")
+        code, out = self.cli("start", "t1", "codex", "x", env=env)
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("ownership kept: orca exited with status 3", out)
+        cur = self.record()["current"]
+        self.assertEqual((cur["status"], cur["launch"]), ("active", "unknown"))
+        cmd = re.search(r"run (aw release .*?--apply)", out).group(1)
+        argv = shlex.split(cmd)[1:]
+        self.assertEqual(self.cli(*argv)[0], wf.OK)  # no --force needed
+        self.started()  # and the task starts again
+
+    def test_a_failed_takeover_is_recoverable_without_force(self):
+        # amendment C: the takeover never started, so the handoff it took over from stands
+        self.started()
+        hf = self.root / "docs/agent/tasks/t1/HANDOFF.md"
+        hf.parent.mkdir(parents=True)
+        hf.write_text("branch: main\nHEAD: " + wf.git(self.root, "rev-parse", "HEAD")[:9] + "\n")
+        self.ok("release", "t1", "--worktree", f"path:{self.root}", "--handoff", str(hf),
+                "--apply")
+        env = dict(self.env, ORCA_EXIT="1")
+        code, out = self.cli("switch", "t1", "claude", "--worktree", f"path:{self.root}", env=env)
+        self.assertEqual(code, wf.REFUSED)
+        self.assertEqual(self.record()["current"]["launch"], "unknown")
+        cmd = re.search(r"run (aw release .*?--apply)", out).group(1)
+        code, rel = self.cli(*shlex.split(cmd)[1:])
+        self.assertEqual(code, wf.OK, rel)  # R13 does not apply: the launch never started
+        self.assertEqual(self.record()["current"]["status"], "released")
+        self.ok("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+
+    def test_a_failed_takeover_released_without_a_handoff_keeps_the_one_it_took_over_from(self):
+        self.started()
+        hf = self.root / "notes/h.md"
+        hf.parent.mkdir(parents=True)
+        hf.write_text("branch: main\nHEAD: " + wf.git(self.root, "rev-parse", "HEAD")[:9] + "\n")
+        self.ok("release", "t1", "--worktree", f"path:{self.root}", "--handoff", str(hf),
+                "--apply")
+        env = dict(self.env, ORCA_EXIT="1")
+        self.cli("switch", "t1", "claude", "--worktree", f"path:{self.root}", env=env)
+        self.ok("release", "t1", "--worktree", f"path:{self.root}", "--apply")
+        self.assertEqual(self.record()["current"]["handoff"]["ref"], os.path.realpath(hf))
+        self.ok("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+
+    def test_a_started_takeover_cannot_release_with_the_handoff_it_took_over_from(self):
+        self.started()
+        hf = self.root / "docs/agent/tasks/t1/HANDOFF.md"
+        hf.parent.mkdir(parents=True)
+        hf.write_text("branch: main\nHEAD: " + wf.git(self.root, "rev-parse", "HEAD")[:9] + "\n")
+        self.ok("release", "t1", "--worktree", f"path:{self.root}", "--handoff", str(hf),
+                "--apply")
+        self.ok("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        out = self.refused("release", "t1", "--worktree", f"path:{self.root}", "--handoff",
+                           str(hf), "--apply")
+        self.assertIn("took over from", out)
+
+    def test_orca_that_cannot_run_rolls_the_lease_back_byte_for_byte(self):
+        self.started()
+        self.handed_off("t1")
+        before = self.path().read_bytes()
+        broken = self.tmp / "broken"
+        broken.mkdir()
+        exe = broken / "orca"
+        exe.write_text("not a script\n")  # executable, no shebang: exec fails with ENOEXEC
+        exe.chmod(0o755)
+        env = dict(self.env, PATH=str(broken))
+        try:
+            code, out = self.cli("switch", "t1", "claude", "--worktree", f"path:{self.root}",
+                                 env=env)
+            self.assertEqual(code, wf.REFUSED, out)
+        except OSError:
+            pass
+        self.assertEqual(self.path().read_bytes(), before)
+        ledger = self.tmp / "state" / "budget"
+        self.assertEqual(self.cli("usage", "--task", "t1")[1].count("2/"), 0)
+        self.assertTrue(ledger.exists())
+
+    def test_a_first_launch_that_cannot_run_leaves_no_record(self):
+        broken = self.tmp / "broken"
+        broken.mkdir()
+        exe = broken / "orca"
+        exe.write_text("not a script\n")
+        exe.chmod(0o755)
+        try:
+            self.cli("start", "t1", "codex", "x", env=dict(self.env, PATH=str(broken)))
+        except OSError:
+            pass
+        self.assertFalse(self.path().exists())
+
+
+class StaleStateTests(FenceBase):
+    def test_a_pending_record_from_a_killed_aw_is_still_a_writer(self):
+        self.put("t1", launch="pending")
+        out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.assertIn("launch outcome not recorded", out)
+        self.assertIn("active writer", out)
+        self.handed_off("t1")
+        self.ok("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+
+    def test_unreadable_records_refuse_start_switch_and_release(self):
+        scope = self.path()
+        good = wfowner.acquire(None, wfowner.lease("0123456789abcdef", "start", "implementer",
+                                                   "claude", None, None, "name:t1", None, None,
+                                                   None, None, 1), "t1",
+                               wf._task_scope("t1", self.root), str(self.root))
+        text = json.dumps(good)
+        dup = text.replace('"version": 1', '"version": 1, "version": 1', 1)
+        v2 = text.replace('"version": 1', '"version": 2', 1)
+        elsewhere = self.tmp / "elsewhere.json"
+        elsewhere.write_text(text)
+        cases = {"truncated": lambda: scope.write_text(text[:40]),
+                 "duplicate key": lambda: scope.write_text(dup),
+                 "version 2": lambda: scope.write_text(v2),
+                 "symlink": lambda: scope.symlink_to(elsewhere)}
+        for name, make in cases.items():
+            with self.subTest(name):
+                scope.parent.mkdir(parents=True, exist_ok=True)
+                if scope.is_symlink() or scope.exists():
+                    scope.unlink()
+                make()
+                for argv in (("start", "t1", "codex", "x"),
+                             ("switch", "t1", "claude", "--worktree", f"path:{self.root}"),
+                             ("release", "t1", "--worktree", f"path:{self.root}", "--apply")):
+                    out = self.refused(*argv)
+                    self.assertIn("is unreadable", out, argv)
+                self.assertEqual(self.launches(), 0)
+
+    def test_leftover_tmp_and_lock_files_change_nothing(self):
+        d = self.owners()
+        d.mkdir(parents=True, mode=0o700)
+        (d / "registry.lock").write_text("")
+        (d / ".issue-1@x.json.tmp").write_text("{garbage")
+        (d / f"{self.path().name}.tmp").write_text("{garbage")
+        self.started()
+        self.assertEqual(self.record()["current"]["status"], "active")
+
+    def test_dry_runs_leave_no_owners_directory(self):
+        self.ok("start", "t1", "codex", "x", "--dry-run")
+        self.handed_off("t2")
+        shutil_rmtree(self.owners())
+        self.ok("switch", "t2", "claude", "--worktree", f"path:{self.root}", "--dry-run")
+        self.assertEqual(self.cli("release", "t3", "--worktree", f"path:{self.root}")[0],
+                         wf.CHANGES)  # a dry run with a pending change
+        self.assertEqual([p.name for p in self.owners().glob("*") if "t3" in p.name], [])
+
+
+class ConcurrencyTests(FenceBase):
+    def run_switch(self, task, env):
+        return subprocess.Popen(
+            [sys.executable, str(SCRIPT), "switch", task, "claude", "--home", str(self.home),
+             "--worktree", f"path:{self.root}"], env=env, cwd=self.root,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def test_concurrent_switch_launches_once(self):
+        self.started()
+        self.handed_off("t1")
+        env = dict(self.env, ORCA_SLEEP="1", PATH=f"{self.bin}:{os.environ['PATH']}")
+        procs = [self.run_switch("t1", env) for _ in range(2)]
+        outs = [p.communicate(timeout=60)[0] for p in procs]
+        codes = sorted(p.returncode for p in procs)
+        self.assertEqual(codes, [wf.OK, wf.REFUSED], outs)
+        self.assertEqual(self.launches(), 2)  # the start, and exactly one takeover
+        loser = outs[0] if procs[0].returncode else outs[1]
+        self.assertTrue("ownership changed while this command ran" in loser
+                        or "active writer" in loser, loser)
+
+
+class PromptAndPrivacyTests(FenceBase):
+    def test_the_lease_never_records_request_words_or_env_values(self):
+        env = dict(self.env, ORCA_PAIRING_CODE="PAIR-SECRET-9", ORCA_SPAWN_TOKEN="TOK-SECRET-9")
+        code, out = self.cli("start", "t1", "claude", "SECRET-WORD-123", "--model", "m1",
+                             env=env)
+        self.assertEqual(code, wf.OK, out)
+        blob = b"".join(p.read_bytes() for p in self.owners().glob("*") if p.is_file())
+        for secret in (b"SECRET-WORD-123", b"PAIR-SECRET-9", b"TOK-SECRET-9"):
+            self.assertNotIn(secret, blob)
+        self.assertIn(b'"model": "m1"', blob)
+
+    def test_the_start_next_line_names_release(self):
+        out = self.ok("start", "t1", "codex", "x")
+        self.assertIn("aw release t1 --handoff", out)
+        self.assertIn("aw switch t1 <agent>", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
