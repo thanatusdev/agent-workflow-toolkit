@@ -109,3 +109,17 @@ echo; echo "### exec and inspect: small output verbatim, big output as an excerp
 ID="$(ls "$T/state/artifacts" | sed 's/\.log$//' | head -1)"
 run inspect "$ID" --lines 1500:1503
 run inspect "$ID" --grep FAIL --max-matches 5
+
+echo; echo "### Ownership: a switch needs the old writer's release first"
+O="$T/own-repo"
+mkdir -p "$O" && git -C "$O" init -q -b issue/7
+printf 'demo\n' > "$O/app.txt"
+(cd "$O" && $GIT add -A && $GIT commit -qm init)
+(cd "$O" && run switch 7 codex --worktree "path:$O" --dry-run)
+echo; echo "# The writer's handoff names the HEAD and the branch; then it releases (dry run, then --apply):"
+printf '# Handoff\nBranch issue/7, HEAD %s. Clean tree.\n' "$(git -C "$O" rev-parse HEAD)" > "$O/HANDOFF.md"
+(cd "$O" && run release 7 --home "$H" --worktree "path:$O" --handoff HANDOFF.md)
+(cd "$O" && run release 7 --home "$H" --worktree "path:$O" --handoff HANDOFF.md --apply)
+(cd "$O" && run sessions --home "$H")
+(cd "$O" && run status 7 --home "$H" --worktree "path:$O" --json)
+(cd "$O" && run switch 7 codex --home "$H" --worktree "path:$O" --dry-run)

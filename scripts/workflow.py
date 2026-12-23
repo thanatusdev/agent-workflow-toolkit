@@ -3988,9 +3988,10 @@ class _Fence:
 
     def _r3(self):
         t = _visible(self.task)
-        d = _handoff_default(self.task) or "<comment URL>"
+        d = _handoff_default(self.task)
+        ref = f"<comment URL or {d}>" if d else "<comment URL>"
         return Refused(f"no verified handoff for task {t}. Write the handoff (task-handoff "
-                       f"skill), then run aw release {t} --handoff <comment URL or {d}> "
+                       f"skill), then run aw release {t} --handoff {ref} "
                        "--apply in its worktree, and rerun this command.")
 
     # -- the locked step, right before orca runs
