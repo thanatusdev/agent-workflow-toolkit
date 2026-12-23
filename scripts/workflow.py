@@ -4336,7 +4336,7 @@ def cmd_release(args, env: dict, home: Path) -> int:
             raise _busy_refusal(task, cur)
         sel = getattr(args, "worktree", None)
         if cur and not cur["key"] and sel is not None and not (
-                sel.startswith("path:") and sel[5:].strip()):
+                sel.startswith("path:") and sel[5:]):
             why = (f"Orca resolves {_visible(sel)} by a lookup that may give a worktree created "
                    "after the start. " if sel and not sel.startswith("path:") else
                    f"{_visible(sel) or 'An empty --worktree'} names no directory (leave "

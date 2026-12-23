@@ -234,7 +234,8 @@ class StartBindingTests(OwnerFiles):
                     self.assertIn("names no worktree yet", out)
                     self.assertIn("aw release t1 --worktree 'path:<the worktree the start "
                                   f"made>' --handoff {shlex.quote(h)} --apply", out)
-                    self.assertIn("--unbound --worktree path:", out)
+                    self.assertIn("--unbound --worktree "
+                                  + shlex.quote("path:" + str(self.root)), out)
                     self.assertIn("--unbound", out)
                     self.assertEqual(self.path("t1").read_bytes(), before)
         self.assertEqual(self.launches(), launches)
@@ -258,6 +259,18 @@ class StartBindingTests(OwnerFiles):
                     self.assertIn("names no directory", out)
                     self.assertEqual(self.path("t1").read_bytes(), before)
         self.assertIsNone(self.record("t1")["current"]["key"])
+
+    def test_a_directory_named_with_spaces_is_still_a_path(self):
+        """Only a truly empty path: suffix is refused; a space-only directory name is a name."""
+        self.ok("start", "t1", "codex", "do", "it")
+        tw.git(self.root, "worktree", "move", str(self.wts / "t1"), str(self.wts / " "))
+        d = self.wts / " "
+        h = self.handoff_file(d)
+        cwd = os.getcwd()
+        os.chdir(self.wts)
+        self.addCleanup(os.chdir, cwd)
+        self.ok("release", "t1", "--worktree", "path: ", "--handoff", h, "--apply")
+        self.assertEqual(self.record("t1")["current"]["key"], wf._checkout(d).key)
 
     def test_the_selector_refusal_comes_before_a_bad_handoff(self):
         self.ok("start", "t1", "codex", "do", "it")
