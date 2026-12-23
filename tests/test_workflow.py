@@ -5807,20 +5807,25 @@ class ProviderAdapterTests(Base):
         self.env["AW_BUDGET_CONFIG"] = str(cfg)
 
     def test_many_independent_tasks_plan_quickly(self):
-        # Compare CPU time at two sizes instead of a wall-clock limit, so machine load does
-        # not matter: linear planning gives a ratio near 4 to 5, quadratic planning near 16.
-        import time
+        # Smoke check through the CLI; the cost guard is the memory test below, which does not
+        # depend on machine load.
         self.big_budget()
+        n = 300
+        tasks = [wf_task(f"t{i}", provider="codex") for i in range(n)]
+        path = self.write(wf_data(*tasks, max_launches=n))
+        code, out = self.cli("workflow", "plan", path)
+        self.assertEqual(code, 0, out[-300:])
+        self.assertEqual(out.count("name:t"), n, out[-300:])
 
-        def plan_cpu(n):
-            tasks = [wf_task(f"t{i}", provider="codex") for i in range(n)]
-            path = self.write(wf_data(*tasks, max_launches=n))
-            start = time.process_time()
-            code, out = self.cli("workflow", "plan", path)
-            self.assertEqual(code, 0, out[-300:])
-            return time.process_time() - start
-        small, large = plan_cpu(100), plan_cpu(400)
-        self.assertLess(large, 8 * small, f"100 tasks {small:.2f}s CPU, 400 tasks {large:.2f}s")
+    def test_distinct_selectors_do_not_enumerate_pairs(self):
+        import tracemalloc
+        ids = {f"t{i}" for i in range(1000)}
+        data = wf_data(*[wf_task(i, provider="codex") for i in sorted(ids)])
+        tracemalloc.start()
+        self.assertEqual(wf._concurrent_pairs(data, ids, {i: f"name:{i}" for i in ids}), [])
+        peak = tracemalloc.get_traced_memory()[1]
+        tracemalloc.stop()
+        self.assertLess(peak, 5 * 1024 * 1024)  # all-pairs enumeration needs about 36 MB
 
     # --- regression tests for the fourth Codex review
 
