@@ -6113,16 +6113,6 @@ def _journal_selector(j: dict) -> str | None:
     return sel
 
 
-def _absolute_selector(selector: str) -> str:
-    """A `path:` selector made absolute against the current directory, for the launch journal:
-    a resume from another directory must still name the checkout the agent was launched in."""
-    if selector.startswith("path:"):
-        p = Path(selector[5:]).expanduser()
-        if not p.is_absolute():
-            return "path:" + str(Path.cwd() / p)
-    return selector
-
-
 def _checkout_ident(selector: str, env: dict, cache: dict | None = None):
     """The Checkout (top, key, common git directory) a selector names, by the same strict
     identity an ownership lease records (git's toplevel, so a subdirectory selector meets its
@@ -6143,10 +6133,14 @@ def _checkout_ident(selector: str, env: dict, cache: dict | None = None):
     return ident
 
 
+UNIDENTIFIED = "unidentified"  # the hold key of a checkout that could not be pinned
+
+
 def _checkout_key(selector: str, env: dict, cache: dict | None = None) -> str:
-    """Identity of the directory a selector names, for comparing tasks of one run: device and
-    inode, so symlink aliases and case variants meet; the selector itself when it cannot be
-    resolved. (A lease uses _checkout_ident: the git toplevel.)"""
+    """Identity of the directory a selector names, for a dry run's comparison of tasks: device
+    and inode, so symlink aliases and case variants meet; the selector itself when it cannot be
+    resolved. Never used where a launch or a hold depends on identity: those use the pinned
+    Checkout (_checkout_ident), the git toplevel a lease records."""
     if cache is not None and selector in cache:
         return cache[selector]
     repo = _selector_repo(selector, env)
@@ -6478,12 +6472,11 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             if ident:
                 pinned[tid] = ident
 
-    def same_spot(tid: str) -> str:  # a dry run only compares names
-        if not args.apply:
-            return selector[tid]
-        return pinned[tid].key if tid in pinned else _checkout_key(selector[tid], env, key_cache)
+    # a dry run only compares names; a run compares the pinned identities, and a task whose
+    # checkout could not be pinned is not compared: it is failed, not launched, below
+    spot_of = ({i: pinned[i].key for i in pinned} if args.apply else dict(selector))
     shared = [_visible(f"{a} and {b} ({selector[a]})")
-              for a, b in (_concurrent_pairs(data, candidates, {i: same_spot(i) for i in selector})
+              for a, b in (_concurrent_pairs(data, candidates & set(spot_of), spot_of)
                            if args.concurrency > 1 else [])]
     if shared:
         raise Refused("tasks that can run at the same time would share one worktree: "
@@ -6536,15 +6529,21 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     spots: dict = {}
 
     def spot(sel: str) -> str:  # the checkout a selector names: aliases (name:, id:) meet
-        if sel not in spots:  # the identity the preflight pinned for this selector, when it has one
-            ident = None
-            if args.apply:
+        if sel not in spots:
+            if args.apply:  # the identity pinned for this selector; none is UNIDENTIFIED
                 try:
                     ident = _checkout_ident(sel, env, ident_cache)
                 except ConfigRefused:  # refused for a launch already; here only a hold's key
                     ident = None
-            spots[sel] = ident.key if ident else _checkout_key(sel, env, key_cache)
+                spots[sel] = ident.key if ident else UNIDENTIFIED
+            else:  # a dry run launches nothing: names and directories are enough
+                spots[sel] = _checkout_key(sel, env, key_cache)
         return spots[sel]
+
+    def holder(sel: str) -> str | None:
+        """The task whose unknown launch holds the checkout `sel` names. A hold whose checkout
+        could not be identified may be any checkout, so it holds them all."""
+        return held.get(spot(sel)) or held.get(UNIDENTIFIED)
     sched = wfgraph.Scheduler(data, args.concurrency)
     tasks = {t["id"]: t for t in data["tasks"]}
     stopped = False
@@ -6777,7 +6776,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         if args.apply:  # a lowered concurrency limit applies to the next batch, not only the next task
             ctx = _budget_ctx(args, env, home, target)
             sched.cap = min(args.concurrency, ctx["eff"]["concurrency"])
-        skip = {i for i in launches if held and spot(selector[i]) in held
+        skip = {i for i in launches if held and holder(selector[i])
                 or stale.intersection(tasks[i].get("depends_on", []))}  # never on stale work
         batch = sched.ready(skip)
         if not batch:
@@ -6842,12 +6841,15 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             if not args.apply:
                 dry.append(tid)  # a dry run assumes success, after the whole batch has started
                 continue
-            # this attempt's checkout. If the lookup fails now but the preflight resolved one, the
-            # agent is launched into that checkout, named by path, never by a name that may map
-            # elsewhere. With none resolved at all the selector name is all there is.
+            # this attempt's checkout: the one the preflight pinned, launched into by path (the
+            # selector may map elsewhere now). A task with none pinned has no identity to check
+            # against the other tasks and writers, and a name is not one: it fails.
             pin = pinned.get(tid)
-            if pin:  # the checkout the preflight checked, by path: the selector may map elsewhere now
-                changed_since = None
+            changed_since = None
+            if not pin:
+                changed_since = ("its worktree could not be resolved to one git checkout, so it "
+                                 "cannot be checked against other tasks and writers; not launched")
+            else:  # the checkout the preflight checked, by path
                 try:
                     if _checkout(pin.top) != pin:
                         changed_since = "worktree changed since the preflight; not launched"
@@ -6856,29 +6858,17 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 except Refused as exc:
                     changed_since = (f"worktree changed since the preflight; not launched "
                                      f"({_visible(exc)})")
-                if changed_since:
-                    print(f"{tid}: {changed_since}")
-                    ledger = _release_slot(ctx, scope, ledger)  # the slot was reserved above
-                    why[tid] = changed_since
-                    print(f"{tid}: {finish_task(tid, False, retry=False)}")
-                    continue
-                i = ln["cmd"].index("--worktree") + 1
-                ln = launches[tid] = dict(ln, cmd=[*ln["cmd"][:i], f"path:{pin.top}",
-                                                   *ln["cmd"][i + 1:]])
-                where = pin.top
-            else:
-                where = _selector_repo(selector[tid], env)
-            if not where and bases.get(tid):
-                where = bases[tid]
-                i = ln["cmd"].index("--worktree") + 1
-                ln = launches[tid] = dict(ln, cmd=[*ln["cmd"][:i], f"path:{Path(where).resolve()}",
-                                                   *ln["cmd"][i + 1:]])
-            if where:
-                bases[tid] = where
-                launched_in[tid] = f"path:{Path(where).resolve()}"
-            else:
-                bases.pop(tid, None)
-                launched_in[tid] = _absolute_selector(selector[tid])
+            if changed_since:
+                print(f"{tid}: {changed_since}")
+                ledger = _release_slot(ctx, scope, ledger)  # the slot was reserved above
+                why[tid] = changed_since
+                print(f"{tid}: {finish_task(tid, False, retry=False)}")
+                continue
+            i = ln["cmd"].index("--worktree") + 1
+            ln = launches[tid] = dict(ln, cmd=[*ln["cmd"][:i], f"path:{pin.top}",
+                                               *ln["cmd"][i + 1:]])
+            bases[tid] = pin.top
+            launched_in[tid] = f"path:{Path(pin.top).resolve()}"
             journal(tid, state="launching", cmd=ln["cmd"], selector=launched_in[tid],
                     cwd=str(base),
                     host=_host_key(env), attempt=sched.attempts[tid], operation_id=None,
@@ -6942,10 +6932,10 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     sched.propagate_blocked()
     persist()
     stuck = sorted(i for i in launches if sched.status[i] == "pending" and held
-                   and spot(selector[i]) in held)
+                   and holder(selector[i]))
     if stuck:
         print("not launched (worktree held by an unknown launch: "
-              + ", ".join(sorted({_visible(f"{selector[i]} by {held[spot(selector[i])]}") for i in stuck}))
+              + ", ".join(sorted({_visible(f"{selector[i]} by {holder(selector[i])}") for i in stuck}))
               + "): " + ", ".join(stuck))
     late = sorted(i for i in launches if sched.status[i] == "pending"
                   and stale.intersection(tasks[i].get("depends_on", [])))

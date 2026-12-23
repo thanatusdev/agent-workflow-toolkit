@@ -7,6 +7,7 @@ import io
 import json
 import re
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -5397,10 +5398,8 @@ class ProviderAdapterTests(Base):
 
     def test_f3_held_alias_does_not_crash_an_independent_start(self):
         self.in_tmp()
-        show = ('[ "$2" = show ] && { d="$PWD/wt/$(printf %s "$4" | tr : _)"; mkdir -p "$d"; '
-                'printf \'{"result": {"worktree": {"path": "%s"}}}\' "$d"; exit 0; }')
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
-                          f'{show}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
                           f'case "$*" in *UNSURE*) printf "connection reset"; exit 3;; esac\n'
                           f'/bin/cat "{self.reply}"')
         path = self.write(wf_data(wf_task("issue-21", provider="codex", objective="UNSURE")))
@@ -7441,6 +7440,56 @@ class RunControlTests(ProviderAdapterTests):
         self.assertEqual(len(set(targets)), len(targets), (targets, out))  # never two into one checkout
         self.assertEqual(sorted(targets), sorted([f"path:{os.path.realpath(ra)}", f"path:{os.path.realpath(rb)}"]),
                          (targets, out))
+
+    def show_script(self, shown, count_file):
+        """A fake orca whose `worktree show` answers per task: `shown` maps a name: selector to
+        the list of paths it returns on its 1st, 2nd... call (the last repeats), None being an
+        exit 1; every other command launches."""
+        arms = []
+        for sel, answers in shown.items():
+            calls = "\n".join(
+                f'    {n}) {f"exit 1" if a is None else "p=" + shlex.quote(str(a))};;'
+                for n, a in enumerate(answers, 1))
+            arms.append(f'  {sel}) n=$(($(/bin/cat "{count_file}.{sel[5:]}" 2>/dev/null || echo 0) + 1))\n'
+                        f'  echo $n > "{count_file}.{sel[5:]}"\n'
+                        f'  case $n in\n{calls}\n    *) p={shlex.quote(str(answers[-1] or ""))};;\n  esac;;')
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'if [ "$2" = show ]; then\n case "$4" in\n' + "\n".join(arms) +
+                          '\n esac\n'
+                          f' printf \'{{"result": {{"worktree": {{"path": "%s"}}}}}}\' "$p"; exit 0\nfi\n'
+                          f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n/bin/cat "{self.reply}"')
+
+    def test_a_task_whose_checkout_could_not_be_pinned_is_failed_not_launched_by_name(self):
+        """Review round 4, finding 4: show answers the root for a and the subdirectory for b,
+        except that b's second lookup (the pin) fails once. b has no identity to compare, so it
+        fails; the old fallback compared the subdirectory's inode and launched both into one
+        checkout."""
+        self.in_tmp()
+        real, _ = self.git_repo("root8")
+        sub = real / "sub"
+        sub.mkdir()
+        self.show_script({"name:a": [real], "name:b": [sub, None, sub]}, self.tmp / "n")
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        code, out = self.run_apply(path, "done\ndone\n", None, "--concurrency", "2")
+        targets = [x.split("--worktree ")[1].split()[0] for x in self.launches()]
+        self.assertNotIn(f"path:{os.path.realpath(sub)}", targets, (targets, out))
+        self.assertLessEqual(len(targets), 1, (targets, out))
+        self.assertIn("could not be resolved to one git checkout", out)
+        self.assertEqual(code, wf.CHANGES, out)
+
+    def test_a_failed_pin_never_substitutes_a_selector_that_moved_to_another_checkout(self):
+        """The review's second reproduction: for b show returns B, then fails, then A for good."""
+        self.in_tmp()
+        ra, _ = self.git_repo("pinA")
+        rb = self.tmp / "pinB"
+        git(ra, "worktree", "add", "-q", "-b", "pin-b", str(rb))
+        self.show_script({"name:a": [ra], "name:b": [rb, None, rb, ra]}, self.tmp / "n")
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        code, out = self.run_apply(path, "done\ndone\n", None, "--concurrency", "2")
+        targets = [x.split("--worktree ")[1].split()[0] for x in self.launches()]
+        self.assertEqual(len(set(targets)), len(targets), (targets, out))
+        self.assertNotIn("path:" + os.path.realpath(rb), targets)  # b was never pinned: it is not run
+        self.assertIn("could not be resolved to one git checkout", out)
 
     def test_a_case_variant_of_a_held_checkout_meets_the_hold(self):
         self.in_tmp()
