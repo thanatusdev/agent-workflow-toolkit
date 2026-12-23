@@ -23,6 +23,21 @@ wf = tw.wf
 wfowner = wf.wfowner
 
 
+class Race:
+    def during_reserve(self, action):
+        """Run `action` after the check and before the lease is reserved (the race window)."""
+        real = wf._Fence.wrap
+
+        def wrap(fence, budget_reserve):
+            reserve = real(fence, budget_reserve)
+
+            def raced():
+                action()
+                return reserve()
+            return raced
+        return mock.patch.object(wf._Fence, "wrap", wrap)
+
+
 class GitProgramTests(tf.FenceBase):
     """Finding 1: ownership code never runs programs a checkout's own config names."""
 
@@ -280,7 +295,7 @@ class FailClosedTests(tf.FenceBase):
         self.assertEqual(self.launches(), 1)
 
 
-class PinnedTargetTests(tf.FenceBase):
+class PinnedTargetTests(Race, tf.FenceBase):
     """Finding 5: a switch launches into the checkout it checked, and rechecks that identity
     when it reserves; two repositories whose names differ by a trailing space stay apart."""
 
@@ -292,19 +307,6 @@ class PinnedTargetTests(tf.FenceBase):
         (self.bin / "orca").write_text(tf.FAKE_ORCA)  # logs every argument of a launch
         self.alias = self.tmp / "alias"
         os.symlink(self.a, self.alias)
-
-    def during_reserve(self, action):
-        """Run `action` after the check and before the lease is reserved (the race window)."""
-        real = wf._Fence.wrap
-
-        def wrap(fence, budget_reserve):
-            reserve = real(fence, budget_reserve)
-
-            def raced():
-                action()
-                return reserve()
-            return raced
-        return mock.patch.object(wf._Fence, "wrap", wrap)
 
     def last_selector(self):
         args = self.log.read_text().split("==LAUNCH==\n")[-2].split("\n--\n")
@@ -385,6 +387,44 @@ class RecordIdentityTests(tf.FenceBase):
         self.handed_off_in(self.wt, "42")
         self.ok("switch", "#42", "claude", "--worktree", f"path:{self.wt}")
         self.assertEqual(self.launches(), 2)
+
+
+class StaleHandoffTests(Race, tf.FenceBase):
+    """Finding 7: between the verification and the reservation the checkout or the handoff may
+    change; the locked step compares the whole record and verifies the state again."""
+
+    def setUp(self):
+        super().setUp()
+        self.wt = self.started_new("t1")
+        self.handed_off_in(self.wt, "t1")
+        self.before = self.launches()
+
+    def switch(self):
+        return self.refused("switch", "t1", "claude", "--worktree", f"path:{self.wt}")
+
+    def test_a_file_added_after_the_verification_refuses(self):
+        with self.during_reserve(lambda: (self.wt / "late.txt").write_text("x\n")):
+            out = self.switch()
+        self.assertIn("changed", out)
+        self.assertEqual(self.launches(), self.before)
+        self.assertEqual(self.record("t1")["current"]["status"], "released")
+
+    def test_a_handoff_replaced_and_released_again_refuses(self):
+        h = self.wt / "docs/agent/tasks/t1/HANDOFF.md"
+
+        def rerelease():
+            h.write_text(h.read_text() + "newer notes\n")
+            self.ok("release", "t1", "--worktree", f"path:{self.wt}", "--handoff", str(h),
+                    "--apply")
+        with self.during_reserve(rerelease):
+            out = self.switch()
+        self.assertIn("ownership changed while this command ran", out)
+        self.assertEqual(self.launches(), self.before)
+
+    def test_an_untouched_checkout_still_switches(self):
+        with self.during_reserve(lambda: None):
+            self.ok("switch", "t1", "claude", "--worktree", f"path:{self.wt}")
+        self.assertEqual(self.launches(), self.before + 1)
 
 
 if __name__ == "__main__":

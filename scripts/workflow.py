@@ -3865,8 +3865,9 @@ def cmd_release(args, env: dict, home: Path) -> int:
 
 
 def _owner_sig(doc: dict | None):
-    c = doc["current"] if doc else {}
-    return c.get("lease"), c.get("status"), c.get("launch")
+    """The whole record, so any change between a read and a locked write (a re-release, a new
+    handoff, a rebound checkout) is seen, not only a new lease or status."""
+    return json.dumps(doc, sort_keys=True) if doc else None
 
 
 def _release_changed(old: dict, new: dict) -> bool:
@@ -4000,6 +4001,7 @@ class _Fence:
         self.path = _owner_file(home, env, scope)
         self.top = self.key = self.snap = self.prev = self.inherited = self.base = None
         self.existing = None
+        self.verified = False
         self.note = ""
         self.lease_id = _lease_id()
         self.forcing = False
@@ -4039,6 +4041,7 @@ class _Fence:
             return
         handoff, label = self._verify(doc)
         self.inherited = handoff
+        self.verified = True
         print(f"ownership: {_lease_line(cur) if cur else 'no record'} -> new lease")
         print(f"handoff: {_handoff_label(handoff)} ({label})")
         self.note = ("\naw checked the handoff " + handoff["ref"] + ": it matches branch "
@@ -4117,6 +4120,11 @@ class _Fence:
                                   "ran (it no longer names the checkout that was checked); "
                                   "nothing was launched. Rerun it.")
                 _cross_task(self.home, self.env, self.key, self.path, self.repo, self.top)
+                if self.verified:  # the checkout and the handoff may have changed since check
+                    again, _label = self._verify(doc)
+                    if again != self.inherited:
+                        raise Refused(f"the handoff of task {_visible(self.task)} changed while "
+                                      "this command ran; nothing was launched. Rerun it.")
                 if self.via == "start":
                     self.existing = self._existing_worktrees()
                 new = wfowner.lease(self.lease_id, self.via, self.role, self.agent, self.model,
