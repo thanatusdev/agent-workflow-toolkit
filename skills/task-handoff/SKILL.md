@@ -19,7 +19,7 @@ The next agent reads the task record and its latest handoff, never the old chat.
    - `git status --short`
    - `git diff --stat <Base>...HEAD` (Base from `TASK.md` or the previous handoff; else the merge-base)
 3. Other worktrees can't see uncommitted work. Commit on the task branch if this repo allows it; otherwise list the uncommitted files in the HEAD line (below). Pushing is outward-facing: push only if the user agreed, and say in the handoff whether the branch is pushed.
-4. Write the handoff with the fields of `docs/agent/templates/HANDOFF.md` (the toolkit's template if the repo lacks it), in 10–20 lines. A local handoff has one line each: `HEAD: <sha>` (or `HEAD: <sha> dirty: <files not committed>`) and `Worktree / branch: <path> / <branch>`; aw refuses other forms. Checks get their real results. Link logs and code; don't paste them.
+4. Write the handoff with the fields of `docs/agent/templates/HANDOFF.md` (the toolkit's template if the repo lacks it), in 10–20 lines. A handoff has one line each: `HEAD: <sha>` (or `HEAD: <sha> dirty: <files not committed>`) and `Worktree / branch: <path> / <branch>`; aw refuses other forms. Checks get their real results. Link logs and code; don't paste them.
    - **GitHub**: post it with `gh issue comment <n> --body-file -`, the body starting `## Handoff`. Tick the acceptance criteria that now pass in the issue body. Don't edit or delete earlier handoffs.
    - **Local**: rewrite `HANDOFF.md`, replacing the previous report; git keeps the history.
 5. Metrics: context used (Claude `/context`, Codex `/status`, Gemini CLI `/stats`), quota delta, wall time, checks run, rework cycles. Write `n/a` for what you can't read; never estimate.
