@@ -27,8 +27,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 from pathlib import Path
-from urllib.parse import unquote
+from typing import NamedTuple
+from urllib.parse import unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # the wfgraph package sits next to this file
 _dwb = sys.dont_write_bytecode
@@ -36,6 +38,7 @@ sys.dont_write_bytecode = True  # importing the package must not write __pycache
 try:
     import wfbudget  # noqa: E402
     import wfcontext  # noqa: E402
+    import wfowner  # noqa: E402
     import wfreport  # noqa: E402
     import wfspill  # noqa: E402
     import wfgraph  # noqa: E402
@@ -987,10 +990,16 @@ LOCKFILES = {"pnpm-lock.yaml": "pnpm", "yarn.lock": "yarn", "bun.lockb": "bun",
 CLAUDE_IMPORT = {"CLAUDE.md": "@AGENTS.md", ".claude/CLAUDE.md": "@../AGENTS.md"}
 
 
+def _no_git_env() -> dict:
+    """The shell's environment without any GIT_* variable: aw ignores them all, so a redirected
+    GIT_DIR or an injected GIT_CONFIG_* never changes what a git call of aw reads or runs."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 def git(cwd: Path, *argv: str) -> str | None:
     try:
         r = subprocess.run(["git", "-C", str(cwd), *argv], capture_output=True, text=True,
-                           timeout=30)
+                           timeout=30, env=_no_git_env())
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout.strip() if r.returncode == 0 else None
@@ -1000,7 +1009,7 @@ def git_toplevel(cwd: Path) -> str | None:
     """The repository root, keeping spaces a directory name may end with."""
     try:
         r = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
-                           capture_output=True, timeout=30)
+                           capture_output=True, timeout=30, env=_no_git_env())
     except (OSError, subprocess.TimeoutExpired):
         return None
     out = os.fsdecode(r.stdout[:-1] if r.stdout.endswith(b"\n") else r.stdout)  # no \r translation
@@ -1682,9 +1691,89 @@ REVIEW_NOTE = ("\n<base> is the Base recorded in TASK.md or the latest handoff; 
                "`git merge-base HEAD <the branch it started from>`.")
 
 
+# The launch lock must stay held while the orca child lives, even when aw is killed, and must not
+# stay held by what orca leaves behind. A flock lives as long as any process holds the open file,
+# so a small holder sits between aw and orca: it inherits the lock, starts orca with every other
+# descriptor closed (orca, and a daemon it leaves, hold nothing), waits, and exits with orca's
+# status (a signal death is re-raised as the same signal). It reports on a pipe whether orca
+# could be started; if nobody reads the pipe any more (aw died first) it still waits for orca. Ctrl-C reaches orca through the terminal; SIGTERM and SIGHUP are forwarded.
+_HOLDER = r"""
+import os, signal, subprocess, sys
+st, cmd, got, proc = int(sys.argv[1]), sys.argv[2:], [], None
+def forward(n, _frame=None):
+    if proc is None:
+        got.append(n)
+    else:
+        try:
+            proc.send_signal(n)
+        except OSError:
+            pass
+for n in (signal.SIGTERM, signal.SIGHUP):
+    signal.signal(n, forward)
+if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:  # ignored at start (a background job): stays so
+    signal.signal(signal.SIGINT, lambda *_: None)
+def say(text):  # best effort: aw may be gone, and what orca does is no business of the pipe
+    try:
+        os.write(st, text)
+        os.close(st)
+    except OSError:
+        pass
+try:
+    proc = subprocess.Popen(cmd)
+except BaseException as exc:
+    say(b"E" + str(exc).encode("utf-8", "replace"))
+    sys.exit(255)
+say(b"O")
+for n in got:
+    forward(n)
+rc = proc.wait()
+if rc < 0:
+    try:
+        signal.signal(-rc, signal.SIG_DFL)
+    except (OSError, ValueError):
+        pass
+    os.kill(os.getpid(), -rc)
+    rc = 128 - rc
+sys.exit(rc)
+"""
+
+
+def _run_held(exe: str, args: list[str], env: dict, lock_fd: int) -> int:
+    """Run `exe args` under a holder that keeps `lock_fd` (see _HOLDER); orca's exit status, or
+    OSError when orca could not be started."""
+    if not sys.executable:
+        raise OSError("no Python interpreter to hold the launch lock")
+    rfd, wfd = os.pipe()
+    try:
+        holder = subprocess.Popen([sys.executable, "-I", "-c", _HOLDER, str(wfd), exe, *args],
+                                  env=env, pass_fds=(lock_fd, wfd))
+    except BaseException:
+        os.close(rfd)
+        raise
+    finally:
+        os.close(wfd)
+    with os.fdopen(rfd, "rb") as pipe:
+        said = pipe.read()  # EOF when the holder reports or dies
+    if said.startswith(b"E"):
+        holder.wait()
+        raise OSError(said[1:].decode("utf-8", "replace"))
+    try:
+        return holder.wait()
+    except KeyboardInterrupt:  # the terminal sent Ctrl-C to orca too: give it a moment, then ask
+        try:
+            holder.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            holder.terminate()  # forwarded to orca
+        holder.wait()  # a second Ctrl-C leaves aw; the holder keeps the lock until orca ends
+        raise
+
+
 def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
-              supervised: bool = False, reserve=None) -> int:
-    line = "$ " + " ".join(shlex.quote(c) for c in cmd)
+              supervised: bool = False, reserve=None, after=None, hold=None) -> int:
+    # shell quoting is not terminal escaping: show control characters escaped (the prompt's own
+    # line breaks stay), and send the real argument
+    line = "\n".join(_visible(part) for part in
+                     ("$ " + " ".join(shlex.quote(c) for c in cmd)).split("\n"))
     if supervised:  # a temp path the terminal cannot encode must not stop the launch
         enc = getattr(sys.stdout, "encoding", None) or "utf-8"
         line = line.encode(enc, "backslashreplace").decode(enc)
@@ -1699,13 +1788,19 @@ def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
     release = reserve() if reserve else None  # count the launch now: the launcher is about to run
     sys.stdout.flush()
     try:
-        rc = subprocess.run([exe, *cmd[1:]], env=env).returncode
+        lock_fd = hold() if hold else None  # the launch lock of a fenced launch, once reserved
+        if lock_fd is None:
+            rc = subprocess.run([exe, *cmd[1:]], env=env).returncode
+        else:
+            rc = _run_held(exe, cmd[1:], env, lock_fd)
     except (OSError, ValueError) as exc:  # it never started: the slot is given back
         if release:
             release()
         if not supervised:  # the shortcut launches keep their earlier behaviour
             raise
         raise Refused(f"could not run {exe_name}: {exc}; nothing was launched")
+    if after:
+        after(rc)
     if rc != 0:
         print(f"orca exited with status {rc}")
         return REFUSED
@@ -2060,7 +2155,7 @@ GIT_LOCAL_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_TERMIN
 def _git_signal(cwd: Path, *argv: str) -> subprocess.CompletedProcess | None:
     try:
         return subprocess.run(["git", "-C", str(cwd), *argv], capture_output=True,
-                              timeout=GIT_SIGNAL_TIMEOUT, env={**os.environ, **GIT_LOCAL_ENV})
+                              timeout=GIT_SIGNAL_TIMEOUT, env={**_no_git_env(), **GIT_LOCAL_ENV})
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -2501,11 +2596,14 @@ def _repo_root(repo: Path | None = None) -> Path | None:
     return Path(common).parent if common else None
 
 
+def _repo_tag(root: Path | None) -> str:
+    return hashlib.sha256(str(root).encode("utf-8", "surrogateescape")).hexdigest()[:8] \
+        if root else "norepo"
+
+
 def _task_scope(task_id: str, repo: Path | None = None) -> str:
     """Ledger key: the task in this repository, so another repo's task 22 is a separate budget."""
-    root = _repo_root(repo)
-    tag = hashlib.sha256(str(root).encode("utf-8", "surrogateescape")).hexdigest()[:8] if root else "norepo"
-    return f"{worktree_name(task_id)}@{tag}"
+    return f"{worktree_name(task_id)}@{_repo_tag(_repo_root(repo))}"
 
 
 def _scope_file(home: Path, env: dict, scope: str) -> Path:
@@ -3070,10 +3168,12 @@ def cmd_start(args, env: dict, home: Path) -> int:
     n = issue_number(args.task_id)
     if not n:
         check_task_id(args.task_id)
-    common = git(here, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if not common:
-        raise Refused(f"{here} is not inside a git repository")
-    repo = Path(common).parent  # the main checkout, also when run from a linked worktree
+    ck_here = _checkout(here)
+    if Path(ck_here.common).name != ".git":
+        raise Refused(f"aw start needs a repository whose git directory is <main checkout>/.git; "
+                      f"{_visible(here)} is in a submodule, a separate-git-dir checkout or a "
+                      "bare repository. Use aw switch with --worktree path:<dir> instead.")
+    repo = Path(ck_here.common).parent  # the main checkout, also when run from a linked worktree
     branch = args.branch or (f"issue/{n}" if n else f"task/{args.task_id}")
     request = " ".join(args.request).strip()
     if not request and not n:
@@ -3126,19 +3226,30 @@ def cmd_start(args, env: dict, home: Path) -> int:
         prompt += GRILL_NOTE
         _note_missing_grilling(args.agent, home, env)
     cmd += ["--agent", args.agent, *_launch_opts(args), "--prompt", prompt]
-    reserve = _budget_gate(args, env, home, _task_scope(args.task_id, repo),
+    reserve = _budget_gate(args, env, home, _task_scope(args.task_id, Path(ck_here.top)),
                            (ROLE_BUDGET.get(args.role, "implementer") if args.role
                             else KIND_ROLES.get(args.kind, "implementer")),
                            args.agent, args.task_id, repo)
+    task = n or args.task_id
+    fence = _Fence(env, home, task, _owner_scope(args.task_id, ck_here.common), ck_here.common,
+                   "start",
+                   (ROLE_BUDGET.get(args.role, "implementer") if args.role
+                    else KIND_ROLES.get(args.kind, "implementer")),
+                   args.agent, args.model, args.effort, f"name:{name}", branch,
+                   force=_confirm_force if args.force else None)
+    fence.check(args.dry_run)
+    reserve = fence.wrap(reserve)
     if route_line:
         print(route_line)  # after the budget summary, which comes first
     for note in dropped:
         print(note)
-    rc = _run_orca(cmd, env, args.dry_run, reserve=reserve)
+    rc = _run_orca(cmd, env, args.dry_run, reserve=reserve, after=fence.after,
+                   hold=lambda: fence.launch_fd)
     if rc == OK:
         tid = n or args.task_id
-        print(f"Next: aw switch {tid} <agent> to hand it over, "
-              f"aw review {tid} <agent> for an independent review.")
+        print(f"Next: when it stops, it runs aw release {tid} --handoff <comment URL or "
+              f"HANDOFF.md path> --apply; then aw switch {tid} <agent>, or aw review {tid} "
+              "<agent>.")
     return rc
 
 
@@ -3193,24 +3304,44 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
               ctx: dict | None = None, role_line: str | None = None,
               cfg_role: str | None = None) -> int:
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
+    if role == "takeover":
+        _check_selector(selector)
     # the budget and ledger are the target repo's; with a context already printed, that context's
     # repo is the target, so one launch never mixes two lookups
     target = (Path(ctx["repo"]) if ctx["repo"] else None) if ctx else _selector_repo(
         selector, env, strict=not args.dry_run)
+    ck = None
+    if role == "takeover" and target is not None:
+        # the one resolution of the target: the budget, the prompt, the role defaults, the fence
+        # and the launch path all come from this checkout, never from the selector again
+        ck = _checkout(target)
+        target = Path(ck.top)
     shown = Path(ctx["target"]) if ctx and ctx.get("target") else target  # the prompt's checkout
-    root = Path(git_toplevel(shown or Path.cwd()) or ".")
+    root = Path(ck.top) if ck else Path(git_toplevel(shown or Path.cwd()) or ".")
     if cfg_role:  # the project layer is the launch target's repository, else the cwd's
-        tl = git_toplevel(target) if target else None
+        tl = ck.top if ck else (git_toplevel(target) if target else None)
         role_line = _role_defaults(args, cfg_role, Path(tl) if tl else _cwd_top(), home, env)
         _need_agent(args, "switch")
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
     supervised = role == "reviewer" and any(env.get(v) for v in ORCA_SESSION_ENVS)
     dropped = _degrade(args)
-    # An agent's own workspace is "current"; a derived name:<worktree> may not exist.
-    cmd = None if supervised else _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
     reserve = _budget_gate(args, env, home, _task_scope(args.task_id, target),
                            "reviewer" if role == "reviewer" else "implementer", args.agent,
                            args.task_id, target, ctx)
+    fence = None
+    if role == "takeover":  # a writer: fenced like `start`
+        common = ck.common if ck else None
+        fence = _Fence(env, home, issue_number(args.task_id) or args.task_id,
+                       _owner_scope(args.task_id, common), common, "switch", "takeover", args.agent,
+                       args.model, args.effort, selector,
+                       force=_confirm_force if getattr(args, "force", False) else None, ck=ck)
+        fence.check(args.dry_run)
+        reserve = fence.wrap(reserve)
+        prompt += fence.note
+        if ck:  # launch where the checks ran: a name, alias or `active` may move
+            selector = "path:" + ck.top
+    # An agent's own workspace is "current"; a derived name:<worktree> may not exist.
+    cmd = None if supervised else _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
     if role_line:
         print(role_line)
     if preamble:
@@ -3220,7 +3351,9 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
     if supervised:
         return _run_worker(args.worktree or "current", args.agent, args.model, args.effort, prompt,
                            env, args.dry_run, reserve)
-    return _run_orca(cmd, env, args.dry_run, reserve=reserve)
+    return _run_orca(cmd, env, args.dry_run, reserve=reserve,
+                     after=fence.after if fence else None,
+                     hold=(lambda: fence.launch_fd) if fence else None)
 
 
 # Orca documents no single "inside an agent session" marker. ORCA_TERMINAL_HANDLE is documented
@@ -3264,9 +3397,7 @@ def _unlink_quietly(path: str) -> None:
 
 
 def cmd_switch(args, env: dict, home: Path) -> int:
-    return _relaunch(args, env, "takeover", SWITCH_NOTE, home, cfg_role="implementer", preamble=
-                     "Before switching: the current agent has written its handoff (task-handoff "
-                     "skill) and has stopped, so two agents never edit the same worktree.")
+    return _relaunch(args, env, "takeover", SWITCH_NOTE, home, cfg_role="implementer")
 
 
 CI_POLL_SECONDS = 30
@@ -3391,6 +3522,1559 @@ def wait_for_ci(env: dict, ref: str, timeout: float, required: list[str] | None 
             raise Refused(f"CI had not finished after {int(timeout // 60)} minutes; "
                           "rerun aw review --after-ci")
         time.sleep(max(0, min(CI_POLL_SECONDS, timeout - elapsed)))
+
+
+# --------------------------------------------------------------------------- ownership
+# One record per task under <state dir>/owners/ (scripts/wfowner.py). Runtime state like the
+# budget ledger: no backup and no restore, since restoring could revive a stale lease. Every
+# read-modify-write holds the registry lock; it is never held across the orca call.
+OWNER_MAX = 64 * 1024
+HANDOFF_MAX = 64 * 1024
+EXISTING_MAX = wfowner.EXISTING_MAX
+FINGERPRINT_CAP = 256 * 1024 * 1024
+GIT_STAMP_TIMEOUT = 30
+
+
+def _owners_dir(home: Path, env: dict) -> Path:
+    return state_dir(home, env) / "owners"
+
+
+def _owner_file(home: Path, env: dict, scope: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_.@-]", "_", scope).lstrip(".") or "task"
+    return _owners_dir(home, env) / f"{safe}.json"
+
+
+def _owner_unreadable(path, reason) -> Refused:
+    exc = Refused(f"ownership record {_visible(path)} is unreadable ({_visible(reason)}), so aw "
+                  "cannot tell who is writing. Inspect it; remove it only if no agent is "
+                  "writing in that task's worktree.")
+    exc.reason = str(reason)
+    return exc
+
+
+def _read_owner(path: Path) -> dict | None:
+    """The validated record, None when there is none; anything else is refused (R8)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))  # a FIFO must not block
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise _owner_unreadable(path, exc.strerror or "cannot open") from None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > OWNER_MAX:
+                raise _owner_unreadable(path, "not a regular file of at most 64 KiB")
+            data = fh.read(OWNER_MAX + 1)
+    except OSError as exc:
+        raise _owner_unreadable(path, exc.strerror or "cannot read") from None
+    try:
+        return wfowner.check(wfgraph.providers.load_json(data.decode("utf-8")))
+    except (ValueError, UnicodeDecodeError) as exc:  # Invalid is a ValueError
+        raise _owner_unreadable(path, str(exc)[:200]) from None
+
+
+def _read_task_owner(path: Path, task: str, repo: Path | None) -> dict | None:
+    """The record of this task, None when there is none. A record of another task or
+    repository under the same file name (42 and issue-42 map to one name) is refused: it is
+    not this task's lease and must not be read, replaced or released as if it were."""
+    doc = _read_owner(path)
+    if doc and (doc["task"] != task or (repo and doc["repo"] and doc["repo"] != str(repo))):
+        raise Refused(f"ownership record {_visible(path)} belongs to task "
+                      f"{_visible(doc['task'])}, not task {_visible(task)} (task IDs 42 and "
+                      "issue-42 share one record name). Use one form of the ID. Nothing was "
+                      "recorded or launched.")
+    return doc
+
+
+def _write_owner(path: Path, doc: dict) -> None:
+    """Validate, then write: the tool never writes what its own reader rejects."""
+    try:
+        wfowner.check(doc)
+        while True:
+            data = (json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode()
+            if len(data) <= OWNER_MAX or not doc["history"]:
+                break
+            doc = dict(doc, history=doc["history"][1:])  # history is informational: drop the oldest
+    except ValueError as exc:
+        raise Refused(f"internal: refusing to write an invalid ownership record ({exc})")
+    if len(data) > OWNER_MAX:
+        raise Refused("internal: ownership record is too large to write")
+    _ensure_owners_dir(path.parent)
+    atomic_write(path, data, 0o600)
+
+
+def _ensure_owners_dir(d: Path) -> None:
+    if d.is_symlink():
+        raise Refused(f"{_visible(d)} is a symlink; remove it")
+    d.parent.mkdir(parents=True, exist_ok=True)
+    d.mkdir(mode=0o700, exist_ok=True)
+    if not d.is_dir():
+        raise Refused(f"{_visible(d)} is not a directory")
+
+
+@contextlib.contextmanager
+def _owner_lock(home: Path, env: dict):
+    d = _owners_dir(home, env)
+    _ensure_owners_dir(d)
+    with _locked(d / "registry"):
+        yield
+
+
+def _unlink_owner(path: Path) -> None:
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+# Git run on a checkout the ownership code does not trust: never a program its repo-local config
+# names, never a repository or config the caller's environment redirects it to. Every GIT_*
+# variable of the shell is dropped (aw sets its own: GIT_LOCAL_ENV and the config pairs below), so
+# nothing can redirect the repository or the config, or inject one. fsmonitor, hooks and submodule
+# recursion are off through the highest-precedence config scope. A filter driver is a program git
+# runs on status and diff, and one defined in the checkout's own config (local or worktree scope,
+# includes followed) is refused before any git call that could run it: see _refuse_local_filters.
+# Filters from the user's global and system config are theirs and stay.
+_GIT_BASE_CONFIG = (("core.fsmonitor", "false"), ("core.hooksPath", os.devnull),
+                    ("submodule.recurse", "false"))
+
+
+class ConfigRefused(Refused):
+    """The checkout's git config is one aw will not run git under (not the same as an unreadable
+    checkout: `_own_git` reports that as no result, and passes this one on)."""
+
+
+def _git_env(pairs: tuple) -> dict:
+    """The environment without any GIT_* variable of the caller, plus aw's own local-only
+    settings and `pairs` of config as GIT_CONFIG_* (the highest-precedence scope)."""
+    env = _no_git_env()
+    env.update(GIT_LOCAL_ENV)
+    env["GIT_CONFIG_COUNT"] = str(len(pairs))
+    for i, (k, v) in enumerate(pairs):
+        env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = k, v
+    return env
+
+
+def _run_git(cwd, argv: tuple, env: dict) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(["git", "-C", str(cwd), "--no-optional-locks", *argv],
+                              capture_output=True, timeout=GIT_STAMP_TIMEOUT, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _refuse_local_filters(top) -> None:
+    """Refuse (ConfigRefused) a checkout whose own git config defines any `filter.*` key, of any
+    driver name (the empty one too) and any variable: .git/config, config.worktree and the files
+    they include (include and includeIf, as git evaluates them). The listing is NUL-separated
+    `scope origin key` triples under the sanitized environment, so a redirected or injected
+    config cannot hide a key. Also refuses when the config cannot be listed."""
+    def fail():
+        return Refused(f"cannot read the git config of {_visible(top)}; nothing was recorded or "
+                       "launched.")
+    r = _run_git(top, ("config", "--list", "-z", "--show-scope", "--show-origin", "--name-only"),
+                 _git_env(_GIT_BASE_CONFIG))
+    if r is None or r.returncode != 0:
+        raise fail()
+    parts = r.stdout.split(b"\0")
+    if parts.pop() != b"" or len(parts) % 3:
+        raise fail()
+    for scope, origin, key in zip(parts[0::3], parts[1::3], parts[2::3]):
+        key = os.fsdecode(key)
+        if scope in (b"local", b"worktree") and key.lower().startswith("filter."):
+            where = _visible(os.fsdecode(origin).removeprefix("file:"))
+            raise ConfigRefused(
+                f"the git config of {_visible(top)} defines `{_visible(key)}` "
+                f"({os.fsdecode(scope)} scope, in {where}). A filter is a program git runs when "
+                "aw reads the checkout's state, and aw never runs one a checkout's own config "
+                f"names. Remove that section from {where}, or define the filter in your global "
+                "git config instead (a Git LFS set up with `git lfs install --local` is the "
+                "common case: `git lfs install` globally and `git lfs uninstall --local` here). "
+                "Nothing was recorded or launched.")
+
+
+def _own_git_env(top) -> dict:
+    _refuse_local_filters(top)
+    return _git_env(_GIT_BASE_CONFIG)
+
+
+def _refuse_populated_submodules(cwd, env: dict) -> None:
+    """Refuse (Refused) a checkout with a populated submodule: an index entry of mode 160000
+    whose directory holds a checkout of its own (a `.git` inside). git status descends into one,
+    reads its config and runs a filter that config names, which _refuse_local_filters (it reads
+    this checkout's config only) cannot see; accepting its dirty or moved state unread would
+    vouch for what nobody looked at. A submodule that is not initialized (an empty directory)
+    is never opened and verifies. ls-files reads the index and does not descend; a listing that
+    cannot be read refuses."""
+    def fail(why):
+        return Refused(f"cannot read the submodules of {_visible(cwd)} ({why}); nothing was "
+                       "verified.")
+    r = _own_git(cwd, "rev-parse", "--show-toplevel", env=env)
+    if r is None or r.returncode != 0:
+        raise fail("not a git checkout")
+    top = os.fsdecode(r.stdout[:-1] if r.stdout.endswith(b"\n") else r.stdout)
+    r = _own_git(top, "ls-files", "--stage", "-z", env=env)
+    if r is None or r.returncode != 0:
+        raise fail("git ls-files failed")
+    found = []
+    for entry in r.stdout.split(b"\0"):
+        meta, _, rel = entry.partition(b"\t")
+        if meta.startswith(b"160000 ") and os.path.lexists(
+                os.path.join(os.fsencode(top), rel, b".git")):
+            found.append(_visible(os.fsdecode(rel)))
+    if found:
+        raise Refused(f"the checkout has populated submodule(s) ({', '.join(sorted(set(found)))}): "
+                      "git would open each to read its state and run what its own git config "
+                      "names, and a dirty or moved submodule would pass unseen, so aw does not "
+                      "verify through them. Verify this task's checkout by hand, or deinitialize "
+                      "the submodules (git submodule deinit --all).")
+
+
+def _own_git(cwd, *argv: str, env: dict | None = None) -> subprocess.CompletedProcess | None:
+    """Run git in `cwd` under the sanitized environment (`env`, from _own_git_env, when the
+    caller makes several calls on one checkout). None when git cannot run or `cwd` is no
+    readable repository; a config aw refuses (a filter) raises ConfigRefused."""
+    if env is None:
+        try:
+            env = _own_git_env(cwd)
+        except ConfigRefused:
+            raise
+        except Refused:
+            return None
+    return _run_git(cwd, argv, env)
+
+
+def _own_git_text(cwd, *argv: str) -> str | None:
+    r = _own_git(cwd, *argv)
+    if r is None or r.returncode != 0:
+        return None
+    try:
+        return r.stdout.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+
+
+class Checkout(NamedTuple):
+    """One checkout, resolved once per command: git's toplevel, its device:inode, and the real
+    path of the git directory it shares with its linked worktrees (the repository)."""
+    top: str
+    key: str
+    common: str
+
+
+def _checkout(path) -> Checkout:
+    """The checkout containing `path`, from one git call: top is git's toplevel, key the device
+    and inode of top (so symlinks, subdirectories and case variants of one checkout meet), common
+    the real path of the common git directory, which is the repository's identity: the same from
+    every linked worktree, and distinct for a submodule, a separate git directory or a bare
+    repository (whose directory is not <checkout>/.git). Refuses a path of another shape: both
+    must be absolute and printable. Device numbers can change when a volume is remounted."""
+    def fail(why):
+        return Refused(f"cannot read the worktree state of {_visible(path)} ({why}); nothing was "
+                       "recorded or launched.")
+    r = _own_git(Path(path), "rev-parse", "--show-toplevel", "--path-format=absolute",
+                 "--git-common-dir")
+    if r is None or r.returncode != 0:
+        raise fail("not a git checkout")
+    raw = os.fsdecode(r.stdout[:-1] if r.stdout.endswith(b"\n") else r.stdout)  # a name may end in spaces
+    lines = raw.split("\n")
+    if len(lines) != 2 or not all(ln and os.path.isabs(ln) and ln.isprintable() for ln in lines):
+        raise fail("its path is not a single printable absolute path")
+    top, common = lines
+    try:
+        st = os.stat(top)
+    except OSError as exc:
+        raise fail(exc.strerror) from None
+    return Checkout(top, f"{st.st_dev}:{st.st_ino}", os.path.realpath(common))
+
+
+def _owner_scope(task: str, common: str | Path | None) -> str:
+    """The ownership record's name: the task in this repository (its common git directory)."""
+    return f"{worktree_name(task)}@{_repo_tag(common)}"
+
+
+def _main_checkout(common: str | Path | None) -> str:
+    """The checkout to name in a printed command for repository `common`: the main checkout when
+    the git directory is <checkout>/.git, else the directory itself."""
+    c = Path(common) if common else Path(".")
+    return str(c.parent if c.name == ".git" else c)
+
+
+def _stamp_git(top: str, env: dict, *argv: str) -> bytes:
+    def fail(why):
+        return Refused(f"cannot read the worktree state of {_visible(top)} ({why}); nothing was "
+                       "recorded or launched.")
+    r = _own_git(top, *argv, env=env)
+    if r is None:
+        raise fail("git could not run")
+    if r.returncode != 0:
+        raise fail(f"git {argv[0]} exited {r.returncode}")
+    if len(r.stdout) > FINGERPRINT_CAP:
+        raise fail("too much uncommitted content to fingerprint")
+    return r.stdout
+
+
+def _hash_path(h, top: str, label: bytes, rel: bytes, seen: int) -> int:
+    """Add a file's (or symlink's) path and bytes to a fingerprint; returns the running total
+    of bytes read, refusing past FINGERPRINT_CAP."""
+    h.update(b"\0" + label + b"\0" + rel + b"\0")
+    p = os.path.join(os.fsencode(top), rel)
+    try:
+        st = os.lstat(p)
+        # a type tag first: a symlink to `target` and a file holding `target` are not one state
+        h.update(b"L" if stat.S_ISLNK(st.st_mode) else b"F" if stat.S_ISREG(st.st_mode) else b"O")
+        if stat.S_ISLNK(st.st_mode):
+            h.update(os.readlink(p))
+        elif stat.S_ISREG(st.st_mode):
+            seen += st.st_size
+            if seen > FINGERPRINT_CAP:
+                raise Refused(f"cannot read the worktree state of {_visible(top)} (too much "
+                              "uncommitted content to fingerprint); nothing was recorded or "
+                              "launched.")
+            with open(p, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+    except OSError as exc:
+        raise Refused(f"cannot read the worktree state of {_visible(top)} "
+                      f"({exc.strerror}); nothing was recorded or launched.") from None
+    return seen
+
+
+def _worktree_stamp(top: str, exclude: str | None = None) -> dict:
+    """Branch, HEAD and an uncommitted-changes fingerprint, from read-only git calls (no index
+    lock). `exclude` is a path (relative to top) left out, so writing the handoff file does not
+    change the state it describes. Any failure refuses (fail closed)."""
+    spec = ["--", ".", *([f":(exclude,literal){exclude}"] if exclude else [])]
+    env = _own_git_env(top)
+    raw = _stamp_git(top, env, "branch", "--show-current").decode("utf-8", "replace").strip()
+    branch = _bounded(raw)
+    if raw and branch is None:  # else a long branch would read as a detached HEAD
+        raise Refused(f"branch name of {_visible(top)} cannot be recorded (over 255 characters or "
+                      "not printable); rename the branch. Nothing was recorded or launched.")
+    head = _stamp_git(top, env, "rev-parse", "--verify", "-q", "HEAD") \
+        .decode("ascii", "replace").strip()
+    if not re.fullmatch(HEAD_PATTERN, head):
+        raise Refused(f"cannot read the worktree state of {_visible(top)} (no commit yet); "
+                      "nothing was recorded or launched.")
+    status = _stamp_git(top, env, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                        "--ignore-submodules=dirty", *spec)
+    # tracked files status does not show: assume-unchanged (lower-case tag) and skip-worktree
+    # (S); only those on disk count, so a sparse checkout's absent files are no state
+    hidden = [e[2:] for e in _stamp_git(top, env, "ls-files", "-v", "-z").split(b"\0")
+              if len(e) > 2 and (e[:1] == b"S" or e[:1].islower())
+              and (not exclude or e[2:] != os.fsencode(exclude))]
+    root_b = os.fsencode(top)
+    hidden = [rel for rel in hidden if os.path.lexists(os.path.join(root_b, rel))]
+    if not status and not hidden:
+        return {"branch": branch, "head": head, "dirty": False, "fingerprint": None}
+    h = hashlib.sha256(status)
+    h.update(b"\0diff\0")
+    h.update(_stamp_git(top, env, "diff", "--binary", "--no-ext-diff", "--no-textconv",
+                        "--no-color", "--ignore-submodules=dirty", "HEAD", *spec))
+    h.update(b"\0index\0")  # the index on its own: staged bytes can change under a same worktree
+    h.update(_stamp_git(top, env, "diff", "--cached", "--binary", "--no-ext-diff",
+                        "--no-textconv", "--no-color", "--ignore-submodules=dirty", "HEAD",
+                        *spec))
+    seen, entries = 0, status.split(b"\0")
+    i = 0
+    while i < len(entries):
+        e = entries[i]
+        i += 1
+        if len(e) < 4:
+            continue
+        if e[0:1] in b"RC" or e[1:2] in b"RC":
+            i += 1  # the rename's original path
+        if e[:2] != b"??":
+            continue
+        seen = _hash_path(h, top, b"untracked", e[3:], seen)
+    for rel in hidden:
+        seen = _hash_path(h, top, b"hidden", rel, seen)
+    return {"branch": branch, "head": head, "dirty": True, "fingerprint": h.hexdigest()[:16]}
+
+
+# ----- handoff matching, leases and `aw release`
+GITHUB_COMMENT_RE = wfowner.GITHUB_COMMENT_RE
+_SCP_ORIGIN_RE = re.compile(r"(?:[^/@:?#]+@)?(?P<host>[^/@:?#]+):(?P<path>[^:?#@]+)")
+
+
+def _github_origin(top: str) -> tuple[str, str] | None:
+    """(owner, repository) of `origin` when its host is github.com (or a subdomain, an SSH alias
+    such as legacy.github.com) and its path is exactly owner/repo; else None. Local: reads the
+    configured URL, no network."""
+    url = _own_git_text(Path(top), "remote", "get-url", "origin")
+    url = url or ""
+    if re.match(r"[a-z][a-z0-9+.-]*://", url, re.I):
+        try:
+            u = urlsplit(url)
+            host, path = u.hostname, u.path
+            u.port  # noqa: B018 -- raises ValueError on a bad port
+        except ValueError:
+            return None
+        if not host or u.query or u.fragment or "?" in url or "#" in url or "@" in path:
+            return None
+    else:
+        m = _SCP_ORIGIN_RE.fullmatch(url)
+        if not m:
+            return None
+        host, path = m.group("host"), m.group("path")
+    host = host.lower()
+    if host != "github.com" and not host.endswith(".github.com"):
+        return None
+    path = path.strip("/")
+    path = path[:-4] if path.endswith(".git") else path
+    parts = path.split("/")
+    if len(parts) != 2 or not all(parts) or any(c.isspace() for c in path):
+        return None
+    return parts[0], parts[1]
+
+
+def _github_handoff_refusal(task: str) -> Refused:
+    return Refused("--handoff must be a HANDOFF.md path inside the worktree, or "
+                   f"https://github.com/<owner>/<repo>/issues/{issue_number(task) or '<n>'}"
+                   "#issuecomment-<n> for this repository's GitHub remote.")
+
+
+def _check_github_handoff(ref: str, top: str, task: str) -> None:
+    """The comment URL names this task's issue in the repository `origin` points at."""
+    m = GITHUB_COMMENT_RE.fullmatch(ref)
+    origin = _github_origin(top) if m else None
+    if not m or not origin or issue_number(task) != m.group(3) or \
+            [origin[0].lower(), origin[1].lower()] != [m.group(1).lower(), m.group(2).lower()]:
+        raise _github_handoff_refusal(task)
+
+
+def _ts(t) -> str:
+    try:
+        return dt.datetime.fromtimestamp(int(t), dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    except (ValueError, OverflowError, OSError, TypeError):  # a stored time outside the calendar
+        return "invalid time"
+
+
+def _launch_path(owner_path: Path) -> Path:
+    """The lock a launching process holds from writing `launch: pending` until it records the
+    outcome. It is never deleted, and a dead process leaves it free."""
+    return owner_path.with_suffix(".launch")
+
+
+def _launch_busy(owner_path: Path) -> bool:
+    """Whether a process is launching under this record right now: its launch lock is held.
+    Creates nothing (a missing file is free). Where flock is missing nothing can be told, so
+    nothing is held; any other failure counts as busy, which only refuses a takeover."""
+    try:
+        import fcntl
+    except ImportError:
+        return False
+    try:
+        fd = os.open(_launch_path(owner_path), os.O_RDONLY | _NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return True
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _doc_busy(home: Path, env: dict, doc: dict | None) -> bool:
+    """Whether the record's current lease is a launch some process is still making."""
+    cur = doc["current"] if doc else None
+    return bool(cur and cur["status"] == "active" and cur["launch"] == "pending"
+                and cur["via"] != "release" and _launch_busy(_owner_file(home, env, doc["scope"])))
+
+
+def _launch_text(cur: dict, busy: bool = False) -> str:
+    """What a lease says about its launch. A lease made by `release` never launched anything, so
+    it has no launch to have been interrupted; a start or switch still pending was, unless the
+    process that holds its launch lock is still at it."""
+    if cur["via"] == "release":
+        return "launch none"
+    if cur["launch"] != "pending":
+        return f"launch {cur['launch']}"
+    return "launch pending (" + ("aw is launching it now" if busy else
+                                 "launch outcome not recorded: aw stopped during the launch") + ")"
+
+
+def _lease_line(cur: dict, busy: bool = False) -> str:
+    """The one summary of a lease that every message, `sessions` and `status` print."""
+    return _visible(
+        f"{cur['status']} {cur['agent'] or 'unknown agent'} {cur['model'] or 'default'} effort "
+        f"{cur['effort'] or 'default'}, lease {cur['lease'][:8]} since {_ts(cur['acquired_at'])} "
+        f"(aw {cur['via']}), {_launch_text(cur, busy)}"
+        f", worktree {cur['worktree'] or 'unresolved'}, session reference: not recorded")
+
+
+def _busy_refusal(task: str, cur: dict) -> Refused:
+    t = _visible(task)
+    return Refused(f"task {t} is being launched by another aw process right now (lease "
+                   f"{cur['lease'][:8]}, launch pending). Wait for it to finish, then check "
+                   f"{_sh('aw', 'status', task)}. Do not release or force it while it runs. "
+                   "Nothing was recorded or launched.")
+
+
+def _handoff_default(task: str) -> str | None:
+    return None if issue_number(task) else f"docs/agent/tasks/{task}/HANDOFF.md"
+
+
+def _local_handoff(path_arg: str, top: str, task: str) -> tuple[str, str, bytes]:
+    """(path relative to the real top, absolute path, bytes) of a local handoff, which must be a
+    regular non-symlink file inside the worktree of at most 64 KiB."""
+    bad = _github_handoff_refusal(task)
+    realtop = os.path.realpath(top)
+    cand = os.path.abspath(path_arg)
+    real = os.path.realpath(cand)
+    if not cand.isprintable() or not real.isprintable() or \
+            not (real + os.sep).startswith(realtop + os.sep) or real == realtop:
+        raise bad
+    # The path as written must reach the worktree without a symlink below it: walk up to the
+    # first ancestor that is the worktree, then lstat every component down to the file.
+    chain, anc = [], cand
+    while os.path.realpath(anc) != realtop:
+        chain.append(anc)
+        parent = os.path.dirname(anc)
+        if parent == anc:
+            raise bad
+        anc = parent
+    try:
+        if any(stat.S_ISLNK(os.lstat(c).st_mode) for c in chain):
+            raise bad
+        # An alias of the worktree itself is fine when it lives outside it; a link inside it that
+        # points back at the root (p -> .) is a symlink component too.
+        if os.path.islink(anc) and (os.path.realpath(os.path.dirname(anc)) + os.sep).startswith(
+                realtop + os.sep):
+            raise bad
+    except OSError:
+        raise bad from None
+    try:
+        st = os.lstat(real)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > HANDOFF_MAX:
+            raise bad
+        with open(real, "rb") as fh:
+            data = fh.read(HANDOFF_MAX + 1)
+        data.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise Refused(f"cannot read the handoff {_visible(path_arg)} (it must be a UTF-8 file of "
+                      "at most 64 KiB inside the worktree)") from None
+    return os.path.relpath(real, realtop), real, data
+
+
+def _read_handoff_file(real: str, top: str) -> bytes | None:
+    """The bytes of the recorded local handoff `real`, only if it is still, now, a regular file of
+    at most 64 KiB inside the real worktree that no symlink leads to (not as the last component,
+    not through a directory); else None. The open does not follow a link."""
+    realtop = os.path.realpath(top)
+    if os.path.realpath(real) != real or not (real + os.sep).startswith(realtop + os.sep) \
+            or real == realtop:
+        return None
+    try:
+        fd = os.open(real, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > HANDOFF_MAX:
+                return None
+            return fh.read(HANDOFF_MAX + 1)
+    except OSError:
+        return None
+
+
+def _accepted_heads(top: str, sha: str | None, head: str, rel: str | None) -> list[str]:
+    """HEAD, plus the commit `sha` (the one the handoff's HEAD field names) when it is an
+    ancestor of HEAD and the only path changed since is the handoff file itself (a handoff
+    cannot name the commit holding it). Rename detection is off: a rename into the handoff also
+    deletes its source, which must show. A changed submodule commit shows too, whatever the
+    config says."""
+    heads = [head]
+    if not rel or not sha or head.startswith(sha):
+        return heads
+    full = _own_git_text(Path(top), "rev-parse", "--verify", "-q", f"{sha}^{{commit}}")
+    if not full or not re.fullmatch(HEAD_PATTERN, full):
+        return heads
+    anc = _own_git(Path(top), "merge-base", "--is-ancestor", full, head)
+    diff = _own_git(Path(top), "diff", "--no-renames", "--name-only", "-z",
+                    "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", full, head)
+    if anc is not None and anc.returncode == 0 and diff is not None and diff.returncode == 0 \
+            and diff.stdout.decode("utf-8", "replace").split("\0")[:-1] == [rel]:
+        heads.append(full)
+    return heads
+
+
+def _handoff_ref(arg: str | None, top: str, task: str, stamp_fn) -> tuple[dict | None, dict]:
+    """(handoff record or None, stamp). `stamp_fn(exclude)` stamps the worktree leaving out a
+    local handoff. A local handoff must name the state; a GitHub one is attested only."""
+    arg = arg or None
+    if arg and GITHUB_COMMENT_RE.fullmatch(arg):
+        _check_github_handoff(arg, top, task)
+        return ({"kind": "github", "ref": arg, "sha256": None, "checked": False,
+                 "at": int(time.time())}, stamp_fn(None))
+    if arg is None:
+        d = _handoff_default(task)
+        if d and os.path.isfile(os.path.join(top, d)):
+            arg = os.path.join(top, d)
+        else:
+            return None, stamp_fn(None)
+    elif re.match(r"[a-z][a-z0-9+.-]*://", arg):
+        raise _github_handoff_refusal(task)
+    rel, real, data = _local_handoff(arg, top, task)
+    stamp = stamp_fn(rel)
+    text = data.decode("utf-8")
+    problems = wfowner.names_state(
+        text, stamp["branch"], _accepted_heads(top, wfowner.head_sha(text), stamp["head"], rel),
+        stamp["dirty"])
+    if problems:
+        raise Refused(f"{_visible(arg)} does not follow the handoff format: {'; '.join(problems)}. "
+                      'Each field is one whole line, once: "HEAD: <sha of HEAD>" or "HEAD: <sha> '
+                      'dirty: <files not committed>", and "Worktree / branch: <path> / <branch>". '
+                      'Update the handoff, then rerun.')
+    return ({"kind": "local", "ref": real, "sha256": hashlib.sha256(data).hexdigest(),
+             "checked": True, "at": int(time.time())}, stamp)
+
+
+def _handoff_label(h: dict | None) -> str:
+    if not h:
+        return "none"
+    if h["kind"] == "github":
+        return f"github {_visible(h['ref'])} (attested by the releasing agent, comment not read)"
+    return f"local {_visible(h['ref'])} (sha256 {h['sha256'][:12]})"
+
+
+def _resolve_target(args, env: dict) -> Path:
+    """The directory a release or status is about: --worktree's, else the current directory.
+    A name:/id: selector Orca cannot resolve is refused."""
+    if getattr(args, "worktree", None):
+        _check_selector(args.worktree)
+        target = _selector_repo(args.worktree, env, strict=True)
+        if target is None:
+            raise Refused(f"cannot resolve the worktree {_visible(args.worktree)} to a git "
+                          "checkout; use path:<dir>")
+        return target
+    return Path.cwd()
+
+
+def _check_selector(sel: str) -> None:
+    if not sel.isprintable() or len(sel) > 1024:
+        raise Refused("--worktree must be printable text of at most 1024 characters")
+
+
+def _lease_id() -> str:
+    return os.urandom(8).hex()
+
+
+def cmd_release(args, env: dict, home: Path) -> int:
+    task = issue_number(args.task_id) or args.task_id
+    if not issue_number(args.task_id):
+        check_task_id(args.task_id)
+    ck = _checkout(_resolve_target(args, env))
+    top, key, repo = ck.top, ck.key, ck.common
+    scope = _owner_scope(task, repo)
+    path = _owner_file(home, env, scope)
+    if args.unbound:
+        if args.handoff:
+            raise Refused("--unbound releases a start that made no worktree: there is no "
+                          "handoff to record")
+        return _release_unbound(args, env, home, task, ck, path)
+    if args.force:
+        raise Refused("--force is only for --unbound")
+
+    def build(doc):
+        """(new record, handoff, stamp, note) for the record as read, or Refused."""
+        cur = doc["current"] if doc else None
+        if cur and cur["key"] and cur["key"] != key:
+            raise Refused(f"task {_visible(task)}'s lease is for worktree "
+                          f"{_visible(cur['worktree'])}, not {_visible(top)}; pass "
+                          f"{_sh('--worktree', 'path:' + cur['worktree'])}.")
+        if cur and cur["status"] == "active" and cur["launch"] == "pending" \
+                and _launch_busy(path):
+            raise _busy_refusal(task, cur)
+        took = cur["took_over"] if cur else None  # fixed at acquire; survives every release
+        want = args.handoff
+        reuse = bool(not want and cur and cur["status"] == "active" and cur["handoff"]
+                     and cur["launch"] != "started")
+        if reuse:  # the takeover never started: the handoff it took over from still stands
+            want = cur["handoff"]["ref"]
+        handoff, stamp = _handoff_ref(want, top, task, lambda ex: _worktree_stamp(top, ex))
+        if handoff and took and cur["launch"] == "started" \
+                and wfowner.handoff_identity(handoff) == took:
+            raise Refused(f"{_visible(handoff['ref'])} is the handoff this lease took over from; "
+                          "write a new one.")
+        _cross_task(home, env, key, path, repo, top, unbound=False)  # as switch would
+        now = int(time.time())
+        if doc is None:  # no record at all: a legacy task enters the flow released
+            new = wfowner.lease(_lease_id(), "release", "legacy", None, None, None,
+                        f"path:{top}", top, key, stamp["branch"], stamp["head"], now)
+            doc = wfowner.acquire(None, new, task, scope, repo)
+            cur = doc["current"]
+        elif not cur["key"]:
+            if cur["via"] == "start" and cur["existing"] is not None and key in cur["existing"]:
+                found = _repo_worktrees(repo)  # an old checkout cannot be the one the start made
+                made = [p for p, k in found or () if k not in cur["existing"]]
+                if made or found is None:
+                    raise Refused(
+                        f"worktree {_visible(top)} existed before task {_visible(task)}'s start "
+                        "began, so it is not the one that start made"
+                        + (f"; worktrees created since: {', '.join(_visible(p) for p in made[:3])}. "
+                           "Release from the one it made." if made else
+                           " (and git cannot list every worktree now). ")
+                        + "If it made none, run "
+                        + _sh('aw', 'release', task, '--unbound', '--worktree',
+                              'path:' + _main_checkout(repo), '--apply') + ".")
+            doc = wfowner.bind(doc, cur["lease"], top, key, stamp["branch"])
+        return wfowner.release(doc, doc["current"]["lease"], stamp, handoff, now), handoff, stamp
+
+    doc = _read_task_owner(path, task, repo)
+    new, handoff, stamp = build(doc)
+    changed = doc is None or _release_changed(doc, new)
+    if args.apply and changed:
+        with _owner_lock(home, env):
+            again = _read_task_owner(path, task, repo)
+            if _owner_sig(again) != _owner_sig(doc):
+                raise Refused(f"task {_visible(task)}'s ownership changed while this command "
+                              f"ran (now: {_lease_line(again['current']) if again else 'none'}); "
+                              "nothing was recorded. Rerun it.")
+            if _doc_busy(home, env, again):  # the launcher may still spawn: leave its lease be
+                raise _busy_refusal(task, again["current"])
+            _cross_task(home, env, key, path, repo, top, unbound=False)
+            _write_owner(path, new)
+    cur = new["current"]
+    out = {"version": 1, "task": task, "lease": cur["lease"], "worktree": top,
+           "applied": bool(args.apply and changed), "changed": changed,
+           "stamp": stamp, "handoff": ({k: handoff[k] for k in ("kind", "ref", "checked")}
+                                       if handoff else None)}
+    if args.json:
+        print(json.dumps(out, ensure_ascii=True, sort_keys=True))
+    else:
+        verb = ("released" if args.apply else "would release") if changed else "already released"
+        print(f"{verb}: task {_visible(task)}, lease {cur['lease'][:8]}")
+        print(f"worktree: {_visible(top)} (branch {_visible(stamp['branch'] or 'detached')}, HEAD "
+              f"{stamp['head'][:9]}, "
+              + (f"uncommitted changes, fingerprint {stamp['fingerprint']}"
+                 if stamp["dirty"] else "clean") + ")")
+        print(f"handoff: {_handoff_label(handoff)}")
+        if not handoff:
+            print("warning: no handoff recorded; aw switch will refuse until the task is "
+                  "released again with --handoff <comment URL or HANDOFF.md path>.")
+        if changed and not args.apply:
+            print("Dry run: nothing written; add --apply to release.")
+    return CHANGES if (changed and not args.apply) else OK
+
+
+def _release_unbound(args, env: dict, home: Path, task: str, ck, path: Path) -> int:
+    """Release a `start` lease that never learned its worktree, when the start made none (a
+    failed start). It must not release a writer that may be running in a worktree the start made,
+    so it refuses while the launch lock is held, and when worktrees exist that were not there
+    when the start began (those are named: release from the one the task made). Where aw cannot
+    tell (the worktrees that existed were not recorded, or git cannot list every one of them: a
+    prunable or unreadable entry), or a person
+    knows better, `--force` asks them to type the task ID, as aw switch --force does."""
+    repo, t = ck.common, _visible(task)
+    main = _main_checkout(repo)
+
+    def plan(doc):
+        """("none" | "already" | "release", why a person must confirm or None)"""
+        cur = doc["current"] if doc else None
+        if cur is None:
+            raise Refused(f"task {t} has no lease in this repository, so there is nothing to "
+                          "release.")
+        if cur["status"] == "released" and cur["worktree"] is None:
+            return "already", None
+        if cur["via"] != "start" or cur["key"] is not None or cur["status"] != "active":
+            where = (f" It is for worktree {_visible(cur['worktree'])}: release it from there "
+                     f"({_sh('aw', 'release', task, '--worktree', 'path:' + cur['worktree'], '--handoff', '<URL or path>', '--apply')})."
+                     if cur["worktree"] else "")
+            raise Refused(f"task {t}'s lease is not a start lease without a worktree "
+                          f"({_lease_line(cur)}).{where}")
+        if _doc_busy(home, env, doc):
+            raise _busy_refusal(task, cur)
+        found = _repo_worktrees(repo)
+        if cur["existing"] is None or found is None:
+            return "release", ("aw cannot tell whether this start made a worktree (the "
+                               "worktrees that existed when it began were not recorded, or git "
+                               "cannot list every one of them now)")
+        known = set(cur["existing"])
+        new = [p for p, k in found if k not in known]
+        if new:
+            cmds = "; ".join(
+                _sh('aw', 'release', task, '--worktree', 'path:' + p, '--handoff', '<URL or path>',
+                    '--apply') for p in new[:3]) + ("; ..." if len(new) > 3 else "")
+            return "release", (f"worktrees were created since task {t}'s start began, so it may "
+                               f"have made one and an agent may be writing in it: "
+                               f"{', '.join(_visible(p) for p in new[:3])}"
+                               f"{', ...' if len(new) > 3 else ''}. Release from the one it made "
+                               f"({cmds})")
+        return "release", None
+
+    def must_confirm(why):
+        if why and not args.force:
+            raise Refused(f"{why}. If you know task {t} made none, a person can run "
+                          f"{_sh('aw', 'release', task, '--unbound', '--force', '--worktree', 'path:' + main, '--apply')} "
+                          "at a terminal and confirm. Nothing was recorded.")
+
+    doc = _read_task_owner(path, task, repo)
+    action, why = plan(doc)
+    changed = action == "release"
+    if changed:
+        must_confirm(why)
+        if args.apply and why:
+            _confirm_force(types.SimpleNamespace(task=task), doc["current"],
+                           "Releasing it without a worktree lets another task use any worktree "
+                           "it may have made. Only do this if you know it made none.")
+    if args.apply and changed:
+        with _owner_lock(home, env):
+            again = _read_task_owner(path, task, repo)
+            if _owner_sig(again) != _owner_sig(doc):
+                raise Refused(f"task {t}'s ownership changed while this command ran (now: "
+                              f"{_lease_line(again['current']) if again else 'none'}); nothing "
+                              "was recorded. Rerun it.")
+            again_action, again_why = plan(again)
+            if again_why and not why:  # the worktrees changed since the person was asked
+                raise Refused(f"{again_why}; nothing was recorded. Rerun it.")
+            _write_owner(path, wfowner.release_unbound(again, again["current"]["lease"],
+                                                       int(time.time())))
+            doc = _read_task_owner(path, task, repo)
+    cur = doc["current"]
+    out = {"version": 1, "task": task, "lease": cur["lease"], "worktree": None,
+           "applied": bool(args.apply and changed), "changed": changed, "stamp": None,
+           "handoff": None}
+    if args.json:
+        print(json.dumps(out, ensure_ascii=True, sort_keys=True))
+    else:
+        verb = ("released" if args.apply else "would release") if changed else "already released"
+        print(f"{verb}: task {t}, lease {cur['lease'][:8]}")
+        print("worktree: none (the start made no worktree)")
+        if changed and not args.apply:
+            print("Dry run: nothing written; add --apply to release.")
+    return CHANGES if (changed and not args.apply) else OK
+
+
+def _owner_sig(doc: dict | None):
+    """The whole record, so any change between a read and a locked write (a re-release, a new
+    handoff, a rebound checkout) is seen, not only a new lease or status."""
+    return json.dumps(doc, sort_keys=True) if doc else None
+
+
+def _release_changed(old: dict, new: dict) -> bool:
+    """Whether releasing again records anything new: the handoff's `at` is only the clock."""
+    a, b = old["current"], new["current"]
+    if any(a[k] != b[k] for k in ("status", "stamp", "worktree", "key", "branch")):
+        return True
+    ha, hb = a["handoff"], b["handoff"]
+    return (ha and {k: v for k, v in ha.items() if k != "at"}) != (
+        hb and {k: v for k, v in hb.items() if k != "at"})
+
+
+# ----- fencing the launchers: one active writer per task and per worktree
+def _sh(*parts: str) -> str:
+    """A command line to paste: every argument quoted for a shell, then made printable."""
+    return _visible(" ".join(shlex.quote(p) for p in parts))
+
+
+def _target_arg(path: str | None, selector: str | None = None) -> str:
+    """The --worktree value for a printed command: the checkout's path, else the selector exactly
+    as it was given (never `path:` in front of a name: or id: selector)."""
+    return f"path:{path}" if path else (selector or "path:<its path>")
+
+
+def _owner_refusal_active(task: str, cur: dict, sel: str, busy: bool = False,
+                          repo=None) -> Refused:
+    if busy:  # its launcher is still running: nothing to recover yet
+        return _busy_refusal(task, cur)
+    wt = cur["worktree"]
+    if wt is None and cur["via"] == "start":  # a start whose worktree no release has named yet
+        unbound = _sh("aw", "release", task, "--unbound", "--worktree",
+                      "path:" + _main_checkout(repo), "--apply")
+        return Refused(
+            f"task {_visible(task)} already has an active writer: {_lease_line(cur)}. It started "
+            "a worktree that no release has named: if it is still working, let it finish; it "
+            f"releases from that worktree ({_sh('aw', 'release', task, '--handoff', '<URL or path>', '--apply')}"
+            ", run there). If it stopped without releasing, run that in the worktree it made; if "
+            f"the start made none, run {unbound} (it refuses while the launch runs). A person who "
+            "knows its process is gone can "
+            "rerun with --force at a terminal. Agents: do not release or force another agent's "
+            "lease; report this message.")
+    check = _sh("git", "-C", wt, "status") if wt else "git status in its worktree"
+    own = _sh("aw", "release", task, "--handoff", "<URL or path>", "--apply")
+    rel = _sh("aw", "release", task, "--worktree", _target_arg(wt, sel), "--handoff",
+              "<URL or path>", "--apply")
+    return Refused(
+        f"task {_visible(task)} already has an active writer: {_lease_line(cur)}. If it is "
+        f"still working, let it finish: it writes its handoff and runs {own}. If it stopped "
+        f"without releasing: check {check}, write or check the handoff, then run {rel} "
+        "yourself. "
+        "A person who knows its process is gone can rerun with --force at a terminal. Agents: "
+        "do not release or force another agent's lease; report this message.")
+
+
+def _cross_task(home: Path, env: dict, key: str | None, own: Path | None,
+                repo: Path | None = None, top: str | None = None,
+                unbound: bool = True, unresolved: bool = False) -> None:
+    """R2: another task's active lease on the same checkout, and an unbound `start` lease of
+    this repository that may be creating it (the checkout did not exist when that start began).
+    An unreadable record, or a listing that fails, refuses when the record is this repository's
+    (the file name carries the repository tag), because ownership cannot be verified."""
+    if not key and not unresolved:
+        return
+    d = _owners_dir(home, env)
+    try:
+        names = sorted(os.listdir(d))
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        raise Refused(f"cannot list the ownership records in {_visible(d)} "
+                      f"({exc.strerror or 'error'}), so aw cannot tell who is writing; "
+                      "nothing was launched.") from None
+    tag = _repo_tag(repo)
+    repo_s = str(repo) if repo else None
+    main = _main_checkout(repo)
+    for name in names:
+        p = d / name
+        if p == own or not name.endswith(".json"):
+            continue
+        try:
+            doc = _read_owner(p)
+        except Refused as exc:
+            if unresolved or name[:-5].rsplit("@", 1)[-1] == tag:
+                raise Refused(f"{exc} It {'may be' if unresolved else 'is'} this repository's, so aw cannot rule out a writer "
+                              "in this worktree; nothing was launched.") from None
+            continue
+        cur = doc["current"] if doc else None
+        if not cur or cur["status"] != "active":
+            continue
+        line = _lease_line(cur, _doc_busy(home, env, doc))
+        if unresolved:
+            raise Refused(f"the worktree cannot be resolved to a git checkout, and task "
+                          f"{_visible(doc['task'])} has an active writer ({line}), "
+                          "so aw cannot rule out a second writer in it. Use path:<dir> of an "
+                          "existing checkout, or release that task first.")
+        if cur["key"] == key:
+            raise Refused(f"worktree {_visible(cur['worktree'])} is held by task "
+                          f"{_visible(doc['task'])} ({line}); one writer per "
+                          f"worktree. Use this task's own worktree, or release task "
+                          f"{_visible(doc['task'])} first.")
+        if unbound and cur["key"] is None and doc["repo"] == repo_s and (
+                cur["existing"] is None or key not in cur["existing"]):
+            t = _visible(doc["task"])
+            if cur["existing"] is None:  # the listing at the start was incomplete: not "new"
+                why = ("has no worktree yet, and aw could not list the worktrees when the start "
+                       "began, so it cannot tell whether this one existed then (a stale entry "
+                       "git lists as prunable does this: run `git worktree prune` before a "
+                       "future start)")
+            else:
+                why = "has no worktree yet and this one did not exist when it began"
+            raise Refused(
+                f"this worktree may be the one task {t} is creating: its aw start lease "
+                f"({line}) {why}. Wait for that launch to finish and rerun. Once it has, task "
+                f"{t}'s agent releases the lease from the worktree it made "
+                f"(run {_sh('aw', 'release', doc['task'], '--apply')} there). "
+                f"If this is not task {t}'s worktree, and it made one, release from that one; "
+                f"if task {t} made none, a start that failed, run "
+                f"{_sh('aw', 'release', doc['task'], '--unbound', '--worktree', 'path:' + main, '--apply')}"
+                " (it refuses while the launch runs and names any worktree it may have made).")
+
+
+FORCE_HELP = ("replace another writer's active lease; a person must confirm at a terminal "
+              "(refused for agents)")
+
+
+def _open_tty() -> int:
+    """The controlling terminal of this process, opened for reading and writing. Agent shells
+    have none, so this raises OSError for them. Tests patch it."""
+    return os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
+
+
+def _confirm_force(fence, cur: dict, warning: str | None = None) -> None:
+    """--force is a person's decision: it needs stdin on a terminal AND a controlling terminal
+    to ask on, then the task ID typed back. Anything else is a refusal."""
+    no_person = Refused("--force needs a person at a terminal (no /dev/tty here). Agents must "
+                        "not force a takeover: report the refusal instead.")
+    try:
+        interactive = sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        interactive = False
+    if not interactive:
+        raise no_person
+    try:
+        fd = _open_tty()
+    except OSError:
+        raise no_person from None
+    task = _visible(fence.task)
+    # separate read and write streams: a terminal is not seekable, so "r+" would be refused
+    with os.fdopen(os.dup(fd), "w") as out, os.fdopen(fd, "r") as inp:
+        out.write(f"\nTask {task} has an active writer: {_lease_line(cur)}\n"
+                  + (warning or "Forcing replaces its lease without a handoff. Only do this if "
+                               "you know that process is gone.")
+                  + f"\nType the task ID ({task}) to continue: ")
+        out.flush()
+        answer = inp.readline(256).strip()
+    if answer != fence.task:
+        raise Refused("confirmation did not match; nothing was launched.")
+
+
+def _no_handoff(task: str) -> Refused:
+    t = _visible(task)
+    d = _handoff_default(task)
+    ref = f"<comment URL or {d}>" if d else "<comment URL>"
+    return Refused(f"no verified handoff for task {t}. Write the handoff (task-handoff "
+                   f"skill), then run {_sh('aw', 'release', task, '--handoff', ref, '--apply')} "
+                   "in its worktree, and rerun this command.")
+
+
+def _takeover_verdict(home: Path, env: dict, task: str, ck, doc: dict | None, own: Path,
+                      repo: str | None) -> tuple:
+    """(verdict, reason, handoff, stamp, label): would a switch into `ck` for `task` take over
+    `doc`'s lease? `aw switch` decides by this call and `aw status` shows it, with the same
+    arguments, so they cannot disagree. The verdict is "yes", "no" (a refusal: `reason` is its
+    message) or "active" (the lease has no release: a writer, `--force` or a refusal follows).
+    A Refused from reading the identity or the git state propagates: the answer is unknown."""
+    top = ck.top
+    try:
+        _cross_task(home, env, ck.key, own, repo, top)
+    except Refused as exc:
+        return "no", str(exc), None, None, ""
+    cur = doc["current"] if doc else None
+    if cur and cur["status"] == "active":
+        return "active", "the lease is still active, nothing was released", None, None, ""
+    if cur is None:
+        if issue_number(task):
+            return "no", str(_no_handoff(task)), None, None, ""
+        try:
+            handoff, stamp = _handoff_ref(None, top, task, lambda ex: _worktree_stamp(top, ex))
+        except Refused as exc:
+            return "no", str(exc), None, None, ""
+        if not handoff:
+            return "no", str(_no_handoff(task)), None, None, ""
+        return "yes", None, handoff, stamp, "verified by content, no release record"
+    if cur["key"] and cur["key"] != ck.key:
+        return "no", (f"task {_visible(task)}'s lease is for worktree {_visible(cur['worktree'])}, "
+                      f"not {_visible(top)}; pass "
+                      f"{_sh('--worktree', 'path:' + cur['worktree'])}."), None, None, ""
+    handoff = cur["handoff"]
+    if not handoff:
+        return "no", str(_no_handoff(task)), None, None, ""
+    ex = None
+    if handoff["kind"] == "local":
+        rp = os.path.realpath(top)
+        ex = os.path.relpath(handoff["ref"], rp) if handoff["ref"].startswith(rp + os.sep) else None
+    stamp = _worktree_stamp(top, ex)
+    why = wfowner.stamp_diff(cur["stamp"], stamp)
+    if why:
+        return "no", (f"the worktree changed since task {_visible(task)} was released at "
+                      f"{_ts(cur['released_at'])}: {why}. Someone may still be writing. If the "
+                      "change is intended, release again so the handoff describes it."), \
+            None, None, ""
+    if handoff["kind"] == "local":
+        data = _read_handoff_file(handoff["ref"], top)
+        if data is None or hashlib.sha256(data).hexdigest() != handoff["sha256"]:
+            return "no", (f"the handoff {_visible(handoff['ref'])} changed, is missing or is no "
+                          "longer a regular file inside the worktree (no symlink) since task "
+                          f"{_visible(task)} was released; release again."), None, None, ""
+        return "yes", None, handoff, stamp, "verified"
+    try:
+        _check_github_handoff(handoff["ref"], top, task)
+    except Refused as exc:
+        return "no", str(exc), None, None, ""
+    return "yes", None, handoff, stamp, "attested, content not checked"
+
+
+def _repo_worktrees(repo) -> list | None:
+    """[(path, device:inode)] of the worktrees of `repo`, or None when the listing is not
+    complete: git cannot list them, or an entry is prunable (its directory is gone, or moved
+    without git being told, so the checkout may live elsewhere under no name git knows), or its
+    directory cannot be examined. An incomplete listing cannot show that no checkout was made,
+    so every caller treats None as unknown."""
+    r = _own_git(Path(repo), "worktree", "list", "--porcelain", "-z") if repo else None
+    if r is None or r.returncode != 0:
+        return None
+    found = []
+    for field in r.stdout.split(b"\0"):
+        if field.startswith(b"prunable"):
+            return None
+        if not field.startswith(b"worktree "):
+            continue
+        try:
+            st = os.stat(field[9:])
+        except OSError:
+            return None
+        found.append((os.fsdecode(field[9:]), f"{st.st_dev}:{st.st_ino}"))
+    return found
+
+
+class _Fence:
+    """Ownership of one launch: check (read-only), reserve (locked compare-and-swap, right
+    before orca runs), after (record the outcome). A dry run only checks."""
+
+    def __init__(self, env, home, task, scope, repo, via, role, agent, model, effort,
+                 selector, branch=None, force=None, ck=None):
+        self.env, self.home, self.task, self.scope = env, home, task, scope
+        self.repo, self.via, self.role = repo, via, role
+        self.agent, self.model, self.effort = agent, model, effort
+        self.selector, self.branch, self.force = selector, branch, force
+        self.path = _owner_file(home, env, scope)
+        self.top = self.key = self.snap = self.prev = self.inherited = self.base = None
+        self.stamp = None
+        self.ck = ck  # the checkout the command pinned (None: `start`, whose worktree is not made)
+        self.existing = None
+        self.verified = False
+        self.note = ""
+        self.lease_id = _lease_id()
+        self.forcing = False
+        self.launch_fd = None  # the launch lock, held from the pending lease to the outcome
+
+    # -- read-only check
+    def check(self, dry_run: bool) -> None:
+        if not self.selector.isprintable() or len(self.selector) > 1024:
+            raise Refused("the worktree selector must be printable text of at most 1024 "
+                          "characters")
+        doc = _read_task_owner(self.path, self.task, self.repo)
+        self.snap = _owner_sig(doc)
+        if self.ck is not None:  # pinned by the caller: never resolved again here
+            self.top, self.key = self.ck.top, self.ck.key
+        elif self.via == "switch" and not dry_run:
+            raise Refused(f"cannot resolve the worktree {_visible(self.selector)} to a git "
+                          "checkout, so ownership cannot be fenced; nothing was recorded or "
+                          "launched. Check the selector or use path:<dir>.")
+        cur = doc["current"] if doc else None
+        verdict, label, handoff, stamp = "start", "", None, None
+        if self.via == "switch" and self.top is not None:
+            verdict, why, handoff, stamp, label = self._verdict(doc)
+            if verdict == "no":
+                raise Refused(why)
+        else:
+            _cross_task(self.home, self.env, self.key, self.path, self.repo, self.top)
+            if cur and cur["status"] == "active":
+                verdict = "active"
+        if verdict == "active":
+            busy = cur["launch"] == "pending" and _launch_busy(self.path)
+            if busy or not self.force:
+                raise _owner_refusal_active(self.task, cur, self.selector, busy, self.repo)
+            self.forcing = True
+            if not dry_run:  # a dry run asks nobody and writes nothing
+                self.force(self, cur)  # a person's confirmation, or Refused
+        if self.forcing:
+            print("ownership: --force " + ("would replace" if dry_run else "confirmed; replaces")
+                  + " the active lease (a person confirms at a terminal)")
+            print("handoff: none checked (forced)")
+            return
+        if self.via == "start":
+            print("ownership: new lease for task " + _visible(self.task) + " (the writer runs "
+                  "aw release before the next aw switch)")
+            return
+        if self.top is None:
+            print("ownership: not checked (worktree not resolved in a dry run)")
+            return
+        self.inherited, self.stamp = handoff, stamp
+        self.branch, self.base = stamp["branch"], stamp["head"]
+        self._state = ("clean" if not stamp["dirty"]
+                       else f"uncommitted changes, fingerprint {stamp['fingerprint']}")
+        self.verified = True
+        print(f"ownership: {_lease_line(cur) if cur else 'no record'} -> new lease")
+        print(f"handoff: {_handoff_label(handoff)} ({label})")
+        where = (f"branch {self.branch or 'detached'} at HEAD {self.base[:9]} ({self._state})")
+        if handoff["kind"] == "github":
+            self.note = (f"\naw did not read the handoff {handoff['ref']}: the releasing agent "
+                         "attested it. aw checked only that the worktree is as it was released "
+                         f"({where}). Read the handoff, compare it with the worktree in Taking "
+                         "over step 2, then continue from its Pending actions.")
+        else:
+            self.note = ("\naw checked the handoff " + handoff["ref"] + f": it matches {where}. "
+                         "Skip the state comparison in Taking over step 2, continue from its "
+                         "Pending actions, and don't redo work or checks it reports as done.")
+
+    def _verdict(self, doc):
+        return _takeover_verdict(self.home, self.env, self.task, self.ck, doc, self.path,
+                                 self.repo)
+
+    # -- the locked step, right before orca runs
+    def wrap(self, budget_reserve):
+        """The reserve order: the budget first (it may block for a long time and has written
+        nothing of ours), then the launch lock, then the owner lock for the last checks and the
+        pending lease. The launch lock stays held until `after` records the outcome, so no
+        command takes over a lease whose launcher can still spawn."""
+        def reserve():
+            undo_budget = budget_reserve() if budget_reserve else None
+            try:
+                self._take_launch_lock()
+                try:
+                    self._reserve_owner()
+                except BaseException:
+                    self._close_launch()
+                    raise
+            except BaseException:
+                if undo_budget:
+                    undo_budget()  # outside both locks
+                raise
+
+            def undo():
+                try:
+                    self._rollback()
+                finally:
+                    self._close_launch()
+                    if undo_budget:
+                        undo_budget()
+            return undo
+        return reserve
+
+    def _take_launch_lock(self) -> None:
+        try:
+            import fcntl
+        except ImportError:  # no flock here: a pending lease cannot be told from a live launch
+            return
+        _ensure_owners_dir(self.path.parent)
+        try:
+            fd = os.open(_launch_path(self.path),
+                         os.O_RDWR | os.O_CREAT | _NOFOLLOW | os.O_NONBLOCK, 0o600)
+        except OSError as exc:
+            raise Refused(f"cannot open the launch lock {_visible(_launch_path(self.path))} "
+                          f"({exc.strerror or 'error'}); nothing was recorded or launched.") \
+                from None
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise Refused(f"{_visible(_launch_path(self.path))} is not a regular file; "
+                              "nothing was recorded or launched.")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                doc = _read_task_owner(self.path, self.task, self.repo)
+                cur = doc["current"] if doc else None
+                if cur and cur["status"] == "active":
+                    raise _busy_refusal(self.task, cur) from None
+                raise Refused(f"task {_visible(self.task)} is being launched by another aw "
+                              "process right now. Wait for it to finish, then check "
+                              f"{_sh('aw', 'status', self.task)}. Nothing was recorded or "
+                              "launched.") from None
+            except OSError as exc:
+                raise Refused(f"cannot lock {_visible(_launch_path(self.path))} "
+                              f"({exc.strerror or 'error'}); nothing was recorded or launched.") \
+                    from None
+        except BaseException:
+            os.close(fd)
+            raise
+        self.launch_fd = fd
+
+    def _close_launch(self) -> None:
+        fd, self.launch_fd = self.launch_fd, None
+        if fd is not None:
+            os.close(fd)
+
+    def _reserve_owner(self) -> None:
+        with _owner_lock(self.home, self.env):
+            doc = _read_task_owner(self.path, self.task, self.repo)
+            if _owner_sig(doc) != self.snap:
+                raise Refused(f"task {_visible(self.task)}'s ownership changed while this "
+                              f"command ran (now: "
+                              f"{_lease_line(doc['current']) if doc else 'none'}); nothing "
+                              "was launched. Rerun it.")
+            if self.ck is not None and _checkout(self.top) != self.ck:
+                raise Refused(f"the worktree {_visible(self.top)} changed while this command "
+                              "ran (it no longer names the checkout that was checked); "
+                              "nothing was launched. Rerun it.")
+            if self.verified:  # the checkout and the handoff may have changed since check
+                verdict, why, again, stamp, _label = self._verdict(doc)
+                if verdict != "yes":
+                    raise Refused(why)
+                if {k: v for k, v in again.items() if k != "at"} != {
+                        k: v for k, v in self.inherited.items() if k != "at"} \
+                        or stamp != self.stamp:
+                    raise Refused(f"the handoff or the worktree of task "
+                                  f"{_visible(self.task)} changed while this command ran; "
+                                  "nothing was launched. Rerun it.")
+            else:
+                _cross_task(self.home, self.env, self.key, self.path, self.repo, self.top)
+            if self.via == "start":
+                self.existing = self._existing_worktrees()
+            new = wfowner.lease(self.lease_id, self.via, self.role, self.agent, self.model,
+                                self.effort, self.selector, self.top, self.key, self.branch,
+                                self.base, int(time.time()), self.inherited, self.existing,
+                                wfowner.handoff_identity(self.inherited)
+                                if self.inherited and self.via == "switch" else None)
+            self.prev = doc
+            if self.forcing:
+                _write_owner(self.path, wfowner.force(doc, new))
+            else:
+                _write_owner(self.path, wfowner.acquire(doc, new, self.task, self.scope,
+                                                        self.repo))
+
+    def _existing_worktrees(self) -> list | None:
+        """The worktrees of the repository that exist now (device:inode), or None when they
+        cannot be listed or there are more than EXISTING_MAX: then no new worktree is
+        recognised as old, which fails closed."""
+        found = _repo_worktrees(self.repo)
+        if found is None:
+            return None
+        keys = sorted({key for _path, key in found})
+        return keys if len(keys) <= EXISTING_MAX else None
+
+    def _rollback(self) -> None:
+        with _owner_lock(self.home, self.env):
+            doc = _read_owner(self.path)
+            if doc and doc["current"]["lease"] == self.lease_id:
+                prev = wfowner.rollback(doc, self.lease_id, self.prev)
+                if prev is None:
+                    _unlink_owner(self.path)
+                else:
+                    _write_owner(self.path, prev)
+
+    # -- after orca returned
+    def after(self, rc: int) -> None:
+        try:
+            self._after(rc)
+        except (Refused, wfowner.Conflict, OSError) as exc:
+            print(f"ownership: could not record the launch outcome ({_visible(exc)})")
+        finally:
+            self._close_launch()
+
+    def _after(self, rc: int) -> None:
+        with _owner_lock(self.home, self.env):
+            doc = _read_owner(self.path)
+            if not doc or doc["current"]["lease"] != self.lease_id:
+                print("ownership: the lease changed during the launch; not updated")
+                return
+            _write_owner(self.path, wfowner.mark(doc, self.lease_id,
+                                                 "started" if rc == 0 else "unknown"))
+        # A `start` makes its worktree through Orca, which names it by a lookup aw cannot
+        # confirm: aw never guesses which one it is. The lease stays provisional (no worktree)
+        # until a release names it, from that worktree or with --unbound when none was made.
+        start = self.top is None
+        main = _main_checkout(self.repo)
+        unbound = _sh("aw", "release", self.task, "--unbound", "--worktree", "path:" + main,
+                      "--apply")
+        if rc != 0:
+            listing = _sh("orca", "agent", "list", "--worktree", self.selector)
+            head = (f"ownership kept: orca exited with status {rc} after the launch began, so an "
+                    f"agent may be running. If none started ({listing}), ")
+            if self.forcing:  # a forced lease has no handoff: releasing it leaves nothing to switch from
+                print(head + f"rerun the same aw {self.via} command with --force (a person confirms "
+                      "again). Do not release it first: a forced lease has no handoff, and aw "
+                      "switch would refuse until one is written.")
+            elif start:
+                print(head + f"run {unbound} (it refuses and names the worktree if the start "
+                      "made one: release from that worktree instead) and then rerun the "
+                      "command that failed.")
+            else:
+                again = _sh("aw", "release", self.task, "--worktree", "path:" + self.top,
+                            *(("--handoff", self.inherited["ref"]) if self.inherited else ()),
+                            "--apply")
+                print(head + f"run {again} and then rerun the command that failed.")
+        elif start:
+            print(f"ownership: task {_visible(self.task)}'s lease stays provisional: aw does not "
+                  "guess which worktree the start made. The agent releases it from that worktree "
+                  "(aw release); until then no other task can be switched into a worktree "
+                  "created since this start began. See "
+                  f"{_sh('aw', 'status', self.task, '--worktree', 'path:' + main)}.")
+
+
+# ----- `aw sessions` and `aw status`: read-only views of the ownership records
+FENCING_LEVELS = ("fencing: aw start and aw switch against a lease aw took: supported; "
+                  "aw review: advisory (never a writer); agents started outside aw: unavailable "
+                  "(see orca agent list --worktree <sel>); handing over: advisory (release is "
+                  "unauthenticated); whether the old process stopped: manual")
+
+
+def _owner_docs(home: Path, env: dict) -> list:
+    """[(file name, doc or None, reason or None)] for every record. Creates nothing."""
+    d = _owners_dir(home, env)
+    try:
+        names = sorted(n for n in os.listdir(d) if n.endswith(".json"))
+    except FileNotFoundError:
+        return []
+    except OSError as exc:  # an unreadable directory is not an empty one
+        return [("owners", None, f"cannot list {d.name}: {exc.strerror or 'error'}")]
+    out = []
+    for n in names:
+        try:
+            out.append((n, _read_owner(d / n), None))
+        except Refused as exc:
+            out.append((n, None, getattr(exc, "reason", None) or "unreadable"))
+    return out
+
+
+def _lease_view(c: dict, now: float, busy: bool = False) -> dict:
+    wt = c["worktree"]
+    return {"status": c["status"], "launch": c["launch"], "launching": busy, "via": c["via"],
+            "role": c["role"],
+            "agent": c["agent"], "model": c["model"], "effort": c["effort"], "lease": c["lease"],
+            "acquired_at": c["acquired_at"], "released_at": c["released_at"], "worktree": wt,
+            "branch": c["branch"], "stamp": c["stamp"], "forced": c["forced"],
+            "handoff": ({k: c["handoff"][k] for k in ("kind", "ref", "checked")}
+                        if c["handoff"] else None),
+            "stale": wfowner.stale(c, now, wt is None or os.path.isdir(wt))}
+
+
+def _session_text(task: str, scope: str, v: dict) -> str:
+    return _visible(
+        f"{task} {scope.rsplit('@', 1)[-1]}: {v['status']} {v['agent'] or 'unknown agent'} "
+        f"{v['model'] or 'default'} effort {v['effort'] or 'default'}, lease {v['lease'][:8]} "
+        f"since {_ts(v['acquired_at'])} (aw {v['via']}), {_launch_text(v, v['launching'])}, worktree "
+        f"{v['worktree'] or 'unresolved'}, handoff "
+        f"{v['handoff']['kind'] if v['handoff'] else 'none'}; stale: "
+        f"{', '.join(v['stale']) or 'no'}")
+
+
+def cmd_sessions(args, env: dict, home: Path) -> int:
+    repo = None
+    if not args.all:
+        try:
+            repo = _checkout(Path.cwd()).common
+        except ConfigRefused:
+            raise
+        except Refused:
+            raise Refused("not in a git checkout; run it inside one or pass --all") from None
+    now = time.time()
+    sessions, bad = [], []
+    for name, doc, reason in _owner_docs(home, env):
+        if doc is None:
+            bad.append({"file": name, "reason": reason})
+            continue
+        if repo is not None and doc["repo"] != repo:
+            continue
+        entry = {"task": doc["task"], "scope": doc["scope"], "repo": doc["repo"],
+                 "retries": doc["retries"],
+                 **_lease_view(doc["current"], now, _doc_busy(home, env, doc))}
+        if args.history:
+            entry["history"] = [{**_lease_view(h, now), "ended": h["ended"]}
+                                for h in doc["history"]]
+        sessions.append(entry)
+    if args.json:
+        print(json.dumps({"version": 1, "sessions": sessions, "unreadable": bad},
+                         ensure_ascii=True, sort_keys=True))
+    else:
+        for s in sessions:
+            print(_session_text(s["task"], s["scope"], s))
+            for h in s.get("history", []):
+                print(_visible(f"  earlier: {h['agent'] or 'unknown agent'} lease "
+                               f"{h['lease'][:8]} since {_ts(h['acquired_at'])}, ended "
+                               f"{h['ended']}"))
+        for b in bad:
+            print(_visible(f"{b['file']}: unreadable ({b['reason']})"))
+        if not sessions and not bad:
+            print("no sessions recorded" + ("" if args.all else " for this repository"))
+    return CHANGES if bad else OK
+
+
+def _task_from_branch(branch: str | None) -> str | None:
+    """The hook's rules: issue/<n> (n a plain positive number) or task/<id>; else none."""
+    for pat in (r"issue/([1-9][0-9]{0,9})", r"task/([A-Za-z0-9][A-Za-z0-9._-]{0,63})"):
+        m = re.fullmatch(pat, branch or "")
+        if m:
+            return issue_number(m.group(1)) or m.group(1)
+    return None
+
+
+def cmd_task_status(args, env: dict, home: Path) -> int:
+    session = args.session
+    if session is not None and not CONTEXT_SESSION.match(session):
+        raise Refused("--session must be 1 to 64 letters, digits, `_` or `-`")
+    ck = _checkout(_resolve_target(args, env))
+    top, key, repo = ck.top, ck.key, ck.common
+    task = args.task_id
+    if task is None:
+        task = _task_from_branch(_bounded(_own_git_text(Path(top), "branch", "--show-current")))
+        if task is None:
+            raise Refused("no task: give an ID or run it on an issue/<n> or task/<id> branch")
+    task = issue_number(task) or task
+    if not issue_number(args.task_id or ""):
+        check_task_id(task)
+    scope = _owner_scope(task, repo)
+    code = OK
+    out: dict = {"version": 1, "task": task, "worktree": top}
+    try:
+        st = _worktree_stamp(top)
+        out["state"] = {"head": st["head"], "branch": st["branch"], "dirty": st["dirty"]}
+    except Refused as exc:
+        out["state"] = {"error": str(exc).split(" (", 1)[-1].split(");")[0]}
+    reason = None
+    try:
+        doc = _read_task_owner(_owner_file(home, env, scope), task, repo)
+    except Refused as exc:
+        doc, reason = None, getattr(exc, "reason", None) or "does not belong to this task"
+        code = CHANGES
+    cur = doc["current"] if doc else None
+    out["owner"] = ({"state": "unreadable", "reason": reason} if reason else
+                    {"state": "none"} if cur is None else
+                    {"state": cur["status"],
+                                            **_lease_view(cur, time.time(),
+                                                          _doc_busy(home, env, doc))})
+    if reason:
+        match, why = "unknown", "the ownership record is unreadable"
+    else:
+        try:
+            match, why, *_rest = _takeover_verdict(home, env, task, ck, doc,
+                                                   _owner_file(home, env, scope), repo)
+        except Refused as exc:
+            match, why = "unknown", str(exc).split(" (", 1)[-1].split(");")[0]
+        if match == "active":
+            match = "unknown"
+        elif match == "no" and (cur is None or not cur["handoff"]):
+            match = "unknown"  # nothing was released: not a changed state
+            why = "no ownership record" if cur is None else "released without a handoff"
+        elif match == "yes":
+            why = None
+    if match == "no":
+        code = CHANGES
+    h = cur["handoff"] if cur else None
+    out["handoff"] = ({"kind": h["kind"], "ref": h["ref"], "checked": h["checked"],
+                       "matches": match, "reason": why} if h else
+                      {"kind": None, "matches": match, "reason": why})
+    ctx = "not recorded (pass --session K)"
+    out["context"] = None
+    if session:
+        try:
+            cs = _read_context_state(state_dir(home, env), session)
+        except Refused as exc:
+            cs, ctx = None, f"unreadable ({exc})"
+        if cs:
+            out["context"] = {k: cs.get(k) for k in ("tokens", "strategy", "compactions",
+                                                     "observed_at")}
+            ctx = (f"tokens {cs.get('tokens', 'unknown')}, strategy {cs['strategy'] or 'none'}, "
+                   f"compactions {cs['compactions']}, observed {_ts(cs['observed_at'])}")
+        elif cs is None and not ctx.startswith("unreadable"):
+            ctx = f"no observation recorded for session {session}"
+    out["context_text"] = ctx
+    try:
+        bctx = _budget_ctx(args, env, home, Path(top))
+        led = _read_budget_json(_scope_file(home, env, _task_scope(task, Path(top))),
+                                "budget ledger")
+        n = len(led.get("launches", [])) if isinstance(led.get("launches"), list) else 0
+        out["budget"] = {"profile": bctx["profile"], "mode": bctx["mode"], "launches": n}
+        btext = (f"profile {bctx['profile']}, mode {bctx['mode']}; this task: {n} launches "
+                 "(aw usage for limits)")
+    except Refused as exc:
+        out["budget"] = {"error": str(exc)}
+        btext = f"unreadable ({exc})"
+    out["cache"] = "unavailable (no cache measurement yet)"
+    out["other_agents"] = "not visible to aw; orca agent list --worktree <sel>"
+    if args.json:
+        out.pop("context_text")
+        print(json.dumps(out, ensure_ascii=True, sort_keys=True))
+        return code
+    stt = out["state"]
+    print(f"task: {_visible(task)}")
+    print(f"worktree: {_visible(top)} " + (
+        f"(HEAD {stt['head'][:9]}, {'dirty' if stt['dirty'] else 'clean'})" if "head" in stt
+        else f"(state unreadable: {_visible(stt['error'])})"))
+    print("owner: " + (f"unreadable ({_visible(reason)})" if reason else
+                       "none" if cur is None else _lease_line(cur, _doc_busy(home, env, doc))))
+    if h:
+        label = _handoff_label(h)
+        print(f"handoff: {label}; matches the worktree: {match}"
+              + (f" ({_visible(why)})" if why else "")
+              + ("" if h["kind"] == "local" else "; GitHub comment not read"))
+    else:
+        print(f"handoff: none; matches the worktree: {match}"
+              + (f" ({_visible(why)})" if why else ""))
+    print(f"context: {_visible(ctx)}")
+    print("cache: " + out["cache"])
+    print("budget: " + _visible(btext))
+    print("other agents: " + out["other_agents"].replace("<sel>", _visible(
+        f"path:{top}")))
+    print(FENCING_LEVELS.replace("<sel>", _visible(f"path:{top}")))
+    return code
 
 
 # --------------------------------------------------------------------------- bounded review
@@ -4406,7 +6090,7 @@ def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
     if not ref:
         where = ""
     elif session:
-        where = f" (reference {ref}; chats: `orca agent show {ref}`)"
+        where = f" (reference {ref}; chats: `orca agent show {shlex.quote(ref)}`)"
     else:  # a terminal handle is not an Orca session id, so `agent show` cannot find it
         where = f" (terminal handle {ref})"
     what = "may have started" if unsure else "launched"
@@ -4436,20 +6120,34 @@ def _journal_selector(j: dict) -> str | None:
     return sel
 
 
-def _absolute_selector(selector: str) -> str:
-    """A `path:` selector made absolute against the current directory, for the launch journal:
-    a resume from another directory must still name the checkout the agent was launched in."""
-    if selector.startswith("path:"):
-        p = Path(selector[5:]).expanduser()
-        if not p.is_absolute():
-            return "path:" + str(Path.cwd() / p)
-    return selector
+def _checkout_ident(selector: str, env: dict, cache: dict | None = None):
+    """The Checkout (top, key, common git directory) a selector names, by the same strict
+    identity an ownership lease records (git's toplevel, so a subdirectory selector meets its
+    checkout); None when the selector cannot be resolved to a git checkout."""
+    if cache is not None and selector in cache:
+        return cache[selector]
+    ident = None
+    repo = _selector_repo(selector, env)
+    if repo:
+        try:
+            ident = _checkout(repo)
+        except ConfigRefused:
+            raise
+        except Refused:
+            ident = None
+    if cache is not None:
+        cache[selector] = ident
+    return ident
+
+
+UNIDENTIFIED = "unidentified"  # the hold key of a checkout that could not be pinned
 
 
 def _checkout_key(selector: str, env: dict, cache: dict | None = None) -> str:
-    """Identity of the checkout a selector names: device and inode, so symlink aliases and
-    case variants on a case-insensitive volume meet; the selector itself when it cannot be
-    resolved."""
+    """Identity of the directory a selector names, for a dry run's comparison of tasks: device
+    and inode, so symlink aliases and case variants meet; the selector itself when it cannot be
+    resolved. Never used where a launch or a hold depends on identity: those use the pinned
+    Checkout (_checkout_ident), the git toplevel a lease records."""
     if cache is not None and selector in cache:
         return cache[selector]
     repo = _selector_repo(selector, env)
@@ -4482,7 +6180,7 @@ def _ask_review(tid: str, selector: str, agent: str, head: str | None,
         scope = f" --base <base> --scope {shlex.quote(text)}"
     while True:
         where = f"from that worktree: aw review {tid} <agent>{_visible(scope)}" if scope else \
-            f"aw review {tid} <agent> --worktree {_visible(selector)}"  # a gated review refuses --worktree
+            f"aw review {tid} <agent> --worktree {_visible(shlex.quote(selector))}"  # a gated review refuses --worktree
         print(f"{tid} is high risk: run an independent review ({where}), then type 'approved <reviewer> <commit>' or "
               "'rejected':", flush=True)
         line = _read_line()
@@ -4584,7 +6282,21 @@ def _verify_done(task: dict, commit: str | None, selector: str, env: dict,
     head = git(cwd, "rev-parse", "HEAD") if cwd else None
     if cwd is None or not head:
         return fail(f"cannot verify: worktree {selector} not found")
-    dirty = git(cwd, "status", "--porcelain", "--untracked-files=all")
+    def status(genv):
+        # the submodule check comes first: status of a populated submodule opens it, and git
+        # would run a filter its own config names; dirty-only keeps git out of its files
+        _refuse_populated_submodules(cwd, genv)
+        r = _own_git(cwd, "status", "--porcelain", "--untracked-files=all",
+                     "--ignore-submodules=dirty", env=genv)
+        if r is None or r.returncode != 0:
+            return None
+        return os.fsdecode(r.stdout).strip()
+
+    try:  # a checkout whose own config defines a filter is refused: status would run it
+        genv = _own_git_env(cwd)
+        dirty = status(genv)
+    except Refused as exc:
+        return fail(str(exc), head)
     if dirty is None:  # a failed status is not a clean tree
         return fail("cannot read the worktree's git status", head)
     if dirty:
@@ -4600,9 +6312,13 @@ def _verify_done(task: dict, commit: str | None, selector: str, env: dict,
     if not reasons and task.get("role") == "auditor":
         reasons += _audit_problems(task, cwd, peers)
     if not reasons:
-        after = git(cwd, "status", "--porcelain", "--untracked-files=all")
-        if git(cwd, "rev-parse", "HEAD") != head or after is None or after:
-            reasons.append("the worktree changed while the checks ran")
+        try:  # the checks ran code in the checkout: its config may have gained a filter
+            after = status(_own_git_env(cwd))
+        except Refused as exc:
+            reasons.append(str(exc))
+        else:
+            if git(cwd, "rev-parse", "HEAD") != head or after is None or after:
+                reasons.append("the worktree changed while the checks ran")
     for why in reasons:
         print(f"{tid}: not verified: {_visible(why)}")
     return {"ok": not reasons, "commit": head, "checks": checks, "reasons": reasons}
@@ -4754,16 +6470,37 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                    if i in launches and j.get("state") == "launched" and j.get("inputs")
                    and j["inputs"] != now_fp[i]["inputs"]}
     key_cache: dict = {}
+    ident_cache: dict = {}  # selector -> the Checkout it named when first resolved: one identity per run
+    pinned: dict = {}  # tid -> the Checkout the preflight checked: the launch goes there
+    candidates = launchable | _may_retry(recover, resumed, data, launches, env, changed)
+    if args.apply:  # one identity per task, resolved once: the pair check, the holds and the launch use it
+        for tid in sorted(candidates):
+            ident = _checkout_ident(selector[tid], env, ident_cache)
+            if ident:
+                pinned[tid] = ident
+
+    # a dry run only compares names; a run compares the pinned identities, and a task whose
+    # checkout could not be pinned is not compared: it is failed, not launched, below
+    spot_of = ({i: pinned[i].key for i in pinned} if args.apply else dict(selector))
     shared = [_visible(f"{a} and {b} ({selector[a]})")
-              for a, b in (_concurrent_pairs(data, launchable | _may_retry(recover, resumed, data, launches, env, changed),
-                                 {i: (_checkout_key(sel, env, key_cache) if args.apply else sel)  # a dry run only compares names
-                                  for i, sel in selector.items()})
+              for a, b in (_concurrent_pairs(data, candidates & set(spot_of), spot_of)
                            if args.concurrency > 1 else [])]
     if shared:
         raise Refused("tasks that can run at the same time would share one worktree: "
                       + "; ".join(shared) + ". Give each its own worktree: use distinct task "
                       "IDs (21 and issue-21 both map to name:issue-21), drop --worktree, or "
                       "use --concurrency 1.")
+    if args.apply:  # one writer per worktree: aw start/switch leases are honoured, one way only
+        for tid in sorted(candidates):
+            ident = pinned.get(tid)
+            try:
+                if ident:
+                    _cross_task(home, env, ident.key, None, ident.common, ident.top)
+                else:  # the checkout cannot be identified: any writer or unreadable record counts
+                    _cross_task(home, env, None, None, unresolved=True)
+            except Refused as exc:
+                raise Refused(f"workflow task {_plain(tid)} would launch into a worktree that "
+                              f"has an active writer: {exc}; nothing was launched") from None
     _budget_header(ctx, sorted({ln["agent"] for ln in launches.values()}), concurrency=True)
     ledger = _read_budget_json(_scope_file(home, env, scope), "budget ledger")
     sim = ledger
@@ -4800,8 +6537,20 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
 
     def spot(sel: str) -> str:  # the checkout a selector names: aliases (name:, id:) meet
         if sel not in spots:
-            spots[sel] = _checkout_key(sel, env)  # aliases, symlinks and case variants meet
+            if args.apply:  # the identity pinned for this selector; none is UNIDENTIFIED
+                try:
+                    ident = _checkout_ident(sel, env, ident_cache)
+                except ConfigRefused:  # refused for a launch already; here only a hold's key
+                    ident = None
+                spots[sel] = ident.key if ident else UNIDENTIFIED
+            else:  # a dry run launches nothing: names and directories are enough
+                spots[sel] = _checkout_key(sel, env, key_cache)
         return spots[sel]
+
+    def holder(sel: str) -> str | None:
+        """The task whose unknown launch holds the checkout `sel` names. A hold whose checkout
+        could not be identified may be any checkout, so it holds them all."""
+        return held.get(spot(sel)) or held.get(UNIDENTIFIED)
     sched = wfgraph.Scheduler(data, args.concurrency)
     tasks = {t["id"]: t for t in data["tasks"]}
     stopped = False
@@ -5034,7 +6783,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         if args.apply:  # a lowered concurrency limit applies to the next batch, not only the next task
             ctx = _budget_ctx(args, env, home, target)
             sched.cap = min(args.concurrency, ctx["eff"]["concurrency"])
-        skip = {i for i in launches if held and spot(selector[i]) in held
+        skip = {i for i in launches if held and holder(selector[i])
                 or stale.intersection(tasks[i].get("depends_on", []))}  # never on stale work
         batch = sched.ready(skip)
         if not batch:
@@ -5099,21 +6848,34 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             if not args.apply:
                 dry.append(tid)  # a dry run assumes success, after the whole batch has started
                 continue
-            # this attempt's checkout. If the lookup fails now but the preflight resolved one, the
-            # agent is launched into that checkout, named by path, never by a name that may map
-            # elsewhere. With none resolved at all the selector name is all there is.
-            where = _selector_repo(selector[tid], env)
-            if not where and bases.get(tid):
-                where = bases[tid]
-                i = ln["cmd"].index("--worktree") + 1
-                ln = launches[tid] = dict(ln, cmd=[*ln["cmd"][:i], f"path:{Path(where).resolve()}",
-                                                   *ln["cmd"][i + 1:]])
-            if where:
-                bases[tid] = where
-                launched_in[tid] = f"path:{Path(where).resolve()}"
-            else:
-                bases.pop(tid, None)
-                launched_in[tid] = _absolute_selector(selector[tid])
+            # this attempt's checkout: the one the preflight pinned, launched into by path (the
+            # selector may map elsewhere now). A task with none pinned has no identity to check
+            # against the other tasks and writers, and a name is not one: it fails.
+            pin = pinned.get(tid)
+            changed_since = None
+            if not pin:
+                changed_since = ("its worktree could not be resolved to one git checkout, so it "
+                                 "cannot be checked against other tasks and writers; not launched")
+            else:  # the checkout the preflight checked, by path
+                try:
+                    if _checkout(pin.top) != pin:
+                        changed_since = "worktree changed since the preflight; not launched"
+                    else:
+                        _cross_task(home, env, pin.key, None, pin.common, pin.top)
+                except Refused as exc:
+                    changed_since = (f"worktree changed since the preflight; not launched "
+                                     f"({_visible(exc)})")
+            if changed_since:
+                print(f"{tid}: {changed_since}")
+                ledger = _release_slot(ctx, scope, ledger)  # the slot was reserved above
+                why[tid] = changed_since
+                print(f"{tid}: {finish_task(tid, False, retry=False)}")
+                continue
+            i = ln["cmd"].index("--worktree") + 1
+            ln = launches[tid] = dict(ln, cmd=[*ln["cmd"][:i], f"path:{pin.top}",
+                                               *ln["cmd"][i + 1:]])
+            bases[tid] = pin.top
+            launched_in[tid] = f"path:{Path(pin.top).resolve()}"
             journal(tid, state="launching", cmd=ln["cmd"], selector=launched_in[tid],
                     cwd=str(base),
                     host=_host_key(env), attempt=sched.attempts[tid], operation_id=None,
@@ -5177,10 +6939,10 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     sched.propagate_blocked()
     persist()
     stuck = sorted(i for i in launches if sched.status[i] == "pending" and held
-                   and spot(selector[i]) in held)
+                   and holder(selector[i]))
     if stuck:
         print("not launched (worktree held by an unknown launch: "
-              + ", ".join(sorted({_visible(f"{selector[i]} by {held[spot(selector[i])]}") for i in stuck}))
+              + ", ".join(sorted({_visible(f"{selector[i]} by {holder(selector[i])}") for i in stuck}))
               + "): " + ", ".join(stuck))
     late = sorted(i for i in launches if sched.status[i] == "pending"
                   and stale.intersection(tasks[i].get("depends_on", [])))
@@ -5309,7 +7071,7 @@ def _commit_in(commit: str, cwd: Path) -> bool:
     counts as no, because a checkpoint nobody can verify proves nothing."""
     try:
         done = subprocess.run(["git", "-C", str(cwd), "merge-base", "--is-ancestor", commit,
-                               "HEAD"], capture_output=True, timeout=30)
+                               "HEAD"], capture_output=True, timeout=30, env=_no_git_env())
     except (OSError, subprocess.SubprocessError):
         return False
     return done.returncode == 0
@@ -5604,6 +7366,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--branch", help="branch name (default: task/<ID>, or issue/<n>)")
     p.add_argument("--grill", action="store_true",
                    help="the agent interviews you (grilling skill) before sizing or coding")
+    p.add_argument("--force", action="store_true", help=FORCE_HELP)
     budget_args(p)
     p.exact_only = frozenset(("--role", "--preset"))
     for name, hlp in (("install-claude-settings", "add the context-guard hook, an auto-compact "
@@ -5634,6 +7397,8 @@ def build_parser() -> argparse.ArgumentParser:
         p = launch_args(sub.add_parser(name, help=hlp))
         p.add_argument("--worktree", help="orca worktree selector (default: name:<ID>, or "
                                           "name:issue-<n>)")
+        if name == "switch":
+            p.add_argument("--force", action="store_true", help=FORCE_HELP)
         if name == "review":
             p.add_argument("--after-ci", action="store_true",
                            help="wait for the pull request's CI (polls gh, no agent running) and "
@@ -5654,6 +7419,35 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--complexity", default="medium",
                            choices=sorted(wfreview.DEFAULT_POLICY),
                            help="gate: round limits for a new review (default: medium)")
+    p = common(sub.add_parser("release", help="yield a task's worktree after writing its handoff: "
+                                              "records the worktree state and the handoff "
+                                              "(default: dry run)"), targets=False)
+    p.add_argument("task_id")
+    p.add_argument("--worktree", help="orca worktree selector (default: the current directory)")
+    p.add_argument("--handoff", metavar="PATH|URL",
+                   help="HANDOFF.md inside the worktree, or the https://github.com/<o>/<r>/"
+                        "issues/<n>#issuecomment-<id> URL of the ## Handoff comment")
+    p.add_argument("--unbound", action="store_true",
+                   help="release a start that made no worktree (refused while it launches, "
+                        "and when it may have made one)")
+    p.add_argument("--force", action="store_true",
+                   help="with --unbound: a person confirms at a terminal that the start made "
+                        "no worktree, where aw cannot tell")
+    p.add_argument("--apply", action="store_true", help="write (default: dry run)")
+    p.add_argument("--json", action="store_true", help="print one JSON object")
+    p = common(sub.add_parser("sessions", help="list the recorded writers (leases) of this "
+                                               "repository: read-only"), targets=False)
+    p.add_argument("--all", action="store_true", help="every repository, not just this one")
+    p.add_argument("--history", action="store_true", help="also the earlier leases of each task")
+    p.add_argument("--json", action="store_true", help="print one JSON object")
+    p = common(sub.add_parser("status", help="who owns a task's worktree, whether its handoff "
+                                             "still matches, context and budget: read-only"),
+               targets=False)
+    p.add_argument("task_id", nargs="?", help="default: from the issue/<n> or task/<id> branch")
+    p.add_argument("--worktree", help="orca worktree selector (default: the current directory)")
+    p.add_argument("--session", metavar="K", help="session key of a recorded context observation")
+    p.add_argument("--profile", help="budget profile to show (default: the configured one)")
+    p.add_argument("--json", action="store_true", help="print one JSON object")
     p = common(sub.add_parser("exec", help="run a command; print small output verbatim, else an "
                                            "excerpt and the path of the full output (put the "
                                            "command after --); exits with the command's code"),
@@ -5832,7 +7626,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         handler = {"check-global": cmd_check_global, "backups": cmd_backups,
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch,
+                   "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
                    "review": cmd_review, "review-gate": cmd_review_gate,
                    "review-record": cmd_review_record, "install-extras": cmd_install_extras,
                    "workflow": cmd_workflow}[args.cmd]

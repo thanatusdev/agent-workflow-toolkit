@@ -7,6 +7,7 @@ import io
 import json
 import re
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -39,7 +40,12 @@ def snapshot(root: Path) -> dict:
 
 
 # a fake orca's answer to `worktree show`: the worktree is the current directory
-SHOW_OK = ('[ "$2" = show ] && { d="$PWD/.wt/${4#*:}"; /bin/mkdir -p "$d"; '
+_GIT_EXE = shutil.which("git") or "git"
+# a test that ran in_tmp gets a linked worktree per name (distinct checkouts of one repository,
+# which tasks that may run together need); otherwise a plain directory
+SHOW_OK = ('[ "$2" = show ] && { d="$PWD/.wt/${4#*:}"; '
+           'if [ -n "$AW_TEST_LINKED" ]; then [ -e "$d" ] || "' + _GIT_EXE + '" worktree add -q --detach "$d" >/dev/null 2>&1; '
+           'else /bin/mkdir -p "$d"; fi; '
            'printf \'{"result": {"worktree": {"path": "%s"}}}\' "$d"; exit 0; }')  # one empty directory per name, inside the repo
 # the same, for a test that needs every selector to name one checkout (relative docs, aliases)
 SHOW_SAME = ('[ "$2" = show ] && { printf \'{"result": {"worktree": {"path": "%s"}}}\' "$PWD"; '
@@ -64,6 +70,31 @@ class Base(unittest.TestCase):
         self.claude = self.home / ".claude" / "CLAUDE.md"
         self.codex = self.home / ".codex" / "AGENTS.md"
         self.gemini = self.home / ".gemini" / "GEMINI.md"
+
+    def work(self):
+        """The git checkout a test runs in (`root` or `repo`, whichever the class made)."""
+        return getattr(self, "root", None) or self.repo
+
+    def free(self, task):
+        """Yield the task's lease with no handoff (a person releasing a stopped writer)."""
+        code, out = self.cli("release", task, "--worktree", f"path:{self.work()}", "--apply")
+        self.assertEqual(code, wf.OK, out)
+
+    def handed_off(self, task, text=None):
+        """The writer's handoff step: write a HANDOFF.md naming the state, then really release."""
+        top = wf.git(self.work(), "rev-parse", "--show-toplevel")
+        path = Path(top) / "docs" / "agent" / "tasks" / task.lstrip("#") / "HANDOFF.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        branch = wf.git(self.work(), "branch", "--show-current")
+        head = wf.git(self.work(), "rev-parse", "HEAD")
+        self._handoffs = getattr(self, "_handoffs", 0) + 1  # each handoff is a new one (R13)
+        dirty = wf._worktree_stamp(top, os.path.relpath(path, os.path.realpath(top)))["dirty"]
+        path.write_text(text or f"Worktree / branch: {branch}\n"
+                                f"HEAD: {head[:9]}{' dirty: files' if dirty else ''}\n"
+                                f"Handoff number {self._handoffs}\n")
+        code, out = self.cli("release", task, "--worktree", f"path:{self.work()}",
+                             "--handoff", str(path), "--apply")
+        self.assertEqual(code, wf.OK, out)
 
     def cli(self, *argv, env=None):
         buf = io.StringIO()
@@ -1094,6 +1125,8 @@ class RoutingBase(Base):
         self.repo = self.tmp / "proj"
         self.repo.mkdir()
         git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+            "commit", "-q", "--allow-empty", "-m", "init")
         cwd = os.getcwd()
         os.chdir(self.repo)
         self.addCleanup(os.chdir, cwd)
@@ -1394,11 +1427,19 @@ class RoleStartTests(RoutingBase):
 
 class ConfiguredRoleTests(RoleStartTests):
     """#57 addendum: review, switch and plain start default to the configured roles."""
+    handed: set
+
+    def setUp(self):
+        super().setUp()
+        self.handed = set()
     ROLES = {"roles": {
         "implementer": {"provider": "codex", "model": "gpt-6.2-sol", "effort": "medium"},
         "reviewer": {"provider": "claude", "model": "claude-opus-5-5", "effort": "high"}}}
 
     def dry(self, *argv):
+        if argv[0] == "switch":  # a switch needs the old writer's verified handoff
+            self.handed_off(argv[1]) if argv[1] not in self.handed else None
+            self.handed.add(argv[1])
         code, out = self.cli(*argv, "--dry-run")
         return code, out
 
@@ -1446,6 +1487,8 @@ class ConfiguredRoleTests(RoleStartTests):
 
     def test_agent_after_an_option_still_parses(self):
         for cmd in ("review", "switch"):
+            if cmd == "switch":
+                self.handed_off("57")
             code, out = self.cli(cmd, "57", "--dry-run", "codex")
             self.assertEqual((code, self.opts(out)["agent"]), (wf.OK, "codex"), out)
 
@@ -1819,10 +1862,14 @@ class OrcaShortcutTests(Base):
         doc = self.root / "docs/agent/MULTI_AGENT.md"
         doc.parent.mkdir(parents=True)
         doc.write_text("**Takeover**\n```\nCustom takeover <ID>.\n```\n")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "doc")
+        self.handed_off("t3")
         self.assertEqual(self.cli("switch", "t3", "claude")[0], wf.OK)
         args = self.orca_args()
         self.assertEqual(args[:2], ["agent", "launch"])
-        self.assertEqual(args[args.index("--worktree") + 1], "name:t3")
+        # a takeover launches into the checkout it checked (#59 review 1.5), not the name
+        self.assertEqual(args[args.index("--worktree") + 1], f"path:{os.path.realpath(self.root)}")
         self.assertTrue(args[args.index("--prompt") + 1].startswith("Custom takeover t3."))
         # The repo doc has no reviewer prompt, so the toolkit's is used.
         self.assertEqual(self.cli("review", "t3", "codex", "--worktree", "branch:task/t3")[0],
@@ -1944,6 +1991,7 @@ class OrcaShortcutTests(Base):
         env = {**self.env, "ORCA_AGENT_SESSION_ID": "s1"}
         self.assertEqual(self.cli("review", "t3", "codex")[0], wf.OK)
         self.assertEqual(self.orca_args()[:2], ["agent", "launch"])
+        self.handed_off("t3")
         self.assertEqual(self.cli("switch", "t3", "claude", env=env)[0], wf.OK)
         self.assertEqual(self.orca_args()[:2], ["agent", "launch"])  # takeover is not supervised
 
@@ -1952,8 +2000,10 @@ class OrcaShortcutTests(Base):
         args = self.orca_args()
         self.assertEqual(args[args.index("--model") + 1], "opusplan")
         self.assertEqual(args[args.index("--effort") + 1], "high")
+        self.free("t")
         self.assertEqual(self.cli("start", "t", "claude", "x", "--model", "sonnet")[0], wf.OK)
         self.assertEqual(self.orca_args()[self.orca_args().index("--model") + 1], "sonnet")
+        self.free("t")
         self.assertEqual(self.cli("start", "t", "codex", "x")[0], wf.OK)
         self.assertNotIn("--model", self.orca_args())
         self.assertEqual(self.cli("review", "t", "claude")[0], wf.OK)
@@ -1966,6 +2016,7 @@ class OrcaShortcutTests(Base):
         self.assertEqual(args[args.index("--model") + 1], "claude-sonnet-5-5")
         self.assertEqual(args[args.index("--effort") + 1], "medium")
         self.assertIn("Task t: x", args[args.index("--prompt") + 1])
+        self.free("t")
         code, out = self.cli("start", "t", "--kind", "fix", "--effort", "high", "x")
         self.assertEqual(code, wf.OK, out)
         args = self.orca_args()
@@ -1973,6 +2024,7 @@ class OrcaShortcutTests(Base):
         self.assertEqual(args[args.index("--model") + 1], "gpt-6.2-sol")
         self.assertEqual(args[args.index("--effort") + 1], "high")
         # an agent whose effort path is unchecked (gemini): model passed, effort advisory
+        self.free("t")
         code, out = self.cli("start", "t", "--kind", "fix", "--agent", "gemini", "--model", "m",
                              "--effort", "high", "x")
         self.assertEqual(code, wf.OK, out)
@@ -2043,6 +2095,7 @@ class OrcaShortcutTests(Base):
 
     def test_start_switch_review_with_an_issue_number(self):
         for ref in ("42", "#42"):
+            self.free("42") if ref == "#42" else None
             code, out = self.cli("start", ref, "codex")
             self.assertEqual(code, wf.OK, out)
             args = self.orca_args()
@@ -2053,13 +2106,15 @@ class OrcaShortcutTests(Base):
             self.assertIn("`gh issue view 42 --comments`", opt("--prompt"))
             self.assertNotIn("Also from me", opt("--prompt"))
             self.assertIn("aw switch 42 <agent>", out)
+        self.free("42")
         self.cli("start", "42", "codex", "only", "the", "API", "part", "--grill")
         prompt = self.orca_args()[-1]
         self.assertIn("Also from me: only the API part", prompt)
         self.assertIn("the issue body for a GitHub task", prompt)
+        self.handed_off("42")
         self.assertEqual(self.cli("switch", "#42", "claude")[0], wf.OK)
         args = self.orca_args()
-        self.assertEqual(args[args.index("--worktree") + 1], "name:issue-42")
+        self.assertEqual(args[args.index("--worktree") + 1], f"path:{os.path.realpath(self.root)}")
         self.assertIn("Take over task #42.", args[args.index("--prompt") + 1])
         self.assertEqual(self.cli("review", "42", "codex")[0], wf.OK)
         prompt = self.orca_args()[-1]
@@ -2245,6 +2300,7 @@ class OrcaShortcutTests(Base):
     def test_start_grill_adds_the_interview_step(self):
         self.assertEqual(self.cli("start", "g1", "codex", "x")[0], wf.OK)
         self.assertNotIn("grilling", self.orca_args()[-1])
+        self.free("g1")
         code, out = self.cli("start", "g1", "codex", "x", "--grill")
         self.assertEqual(code, wf.OK, out)
         prompt = self.orca_args()[-1]
@@ -3022,6 +3078,34 @@ class ContextGuardTests(unittest.TestCase):
                              AW_WORKFLOW_SCRIPT=str(self.tmp / "gone.py"))
         self.assertNotIn("switch <ID> claude", out["reason"])
         self.assertIn("give the user the exact command", out["reason"])
+
+    def test_block_message_releases_before_switching_and_never_forces(self):
+        self.write(190_000)
+        script = self.tmp / "workflow.py"
+        script.write_text("")
+        reason = self.run_guard({"hook_event_name": "Stop"}, AW_WORKFLOW_SCRIPT=str(script))["reason"]
+        self.assertIn(f"{script} release <ID> --worktree", reason)
+        self.assertLess(reason.index("release <ID>"), reason.index("switch <ID> claude"))
+        self.assertLess(reason.index("--apply"), reason.index("switch <ID> claude"))
+        self.assertIn("Only if you are this task's writer", reason)
+        self.assertIn("A reviewer or planner writes its report and does not release or switch",
+                      reason)
+        self.assertIn("don't retry and don't use --force", reason)
+        self.assertIn("If either exits 2", reason)
+        fallback = self.run_guard({"hook_event_name": "Stop", "session_id": "c"},
+                                  AW_WORKFLOW_SCRIPT=str(self.tmp / "gone.py"))["reason"]
+        self.assertLess(fallback.index("aw release <ID>"), fallback.index("aw switch <ID>"))
+
+    def test_the_hook_imports_only_the_standard_library_it_always_did(self):
+        text = (Path(wf.__file__).resolve().parent.parent / "hooks" / "context_guard.py"
+                ).read_text(encoding="utf-8")
+        found = sorted(set(re.findall(r"^\s*(?:import|from)\s+([a-z_]+)", text, re.M)))
+        self.assertEqual(found, ["__future__", "contextlib", "fcntl", "json", "msvcrt", "os",
+                                 "pathlib", "re", "shlex", "stat", "subprocess", "sys",
+                                 "tempfile"])
+        for banned in ("workflow", "wfowner", "wfgraph", "wfbudget"):
+            self.assertNotIn(banned, found)
+        self.assertNotIn("owners/", text)  # it never reads the ownership records
 
     def test_a_relative_workflow_script_falls_back_to_telling_the_user(self):
         self.write(190_000)
@@ -4392,6 +4476,19 @@ class ProviderAdapterTests(Base):
                           f'if [ -n "$FAIL_TASK" ]; then echo "boom" >&2; exit 3; fi\n'
                           f'/bin/cat "{self.reply}"')
 
+    def linked_checkouts(self):
+        """Every worktree name is a linked worktree of the runner's repository: distinct
+        checkouts of one repository, as tasks of a run that may run together need."""
+        git_exe = shutil.which("git")
+        git(self.tmp, "commit", "-q", "--allow-empty", "-m", "i")
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'if [ "$2" = show ]; then d="$PWD/.wt/${{4#*:}}"\n'
+                          f'  [ -e "$d" ] || "{git_exe}" worktree add -q --detach "$d" >/dev/null 2>&1\n'
+                          f'  printf \'{{"result": {{"worktree": {{"path": "%s"}}}}}}\' "$d"; exit 0; fi\n'
+                          f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'if [ -n "$FAIL_TASK" ]; then echo "boom" >&2; exit 3; fi\n'
+                          f'/bin/cat "{self.reply}"')
+
     def write(self, data):
         p = self.tmp / "wf.json"
         p.write_text(json.dumps(data), encoding="utf-8")
@@ -4623,12 +4720,14 @@ class ProviderAdapterTests(Base):
 
     def test_a_git_status_error_is_not_a_clean_checkout(self):
         d, head = self.git_repo("g1", self.FILES)
-        real = wf.git
+        real = wf._run_git
 
-        def fake_git(cwd, *argv):
-            return None if argv[:1] == ("status",) else real(cwd, *argv)
+        def fake_git(cwd, argv, env):  # the status of a task checkout goes through _own_git
+            if "status" in argv:
+                return subprocess.CompletedProcess(argv, 128, b"", b"fatal")
+            return real(cwd, argv, env)
         path = self.write(wf_data(wf_task("a", provider="codex", validation=[["python3", "pass.py"]])))
-        with mock.patch.object(wf, "git", side_effect=fake_git):
+        with mock.patch.object(wf, "_run_git", side_effect=fake_git):
             code, out = self.run_apply(path, "done\n", None, "--worktree", f"path:{d}")
         self.assertEqual(code, wf.CHANGES, out)
         self.assertIn("git status", out)
@@ -4752,6 +4851,9 @@ class ProviderAdapterTests(Base):
 
     def in_tmp(self):
         subprocess.run(["git", "init", "-q", str(self.tmp)], check=True)  # the budget needs a repo
+        subprocess.run(["git", "-C", str(self.tmp), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                        "commit", "-q", "--allow-empty", "-m", "i"], check=True, capture_output=True)
+        self.env["AW_TEST_LINKED"] = "1"
         old = os.getcwd()
         os.chdir(self.tmp)
         self.addCleanup(os.chdir, old)
@@ -4991,7 +5093,7 @@ class ProviderAdapterTests(Base):
         self.assertEqual(code, 0, out)
         launch_b = [l for l in self.log.read_text().split("LAUNCH ") if "Workflow task b" in l]
         self.assertEqual(len(launch_b), 1)
-        self.assertIn("--worktree name:wb", launch_b[0])
+        self.assertIn(f"--worktree path:{b.resolve()} ", launch_b[0])  # pinned by the preflight
         self.assertIn(f"a (out.txt; in path:{a.resolve()})", launch_b[0])
 
     def two_checkouts(self):
@@ -5296,10 +5398,8 @@ class ProviderAdapterTests(Base):
 
     def test_f3_held_alias_does_not_crash_an_independent_start(self):
         self.in_tmp()
-        show = ('[ "$2" = show ] && { d="$PWD/wt/$(printf %s "$4" | tr : _)"; mkdir -p "$d"; '
-                'printf \'{"result": {"worktree": {"path": "%s"}}}\' "$d"; exit 0; }')
         self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
-                          f'{show}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'{SHOW_OK}\nprintf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
                           f'case "$*" in *UNSURE*) printf "connection reset"; exit 3;; esac\n'
                           f'/bin/cat "{self.reply}"')
         path = self.write(wf_data(wf_task("issue-21", provider="codex", objective="UNSURE")))
@@ -5471,6 +5571,7 @@ class ProviderAdapterTests(Base):
         self.assertIn("a launched", out)
 
     def test_apply_refuses_before_launching_when_a_cli_or_orca_is_missing(self):
+        self.in_tmp()
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="gemini")))
         code, out = self.run_apply(path, "done\n")
         self.assertEqual(code, 2)
@@ -5809,6 +5910,7 @@ class ProviderAdapterTests(Base):
         self.assertEqual(len(self.launches()), 1, out)
 
     def test_other_worktrees_still_launch_after_a_held_one(self):
+        self.in_tmp()
         self.reply.write_text("not json")
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
         self.run_apply(path, "failed\n", None, "--concurrency", "2")
@@ -5818,6 +5920,7 @@ class ProviderAdapterTests(Base):
         self._slot_kept("printf '{\"ok\": true, \"result\": {\"outcome\": {\"kind\": \"bogus\"}}}'")
 
     def test_summary_counts_dependents_blocked_at_end_of_input(self):
+        self.in_tmp()
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("c", provider="codex"),
                                   wf_task("b", ["a"], provider="codex")))
         out = self.run_apply(path, "failed\n")[1]
@@ -6063,6 +6166,15 @@ class BudgetPolicyTests(unittest.TestCase):
 
 
 class BudgetCommandTests(Base):
+    def in_tmp(self):  # one repository with linked worktrees for tasks that may run together
+        subprocess.run(["git", "init", "-q", str(self.tmp)], check=True)
+        subprocess.run(["git", "-C", str(self.tmp), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                        "commit", "-q", "--allow-empty", "-m", "i"], check=True, capture_output=True)
+        self.env["AW_TEST_LINKED"] = "1"
+        old = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, old)
+
     def setUp(self):
         super().setUp()
         self.log = self.tmp / "orca.log"
@@ -6073,11 +6185,20 @@ class BudgetCommandTests(Base):
         exe.chmod(0o755)
         self.env["AGENT_WORKFLOW_STATE_DIR"] = str(self.tmp / "state")
         self.env.pop("AW_PROFILE", None)
+        self.repo = self.tmp / "proj"
+        self.repo.mkdir()
+        git(self.repo, "init", "-q", "-b", "main")
+        git(self.repo, "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+            "commit", "-q", "--allow-empty", "-m", "init")
+        cwd = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, cwd)
 
     def launches(self):
         return len(self.log.read_text().splitlines()) if self.log.exists() else 0
 
     def switch(self, *extra, task="22"):
+        self.handed_off(task)  # the previous writer's release, so only the budget is under test
         return self.cli("switch", task, "codex", *extra)
 
     def test_header_comes_first_and_labels_limits(self):
@@ -6285,7 +6406,7 @@ class BudgetCommandTests(Base):
         out = self.cli("start", "22", "--kind", "fix", "--dry-run")[1]
         self.assertLess(out.index("profile:"), out.index("Route fix"))
         out = self.switch("--dry-run")[1]
-        self.assertLess(out.index("profile:"), out.index("Before switching"))
+        self.assertLess(out.index("profile:"), out.index("ownership:"))  # replaces the old preamble
 
     # ---- reviewer findings, round 3
     def repo_with_cap(self, name, cap):
@@ -6415,6 +6536,7 @@ class BudgetCommandTests(Base):
         self.assertEqual(self.launches(), 1)
 
     def test_a_lowered_concurrency_limit_applies_to_the_next_batch(self):
+        self.in_tmp()
         self.env["AW_PROFILE"] = "balanced"
         path = self.wf_file(wf_task("a"), wf_task("b", ["a"]), wf_task("c", ["a"]))
         cfg = self.tmp / "conc.json"
@@ -6573,6 +6695,7 @@ class BudgetCommandTests(Base):
         self.assertEqual(wf._read_budget_json(path, "l")["profile"], "balanced")
 
     def test_a_launch_that_lowers_the_concurrency_holds_back_the_next_task(self):
+        self.in_tmp()
         self.env["AW_PROFILE"] = "balanced"
         path = self.wf_file(wf_task("a"), wf_task("b"))
         cfg = self.tmp / "conc2.json"
@@ -7032,6 +7155,8 @@ class RunControlTests(ProviderAdapterTests):
         self.assertIn("not found", res["reasons"][0])
 
     def test_a_timed_out_task_stops_the_run_and_a_late_reply_settles_no_other_task(self):
+        self.in_tmp()
+        self.linked_checkouts()
         path = self.write(wf_data(wf_task("a", provider="codex", budget={"max_minutes": 1}),
                                   wf_task("b", provider="codex")))
         self.env["AW_PROFILE"] = "deep"
@@ -7084,6 +7209,8 @@ class RunControlTests(ProviderAdapterTests):
         self.assertEqual(sel, f"path:{Path.cwd() / 'rel'}")
 
     def test_invalid_replies_stop_the_run_like_a_timeout(self):
+        self.in_tmp()
+        self.linked_checkouts()
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
         self.env["AW_PROFILE"] = "deep"
         code, out = self.run_apply(path, "maybe\n" * 5 + "done\n", None, "--concurrency", "2")
@@ -7268,6 +7395,101 @@ class RunControlTests(ProviderAdapterTests):
         self.assertEqual(code, wf.REFUSED, out)
         self.assertIn("would share one worktree", out)
         self.assertEqual(len(self.launches()), 0)
+
+    def test_a_root_and_its_subdirectory_are_one_checkout_at_concurrency_two(self):
+        self.in_tmp()
+        real, _ = self.git_repo("root7")
+        sub = real / "sub"
+        sub.mkdir()
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'if [ "$2" = show ]; then\n'
+                          f'  case "$4" in name:a) p="{real}";; *) p="{sub}";; esac\n'
+                          f'  printf \'{{"result": {{"worktree": {{"path": "%s"}}}}}}\' "$p"; exit 0\n'
+                          f'fi\n'
+                          f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n/bin/cat "{self.reply}"')
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        code, out = self.run_apply(path, "done\ndone\n", None, "--concurrency", "2")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("would share one worktree", out)
+        self.assertEqual(len(self.launches()), 0)
+
+    def test_an_alias_moved_after_the_pair_check_cannot_reach_the_other_checkout(self):
+        self.in_tmp()
+        ra, _ = self.git_repo("pairA")
+        rb = self.tmp / "pairB"  # a linked worktree: the same repository, a distinct checkout
+        git(ra, "worktree", "add", "-q", "-b", "pair-b", str(rb))
+        moved = self.tmp / "alias-moved"  # once present, b's selector names a's checkout
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'if [ "$2" = show ]; then\n'
+                          f'  p="{ra}"\n'
+                          f'  if [ "$4" = name:b ] && [ ! -e "{moved}" ]; then p="{rb}"; fi\n'
+                          f'  printf \'{{"result": {{"worktree": {{"path": "%s"}}}}}}\' "$p"; exit 0\n'
+                          f'fi\n'
+                          f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n/bin/cat "{self.reply}"')
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        real = wf._concurrent_pairs
+
+        def pairs(*args):
+            out = real(*args)
+            moved.write_text("")  # the alias moves right after the pair check
+            return out
+
+        with mock.patch.object(wf, "_concurrent_pairs", pairs):
+            code, out = self.run_apply(path, "done\ndone\n", None, "--concurrency", "2")
+        targets = [x.split("--worktree ")[1].split()[0] for x in self.launches()]
+        self.assertEqual(len(set(targets)), len(targets), (targets, out))  # never two into one checkout
+        self.assertEqual(sorted(targets), sorted([f"path:{os.path.realpath(ra)}", f"path:{os.path.realpath(rb)}"]),
+                         (targets, out))
+
+    def show_script(self, shown, count_file):
+        """A fake orca whose `worktree show` answers per task: `shown` maps a name: selector to
+        the list of paths it returns on its 1st, 2nd... call (the last repeats), None being an
+        exit 1; every other command launches."""
+        arms = []
+        for sel, answers in shown.items():
+            calls = "\n".join(
+                f'    {n}) {f"exit 1" if a is None else "p=" + shlex.quote(str(a))};;'
+                for n, a in enumerate(answers, 1))
+            arms.append(f'  {sel}) n=$(($(/bin/cat "{count_file}.{sel[5:]}" 2>/dev/null || echo 0) + 1))\n'
+                        f'  echo $n > "{count_file}.{sel[5:]}"\n'
+                        f'  case $n in\n{calls}\n    *) p={shlex.quote(str(answers[-1] or ""))};;\n  esac;;')
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'if [ "$2" = show ]; then\n case "$4" in\n' + "\n".join(arms) +
+                          '\n esac\n'
+                          f' printf \'{{"result": {{"worktree": {{"path": "%s"}}}}}}\' "$p"; exit 0\nfi\n'
+                          f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n/bin/cat "{self.reply}"')
+
+    def test_a_task_whose_checkout_could_not_be_pinned_is_failed_not_launched_by_name(self):
+        """Review round 4, finding 4: show answers the root for a and the subdirectory for b,
+        except that b's second lookup (the pin) fails once. b has no identity to compare, so it
+        fails; the old fallback compared the subdirectory's inode and launched both into one
+        checkout."""
+        self.in_tmp()
+        real, _ = self.git_repo("root8")
+        sub = real / "sub"
+        sub.mkdir()
+        self.show_script({"name:a": [real], "name:b": [sub, None, sub]}, self.tmp / "n")
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        code, out = self.run_apply(path, "done\ndone\n", None, "--concurrency", "2")
+        targets = [x.split("--worktree ")[1].split()[0] for x in self.launches()]
+        self.assertNotIn(f"path:{os.path.realpath(sub)}", targets, (targets, out))
+        self.assertLessEqual(len(targets), 1, (targets, out))
+        self.assertIn("could not be resolved to one git checkout", out)
+        self.assertEqual(code, wf.CHANGES, out)
+
+    def test_a_failed_pin_never_substitutes_a_selector_that_moved_to_another_checkout(self):
+        """The review's second reproduction: for b show returns B, then fails, then A for good."""
+        self.in_tmp()
+        ra, _ = self.git_repo("pinA")
+        rb = self.tmp / "pinB"
+        git(ra, "worktree", "add", "-q", "-b", "pin-b", str(rb))
+        self.show_script({"name:a": [ra], "name:b": [rb, None, rb, ra]}, self.tmp / "n")
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        code, out = self.run_apply(path, "done\ndone\n", None, "--concurrency", "2")
+        targets = [x.split("--worktree ")[1].split()[0] for x in self.launches()]
+        self.assertEqual(len(set(targets)), len(targets), (targets, out))
+        self.assertNotIn("path:" + os.path.realpath(rb), targets)  # b was never pinned: it is not run
+        self.assertIn("could not be resolved to one git checkout", out)
 
     def test_a_case_variant_of_a_held_checkout_meets_the_hold(self):
         self.in_tmp()

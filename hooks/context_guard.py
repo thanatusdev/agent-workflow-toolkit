@@ -6,10 +6,15 @@ Once the context passes AW_CONTEXT_WARN tokens (default 150000), this hook tells
 once, to finish the current step and hand off to a fresh session; it repeats every
 AW_CONTEXT_STEP tokens (default 50000) after that. On Stop, past AW_CONTEXT_BLOCK tokens
 (default 180000, just below the 200000 compact window; 0 turns it off) it blocks the agent from
-ending its turn once per step, so it writes the handoff first and starts the fresh session with
-`workflow.py switch` (path from AW_WORKFLOW_SCRIPT). A stop already forced by a hook always
-passes, so the handoff isn't verified, and a turn that compacts before it ends is missed.
-Otherwise it prints nothing.
+ending its turn once per step, so it writes the handoff first, then (a task's writer only) runs
+`workflow.py release` and `workflow.py switch` (path from AW_WORKFLOW_SCRIPT). The hook only
+changes that instruction (advisory): it reads no ownership state and runs nothing new; the
+fencing is enforced by release and switch, which refuse a takeover whose handoff does not name
+the worktree's HEAD and branch or that changed after the release (a GitHub comment is attested,
+not read). aw cannot prove this session stopped, so the agent is told to edit nothing after
+writing the handoff. A stop already
+forced by a hook always passes, so the handoff isn't verified, and a turn that compacts before
+it ends is missed. Otherwise it prints nothing.
 
 The defaults come from an optional context.json (global, then the project's, which may only
 tighten; see read_policy and resolve below), per model; the env vars above win. A layer that
@@ -325,9 +330,15 @@ def block_message(tokens: int, root: str = "") -> str:
             "<n>; `task/<id>` with <id> of letters, digits, `.`, `_` or `-` (starting with a letter "
             "or digit, at most 64 characters) means <id>, except that a plain number like 42 (as above) names "
             "a GitHub issue, not a local task, so then there is no ID. Any other branch or "
-            "spelling (`issue/abc`, `task/#42`) has no ID. Run with your Bash "
-            f"tool `cd {top} && python3 {shlex.quote(script)} switch <ID> claude --worktree {sel}`. "
-            "If there is no ID (see above), do not "
+            "spelling (`issue/abc`, `task/#42`) has no ID. Only if you are this task's writer "
+            "(you were launched to implement or take over, not to review or plan): after writing "
+            "the handoff (no edits after it: the worktree must still match it), run with your Bash tool "
+            f"`cd {top} && python3 {shlex.quote(script)} release <ID> --worktree {sel} "
+            "--handoff <the comment URL gh printed, or the HANDOFF.md path> --apply && "
+            f"python3 {shlex.quote(script)} switch <ID> claude --worktree {sel}`. "
+            "If either exits 2, don't retry and don't use --force: report its message and give "
+            "the user the commands. A reviewer or planner writes its report and does not release "
+            "or switch. If there is no ID (see above), do not "
             "launch: write the handoff in your chat reply (state, changed files, checks, next "
             "steps) and tell the user to continue in a fresh session with it. If the command "
             "fails (for example `orca` is not on PATH), do not retry: report the error and give "
@@ -335,9 +346,10 @@ def block_message(tokens: int, root: str = "") -> str:
             "successful launch the new session owns the worktree: make no more tool calls, end "
             "your turn with one line, and ignore further requests in this session. " + tail)
     return head + (
-        "Then give the user the exact command to continue in a fresh session (`aw switch <ID> "
-        "<agent>` for the same task, or `aw start <ID> <agent> \"<request>\"`), or, with no task "
-        "ID, the handoff in your chat reply. " + tail)
+        "Then give the user the exact command to continue in a fresh session (`aw release <ID> "
+        "--handoff <URL or path> --apply`, then `aw switch <ID> <agent>` for the same task, or "
+        "`aw start <ID> <agent> \"<request>\"`), or, with no task ID, the handoff in your chat "
+        "reply. " + tail)
 
 
 def git_out(cwd: str, *args: str) -> str:

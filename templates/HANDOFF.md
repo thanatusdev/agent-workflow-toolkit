@@ -5,7 +5,8 @@ The single report format for every role (planner, implementer, reviewer, takeove
 - From / to: TODO(agent-workflow): role, agent and model handing off; who receives it
 - Status: TODO(agent-workflow): ready | claimed | in progress | review | validated | merged | blocked
 - Worktree / branch: TODO(agent-workflow) / {{BRANCH}}
-- Base: {{BASE}}  HEAD: TODO(agent-workflow): commit SHA, or "dirty: <files not committed>"
+- Base: {{BASE}}
+- HEAD: TODO(agent-workflow): commit SHA, then " dirty: <files not committed>" if any
 
 ## Summary
 TODO(agent-workflow): the objective, what was done or decided, and where it stands, in 1–5 lines.

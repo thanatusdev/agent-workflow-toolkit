@@ -13,6 +13,7 @@ Last updated: 2026-12-22
 - Context budget: `install-claude-settings` (context-guard hook, 200k auto-compact window, `opusplan`).
 - `report` (launch counts per profile; tokens and cost `not measured`) and README Measuring: opusplan cache note, context thresholds (#25).
 - Context policy (#58): optional `context.json` thresholds per provider and model for the context-guard hook, and `aw context`, a read-only strategy recommender (continue, compact, fresh session, provider transfer). Rerun `install-claude-settings --apply` to update the installed hook.
+- Ownership and handoffs (#59): `aw start`/`switch` take a per-task, per-worktree lease; `aw release` yields it after verifying the handoff; `aw sessions` and `aw status` are read-only views. A local handoff must carry exactly one `HEAD:` field (and one `branch:` field on a branch); `aw start` is refused in a submodule or separate-git-dir checkout. Rerun `install-claude-settings --apply` to update the installed hook and `install-global --apply` for the skill.
 - CI: unit tests and the demo on Python 3.9 and 3.13 (Linux) and 3.12 (macOS).
 
 ## Known issues and risks
