@@ -21,18 +21,25 @@ import context_guard  # noqa: E402
 
 def plain(cwd, *argv):
     """Plain git for fixtures (the production helper is the thing under test)."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}  # never the caller's repo
     return subprocess.run(["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@e.invalid",
-                           *argv], check=True, capture_output=True, text=True).stdout.strip()
+                           *argv], check=True, capture_output=True, text=True, env=env).stdout.strip()
+
+
+EXPECTED = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_TERMINAL_PROMPT": "0",
+            "GIT_OPTIONAL_LOCKS": "0", "GIT_CONFIG_COUNT": "3",
+            "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
+            "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": os.devnull,
+            "GIT_CONFIG_KEY_2": "submodule.recurse", "GIT_CONFIG_VALUE_2": "false"}
 
 
 def expect_env(test, env):
-    test.assertFalse([k for k in env if k.startswith("GIT_") and not k.startswith(
-        ("GIT_NO_LAZY", "GIT_ALLOW", "GIT_TERMINAL", "GIT_OPTIONAL", "GIT_CONFIG_"))], env)
-    test.assertEqual((env["GIT_NO_LAZY_FETCH"], env["GIT_ALLOW_PROTOCOL"]), ("1", ""))
-    pairs = [(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
-             for i in range(int(env["GIT_CONFIG_COUNT"]))]
-    test.assertEqual(pairs, [("core.fsmonitor", "false"), ("core.hooksPath", os.devnull),
-                             ("submodule.recurse", "false")])
+    """The GIT_* keys are exactly aw's own, with its values. Only names are ever reported: the
+    environment may hold secrets."""
+    got = {k: v for k, v in env.items() if k.startswith("GIT_")}
+    test.assertEqual(sorted(set(got) ^ set(EXPECTED)), [], "unexpected or missing GIT_* names")
+    test.assertEqual(sorted(k for k in EXPECTED if got[k] != EXPECTED[k]), [],
+                     "GIT_* variables with an unexpected value")
 
 
 class GitEnvTests(tw.Base):
@@ -80,6 +87,23 @@ class GitEnvTests(tw.Base):
                 call = call[:call.find("except")] if "except" in call else call
                 self.assertRegex(call, r"env=(_local_git_env\(\)|git_env\(\)|env\))",
                                  f"{path.name}: {call[:120]}")
+
+    def test_a_second_repository_named_by_git_dir_is_left_alone(self):
+        other = self.tmp / "other"
+        other.mkdir()
+        plain(other, "init", "-q", "-b", "main")
+        plain(other, "commit", "-q", "--allow-empty", "-m", "a")
+        (other / "staged").write_text("s\n")
+        plain(other, "add", "staged")
+        snap = lambda: (plain(other, "rev-parse", "HEAD"), plain(other, "ls-files", "--stage"),
+                        (other / ".git" / "config").read_bytes())
+        before = snap()
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}):
+            self.assertEqual(wf.git_toplevel(self.repo), str(self.repo))
+            self.assertEqual(plain(self.repo, "rev-parse", "--show-toplevel"), str(self.repo))
+            plain(self.repo, "commit", "-q", "--allow-empty", "-m", "b")
+            plain(self.repo, "config", "x.y", "z")
+        self.assertEqual(snap(), before)
 
     def test_fsmonitor_program_does_not_run_in_check_project(self):
         (self.repo / "AGENTS.override.md").write_text("x\n")
