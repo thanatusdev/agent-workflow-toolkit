@@ -210,13 +210,14 @@ class StartBindingTests(OwnerFiles):
         self.assertIn("task t1", out)
         self.assertEqual(self.launches(), 1)
 
-    def test_the_exact_branch_does_not_bind_and_the_release_records_the_base(self):
+    def test_the_exact_branch_does_not_bind_and_the_release_records_no_base(self):
         self.ok("start", "t1", "codex", "do", "it")
         self.assertIsNone(self.record("t1")["current"]["key"])
         self.handed_off_in(self.wts / "t1", "t1")  # the writer releases from its worktree
         cur = self.record("t1")["current"]
         self.assertEqual((cur["branch"], cur["key"]),
                          ("task/t1", wf._checkout(self.wts / "t1").key))
+        self.assertIsNone(cur["base"])
 
 
 class VerdictTests(OwnerFiles):
