@@ -385,7 +385,8 @@ class ReleaseTests(OwnerBase):
         self.handoff()
         self.assertEqual(self.rel("--apply")[0], wf.OK)
         second = wf._read_owner(self.path)["current"]
-        self.assertEqual((second["lease"], second["released_at"]), (first["lease"], first["released_at"]))
+        self.assertEqual(second["lease"], first["lease"])
+        self.assertEqual(second["released_at"], second["handoff"]["at"])
         self.assertEqual(second["stamp"]["head"], self.head)
 
     def test_the_handoff_a_started_lease_took_over_from_is_stale(self):

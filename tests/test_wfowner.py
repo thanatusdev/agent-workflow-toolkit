@@ -104,10 +104,10 @@ class OwnerTests(unittest.TestCase):
         self.assertEqual((d2["retries"], len(d2["history"]), d2["history"][0]["ended"]),
                          (1, 1, "released"))
 
-    def test_release_is_idempotent_and_keeps_first_time(self):
+    def test_release_again_records_the_time_of_the_last_release(self):
         d = wfowner.release(self.doc(), "0123456789abcdef", stamp(), handoff(), 2000)
         d = wfowner.release(d, "0123456789abcdef", stamp(H2), handoff(), 3000)
-        self.assertEqual((d["current"]["released_at"], d["current"]["stamp"]["head"]), (2000, H2))
+        self.assertEqual((d["current"]["released_at"], d["current"]["stamp"]["head"]), (3000, H2))
         wfowner.check(d)
 
     def test_wrong_lease_conflicts(self):

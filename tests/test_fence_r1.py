@@ -1004,16 +1004,19 @@ class RecoveryCommandTests(tf.FenceBase):
         self.run_printed(argv)
         self.assertEqual(self.record()["current"]["status"], "released")
 
-    def test_a_failed_forced_switch_into_a_linked_worktree_names_that_worktree(self):
+    def test_a_failed_forced_switch_into_a_linked_worktree_says_to_rerun_it_not_to_release(self):
         wt = self.started_new("t1")
         self.person("t1")
         code, out = self.cli("switch", "t1", "claude", "--worktree", f"path:{wt}", "--force",
                              env=dict(self.env, LAUNCH_EXIT="1"))
         self.assertEqual(code, wf.REFUSED, out)
-        argv = printed_command(out, "aw release")
-        self.assertIn("path:" + os.path.realpath(wt), argv)
-        self.run_printed(argv)
-        self.assertEqual(self.record()["current"]["status"], "released")
+        self.assertIn("rerun the same aw switch command with --force", out)
+        self.assertNotIn("aw release", out)  # a forced lease has no handoff: releasing strands it
+        launches = self.launches()
+        self.person("t1")  # the retry the message asks for goes through to a launch
+        code, out = self.cli("switch", "t1", "claude", "--worktree", f"path:{wt}", "--force")
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(self.launches(), launches + 1)
 
     def test_an_unresolved_start_keeps_its_selector_in_the_hint(self):
         self.real_orca()

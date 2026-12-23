@@ -539,5 +539,182 @@ class TookOverTests(OwnerFiles):
         self.assertEqual(rel("https://github.com/o/r/issues/42#issuecomment-124")[0], wf.OK)
 
 
+class RecordHardeningTests(OwnerFiles):
+    """Review P2 15b, 16 and 17: what the tool prints to recover, state that is canonical or
+    refused (never a crash or a hang), and a record that stays writable."""
+
+    def setUp(self):
+        super().setUp()
+        self.proc_env = dict(self.env, PATH=f"{self.bin}:{os.environ['PATH']}")
+
+    def use_handoff_helpers(self):
+        self.write_handoff = tf.HandoffVerificationTests.write_handoff.__get__(self)
+        self.hf_path = tf.HandoffVerificationTests.hf_path.__get__(self)
+
+    def sessions_proc(self, timeout=15):
+        p = subprocess.run([sys.executable, str(tf.SCRIPT), "sessions", "--home", str(self.home)],
+                           env=self.proc_env, cwd=self.root, capture_output=True, text=True,
+                           timeout=timeout)
+        return p.returncode, p.stdout + p.stderr
+
+    def raw_record(self, mutate, task="t1"):
+        """Write the record of `task` as it is, after `mutate`, bypassing the writer's checks."""
+        doc = self.record(task)
+        mutate(doc)
+        wf.atomic_write(self.path(task), (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode(),
+                        0o600)
+
+    # -- 15b: the recovery printed after a failed forced switch
+    def test_a_failed_forced_switch_prints_a_recovery_that_works(self):
+        self.started()
+        person = tf.ForceTests.person.__get__(self)
+        self.person = person  # reuse the tests' fake terminal
+        person("t1")
+        before = self.launches()
+        code, out = self.cli("switch", "t1", "claude", "--worktree", f"path:{self.root}",
+                             "--force", env=dict(self.env, ORCA_EXIT="1"))
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertEqual(self.launches(), before + 1)
+        self.assertIn("rerun the same aw switch command with --force", out)
+        self.assertNotIn("aw release", out)  # releasing a forced lease leaves no handoff to switch from
+        self.assertEqual(self.record()["current"]["launch"], "unknown")
+        person("t1")  # the person runs what it says, and the launch goes through
+        code, out = self.cli("switch", "t1", "claude", "--worktree", f"path:{self.root}",
+                             "--force")
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual((self.launches(), self.record()["current"]["launch"]),
+                         (before + 2, "started"))
+
+    # -- 16
+    def test_a_key_with_a_leading_zero_is_not_a_valid_key(self):
+        for key in ("01:2", "1:02", "00:0", "1:", ":1", "1:2:3", "-1:2", "1" * 31 + ":1"):
+            d = wfowner.acquire(None, wfowner.lease("0123456789abcdef", "switch", "implementer",
+                                "claude", None, None, "name:t", "/wt", key, None, None, 1),
+                                "t", "t@abcd1234", "/repo")
+            with self.assertRaises(wfowner.Invalid, msg=key):
+                wfowner.check(d)
+        d["current"]["key"] = "0:7"
+        wfowner.check(d)
+
+    def test_a_record_with_a_padded_key_is_unreadable_not_a_second_writer_slot(self):
+        self.put()
+        self.raw_record(lambda d: d["current"].update(key="0" + d["current"]["key"]))
+        self.use_handoff_helpers()
+        self.write_handoff("t2")
+        out = self.refused("release", "t2", "--worktree", f"path:{self.root}", "--apply")
+        self.assertIn("is unreadable", out)
+
+    def test_an_unbound_start_without_a_repository_is_invalid(self):
+        d = wfowner.acquire(None, wfowner.lease("0123456789abcdef", "start", "implementer",
+                            "claude", None, None, "name:t", None, None, None, None, 1),
+                            "t", "t@norepo", None)
+        with self.assertRaises(wfowner.Invalid):
+            wfowner.check(d)
+        d["repo"] = "/repo"
+        wfowner.check(d)
+
+    def test_existing_elements_that_are_not_keys_are_invalid_not_a_crash(self):
+        for bad in ([{}], [[1]], [None], [1, 2], [["1:2"]]):
+            d = wfowner.acquire(None, wfowner.lease("0123456789abcdef", "start", "implementer",
+                                "claude", None, None, "name:t", None, None, None, None, 1,
+                                existing=["1:2"]), "t", "t@abcd1234", "/repo")
+            d["current"]["existing"] = bad
+            with self.assertRaises(wfowner.Invalid, msg=bad):
+                wfowner.check(d)
+        self.started()
+        self.raw_record(lambda d: d["current"].update(existing=[{}]))
+        code, out = self.cli("sessions")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("unreadable", out)
+
+    def test_an_owner_record_that_is_a_fifo_does_not_block_a_command(self):
+        self.started()
+        p = self.path()
+        p.unlink()
+        os.mkfifo(p)
+        code, out = self.sessions_proc()  # TimeoutExpired here means it blocked
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("unreadable", out)
+
+    def test_a_stored_time_outside_the_calendar_does_not_crash_status(self):
+        self.started()
+        self.ok("context", "--provider", "codex", "--tokens", "50000", "--session", "k1", "--apply")
+        f = wf.state_dir(self.home, self.env) / "context" / "k1.json"
+        doc = json.loads(f.read_text())
+        doc["observed_at"] = 10 ** 12
+        f.write_text(json.dumps(doc))
+        code, out = self.cli("status", "t1", "--session", "k1", "--worktree", f"path:{self.root}")
+        self.assertIn("observed invalid time", out, out)
+        code, out = self.cli("status", "t1", "--session", "k1", "--json",
+                             "--worktree", f"path:{self.root}")
+        self.assertEqual(json.loads(out)["context"]["observed_at"], 10 ** 12)
+        self.assertEqual(wf._ts(10 ** 12), "invalid time")
+        self.assertEqual(wf._ts(10 ** 30), "invalid time")
+
+    # -- 17
+    def padded(self, doc, width):
+        for h in doc["history"]:
+            h["worktree"] = "/" + "a" * width
+        return doc
+
+    def seed_big(self):
+        """An active record whose history fills the 64 KiB limit to within a few hundred bytes."""
+        self.put()
+        doc = self.record()
+        cur = doc["current"]
+        for i in range(wfowner.HISTORY_MAX):
+            old = dict(cur, lease=f"{i:016x}", ended="released", status="released",
+                       stamp={"branch": None, "head": "a" * 40, "dirty": False,
+                              "fingerprint": None}, released_at=cur["acquired_at"])
+            doc["history"].append(old)
+        width = 100
+        while True:
+            size = len(json.dumps(self.padded(doc, width + 1), indent=2, sort_keys=True)) + 1
+            if size > wf.OWNER_MAX - 300:
+                break
+            width += 1
+        self.padded(doc, width)
+        data = (json.dumps(doc, indent=2, sort_keys=True) + "\n").encode()
+        self.assertLessEqual(len(data), wf.OWNER_MAX)
+        wf.atomic_write(self.path(), data, 0o600)
+        wf._read_owner(self.path())  # the seed is a valid record
+        return len(data)
+
+    def test_a_record_near_the_size_limit_still_releases_by_dropping_old_history(self):
+        size = self.seed_big()
+        self.assertGreater(size, wf.OWNER_MAX - 400)
+        self.use_handoff_helpers()
+        self.write_handoff()
+        code, out = self.cli("release", "t1", "--worktree", f"path:{self.root}", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        doc = self.record()
+        self.assertEqual(doc["current"]["status"], "released")
+        self.assertLess(len(doc["history"]), wfowner.HISTORY_MAX)
+        self.assertLessEqual(len(self.path().read_bytes()), wf.OWNER_MAX)
+
+    def test_a_record_that_does_not_fit_even_without_history_is_still_refused(self):
+        self.started()
+        doc = self.record()
+        doc["current"]["selector"] = "x" * 1024
+        doc["current"]["handoff"] = None
+        with mock.patch.object(wf, "OWNER_MAX", 200), self.assertRaises(wf.Refused):
+            wf._write_owner(self.path(), doc)
+
+    def test_a_re_release_records_when_it_happened(self):
+        self.started()
+        self.use_handoff_helpers()
+        self.write_handoff()
+        rel = lambda: self.cli("release", "t1", "--worktree", f"path:{self.root}",  # noqa: E731
+                               "--apply")
+        self.assertEqual(rel()[0], wf.OK)
+        first = self.record()["current"]
+        self.hf_path().write_text(self.hf_path().read_text() + "more notes\n")
+        with mock.patch.object(wf.time, "time", return_value=time.time() + 100):
+            self.assertEqual(rel()[0], wf.OK)
+        cur = self.record()["current"]
+        self.assertEqual(cur["released_at"], cur["handoff"]["at"])
+        self.assertGreaterEqual(cur["released_at"], first["released_at"] + 99)
+
+
 if __name__ == "__main__":
     unittest.main()

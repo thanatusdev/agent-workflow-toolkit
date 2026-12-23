@@ -3465,7 +3465,7 @@ def _owner_unreadable(path, reason) -> Refused:
 def _read_owner(path: Path) -> dict | None:
     """The validated record, None when there is none; anything else is refused (R8)."""
     try:
-        fd = os.open(path, os.O_RDONLY | _NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0))  # a FIFO must not block
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -3501,7 +3501,11 @@ def _write_owner(path: Path, doc: dict) -> None:
     """Validate, then write: the tool never writes what its own reader rejects."""
     try:
         wfowner.check(doc)
-        data = (json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode()
+        while True:
+            data = (json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode()
+            if len(data) <= OWNER_MAX or not doc["history"]:
+                break
+            doc = dict(doc, history=doc["history"][1:])  # history is informational: drop the oldest
     except ValueError as exc:
         raise Refused(f"internal: refusing to write an invalid ownership record ({exc})")
     if len(data) > OWNER_MAX:
@@ -3814,7 +3818,10 @@ def _check_github_handoff(ref: str, top: str, task: str) -> None:
 
 
 def _ts(t) -> str:
-    return dt.datetime.fromtimestamp(int(t), dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    try:
+        return dt.datetime.fromtimestamp(int(t), dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    except (ValueError, OverflowError, OSError, TypeError):  # a stored time outside the calendar
+        return "invalid time"
 
 
 def _launch_path(owner_path: Path) -> Path:
@@ -4584,13 +4591,18 @@ class _Fence:
             _write_owner(self.path, doc)
         if rc != 0:
             top = self.top or (bound[0] if bound else None) or _main_checkout(self.repo)
-            again = _sh("aw", "release", self.task, "--worktree", "path:" + top,
-                        *(("--handoff", self.inherited["ref"]) if self.inherited else ()),
-                        "--apply")
             listing = _sh("orca", "agent", "list", "--worktree", self.selector)
-            print(f"ownership kept: orca exited with status {rc} after the launch began, so an "
-                  f"agent may be running. If none started ({listing}), "
-                  f"run {again} and then rerun the command that failed.")
+            head = (f"ownership kept: orca exited with status {rc} after the launch began, so an "
+                    f"agent may be running. If none started ({listing}), ")
+            if self.forcing:  # a forced lease has no handoff: releasing it leaves nothing to switch from
+                print(head + f"rerun the same aw {self.via} command with --force (a person confirms "
+                      "again). Do not release it first: a forced lease has no handoff, and aw "
+                      "switch would refuse until one is written.")
+            else:
+                again = _sh("aw", "release", self.task, "--worktree", "path:" + top,
+                            *(("--handoff", self.inherited["ref"]) if self.inherited else ()),
+                            "--apply")
+                print(head + f"run {again} and then rerun the command that failed.")
         if self.top is None and not bound:
             t = self.task
             print(f"ownership: the new worktree was not bound to the lease ({problem}). Until "

@@ -27,7 +27,7 @@ LEASE_KEYS = {"lease", "status", "launch", "via", "role", "agent", "model", "eff
 STAMP_KEYS = {"branch", "head", "dirty", "fingerprint"}
 HANDOFF_KEYS = {"kind", "ref", "sha256", "checked", "at"}
 TOOK_OVER_ID = {"local": re.compile(r"[0-9a-f]{64}"), "github": re.compile(r"0|[1-9][0-9]{0,19}")}
-KEY_RE = re.compile(r"[0-9]{1,30}:[0-9]{1,30}")
+KEY_RE = re.compile(r"(0|[1-9][0-9]{0,29}):(0|[1-9][0-9]{0,29})")  # as str(st_dev):str(st_ino) writes it
 HEAD_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 GITHUB_COMMENT_RE = re.compile(
     r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/([1-9][0-9]{0,9})"
@@ -83,8 +83,9 @@ def _check_lease(c, ended: bool) -> None:
         _fail("worktree key is not valid")
     ex = c["existing"]
     if ex is not None and (c["via"] != "start" or not isinstance(ex, list)
-                           or len(ex) > EXISTING_MAX or len(set(ex)) != len(ex)
-                           or not all(isinstance(k, str) and KEY_RE.fullmatch(k) for k in ex)):
+                           or len(ex) > EXISTING_MAX
+                           or not all(isinstance(k, str) and KEY_RE.fullmatch(k) for k in ex)
+                           or len(set(ex)) != len(ex)):
         _fail("existing worktrees are not valid")
     t = c["took_over"]
     if t is not None and (c["via"] != "switch" or not isinstance(t, dict)
@@ -153,6 +154,8 @@ def check(doc) -> dict:
         _fail("repo is not an absolute path")
     _int(doc["retries"], "retries")
     _check_lease(doc["current"], False)
+    if doc["repo"] is None and doc["current"]["key"] is None and doc["current"]["via"] == "start":
+        _fail("an unbound start lease needs the repository it started in")
     if not isinstance(doc["history"], list) or len(doc["history"]) > HISTORY_MAX:
         _fail("history is not a short list")
     for old in doc["history"]:
@@ -216,11 +219,11 @@ def _own(doc: dict, lease_id: str) -> dict:
 
 
 def release(doc: dict, lease_id: str, stamp: dict, handoff: dict | None, now: int) -> dict:
-    """Yield the lease: record the worktree state and the handoff. Releasing again updates both."""
+    """Yield the lease: record the worktree state and the handoff. Releasing again updates both,
+    and the time (the caller does not write a release that changed nothing)."""
     cur = _own(doc, lease_id)
     return dict(doc, current=dict(cur, status="released", stamp=stamp, handoff=handoff,
-                                  branch=stamp["branch"], released_at=int(now) if cur["released_at"] is None
-                                  else cur["released_at"]))
+                                  branch=stamp["branch"], released_at=int(now)))
 
 
 def mark(doc: dict, lease_id: str, launch: str) -> dict:
