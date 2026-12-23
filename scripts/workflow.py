@@ -4221,7 +4221,7 @@ def cmd_release(args, env: dict, home: Path) -> int:
                         "began, so it is not the one that start made"
                         + (f"; worktrees created since: {', '.join(_visible(p) for p in made[:3])}. "
                            "Release from the one it made." if made else
-                           " (and git cannot list the worktrees now). ")
+                           " (and git cannot list every worktree now). ")
                         + "If it made none, run "
                         + _sh('aw', 'release', task, '--unbound', '--worktree',
                               'path:' + _main_checkout(repo), '--apply') + ".")
@@ -4270,7 +4270,8 @@ def _release_unbound(args, env: dict, home: Path, task: str, ck, path: Path) -> 
     failed start). It must not release a writer that may be running in a worktree the start made,
     so it refuses while the launch lock is held, and when worktrees exist that were not there
     when the start began (those are named: release from the one the task made). Where aw cannot
-    tell (the worktrees that existed were not recorded, or git cannot list them), or a person
+    tell (the worktrees that existed were not recorded, or git cannot list every one of them: a
+    prunable or unreadable entry), or a person
     knows better, `--force` asks them to type the task ID, as aw switch --force does."""
     repo, t = ck.common, _visible(task)
     main = _main_checkout(repo)
@@ -4295,7 +4296,7 @@ def _release_unbound(args, env: dict, home: Path, task: str, ck, path: Path) -> 
         if cur["existing"] is None or found is None:
             return "release", ("aw cannot tell whether this start made a worktree (the "
                                "worktrees that existed when it began were not recorded, or git "
-                               "cannot list them now)")
+                               "cannot list every one of them now)")
         known = set(cur["existing"])
         new = [p for p, k in found if k not in known]
         if new:
@@ -4575,19 +4576,24 @@ def _takeover_verdict(home: Path, env: dict, task: str, ck, doc: dict | None, ow
 
 
 def _repo_worktrees(repo) -> list | None:
-    """[(path, device:inode)] of the worktrees of `repo` whose directory exists now, or None
-    when git cannot list them. A worktree whose directory is gone cannot be one made now."""
+    """[(path, device:inode)] of the worktrees of `repo`, or None when the listing is not
+    complete: git cannot list them, or an entry is prunable (its directory is gone, or moved
+    without git being told, so the checkout may live elsewhere under no name git knows), or its
+    directory cannot be examined. An incomplete listing cannot show that no checkout was made,
+    so every caller treats None as unknown."""
     r = _own_git(Path(repo), "worktree", "list", "--porcelain", "-z") if repo else None
     if r is None or r.returncode != 0:
         return None
     found = []
     for field in r.stdout.split(b"\0"):
+        if field.startswith(b"prunable"):
+            return None
         if not field.startswith(b"worktree "):
             continue
         try:
             st = os.stat(field[9:])
         except OSError:
-            continue
+            return None
         found.append((os.fsdecode(field[9:]), f"{st.st_dev}:{st.st_ino}"))
     return found
 

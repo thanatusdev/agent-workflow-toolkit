@@ -17,6 +17,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_fence as tf  # noqa: E402
+import test_fence_r1 as trf  # noqa: E402
 import test_workflow as tw  # noqa: E402
 
 wf = tw.wf
@@ -176,6 +177,82 @@ class DeadAwHolderTests(unittest.TestCase):
         self.gate.touch()
         self.wait_for(self.done.exists, "orca to finish")
         self.wait_for(lambda: not wf._launch_busy(self.owner), "the lock to free once orca ended")
+
+
+class IncompleteListingTests(tf.FenceBase):
+    """Finding 3 (P1): a worktree listing with a prunable or unreadable entry is unknown, not
+    empty. Real linked worktrees, a fake orca."""
+
+    def setUp(self):
+        super().setUp()
+        self.real_orca()
+
+    def test_a_moved_checkout_does_not_make_an_unbound_release_succeed(self):
+        self.ok("start", "t1", "codex", "do", "it")  # made wts/t1, still unbound
+        made = self.wts / "t1"
+        self.assertTrue(made.is_dir())
+        out = self.refused("release", "t1", "--unbound", "--apply")  # the listing shows it
+        self.assertIn("worktrees were created since", out)
+        moved = self.wts / "moved"
+        os.rename(made, moved)  # git's pointer is not repaired: the entry is now prunable
+        listing = subprocess.run(["git", "-C", str(self.root), "worktree", "list", "--porcelain"],
+                                 capture_output=True, text=True).stdout
+        self.assertIn("prunable", listing)
+        for where in (self.root, moved):
+            with self.subTest(where=where):
+                out = self.refused("release", "t1", "--unbound", "--worktree", f"path:{where}",
+                                   "--apply")
+                self.assertIn("cannot tell whether this start made a worktree", out)
+                self.assertEqual(self.record("t1")["current"]["status"], "active")
+                self.assertIsNone(self.record("t1")["current"]["worktree"])
+        # a second task cannot take the moved checkout while the start is unbound
+        self.refused("switch", "t2", "claude", "--worktree", f"path:{moved}")
+
+    def test_the_printed_recovery_for_an_unknown_listing_works_as_printed(self):
+        self.ok("start", "t1", "codex", "do", "it")
+        os.rename(self.wts / "t1", self.wts / "moved")
+        out = self.refused("release", "t1", "--unbound", "--apply")
+        argv = trf.printed_command(out, "aw release t1 --unbound")
+        self.assertIn("--force", argv)
+        self.assertEqual(self.cli(*argv[1:])[0], wf.REFUSED)  # no terminal: a person must type
+        tf.ForceTests.person(self, "t1")
+        self.ok(*argv[1:])
+        self.assertEqual(self.record("t1")["current"]["status"], "released")
+
+    def test_a_prunable_entry_stops_a_release_from_a_checkout_that_existed_before_the_start(self):
+        self.env["PRE_FAIL"] = "1"
+        self.cli("start", "t1", "codex", "do", "it")  # no worktree made: existing = [main]
+        self.assertIsNone(self.record("t1")["current"]["key"])
+        gone = self.new_worktree("gone")
+        shutil.rmtree(gone)  # git still lists it, prunable
+        text = self.root / "docs/agent/tasks/t1/HANDOFF.md"
+        text.parent.mkdir(parents=True)
+        text.write_text(f"branch: main\nHEAD: {wf.git(self.root, 'rev-parse', 'HEAD')[:9]}\n")
+        out = self.refused("release", "t1", "--worktree", f"path:{self.root}", "--handoff",
+                           str(text), "--apply")
+        self.assertIn("existed before", out)
+        self.assertIn("git cannot list every worktree", out)
+        self.assertIsNone(self.record("t1")["current"]["key"])
+
+    def test_a_complete_listing_still_releases_an_unbound_start_that_made_nothing(self):
+        self.env["PRE_FAIL"] = "1"
+        self.cli("start", "t1", "codex", "do", "it")
+        self.ok("release", "t1", "--unbound", "--apply")
+        self.assertEqual(self.record("t1")["current"]["status"], "released")
+
+    def test_an_entry_git_lists_but_aw_cannot_stat_is_an_unknown_listing(self):
+        real = os.stat
+
+        def stat(path, *a, **k):
+            if os.fsencode(path).endswith(b"/unreadable"):
+                raise PermissionError(13, "Permission denied")
+            return real(path, *a, **k)
+        listing = (b"worktree " + os.fsencode(self.root) + b"\0HEAD x\0branch refs/heads/main\0\0"
+                   b"worktree " + os.fsencode(self.root / "unreadable") + b"\0HEAD y\0\0")
+        with mock.patch.object(wf, "_own_git", return_value=subprocess.CompletedProcess(
+                [], 0, listing, b"")), mock.patch.object(os, "stat", stat):
+            self.assertIsNone(wf._repo_worktrees(self.root))
+        self.assertEqual([p for p, _ in wf._repo_worktrees(self.root)], [str(self.root)])
 
 
 if __name__ == "__main__":
