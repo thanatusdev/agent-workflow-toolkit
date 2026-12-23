@@ -5,8 +5,12 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -108,6 +112,70 @@ class SubmoduleVerifyTests(tf.FenceBase):
                                   f"path:{self.root / 'd'}", self.env)
         self.assertFalse(res["ok"])
         self.assertIn("populated submodule", " ".join(res["reasons"]))
+
+
+class DeadAwHolderTests(unittest.TestCase):
+    """Finding 2 (P1): aw dies after spawning the launch holder and before the holder's startup
+    acknowledgement; the holder must still wait for orca and keep the lock. Real processes."""
+
+    # aw's side only: the pipe's read end is closed before the holder is spawned (so the
+    # acknowledgement always meets a closed pipe), and aw is killed as Popen returns
+    HARNESS = (
+        "import fcntl, os, signal, subprocess, sys\n"
+        "sys.path.insert(0, %r)\n"
+        "import workflow as wf\n"
+        "pipes, real_pipe, real_popen = [], os.pipe, subprocess.Popen\n"
+        "def pipe():\n"
+        "    r, w = real_pipe(); pipes.append(r); return r, w\n"
+        "def popen(*a, **k):\n"
+        "    if k.get('pass_fds'):\n"
+        "        os.close(pipes[0])\n"
+        "        p = real_popen(*a, **k)\n"
+        "        os.kill(os.getpid(), signal.SIGKILL)\n"
+        "    return real_popen(*a, **k)\n"
+        "os.pipe, subprocess.Popen = pipe, popen\n"
+        "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "wf._run_held(sys.argv[2], sys.argv[3:], dict(os.environ), fd)\n") % str(
+            Path(wf.__file__).resolve().parent)
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="aw-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.owner, self.lock = self.tmp / "t.json", self.tmp / "t.launch"
+        self.gate, self.done, self.pid = self.tmp / "gate", self.tmp / "done", self.tmp / "pid"
+        orca = self.tmp / "fake-orca"
+        orca.write_text(f'#!/bin/sh\necho $$ > "{self.pid}"\n'
+                        f'while [ ! -e "{self.gate}" ]; do sleep 0.05; done\ntouch "{self.done}"\n')
+        orca.chmod(0o755)
+        self.orca = str(orca)
+        self.addCleanup(self.reap)
+
+    def reap(self):
+        self.gate.touch()  # no orca outlives the test
+        end = time.time() + 10
+        while time.time() < end and wf._launch_busy(self.owner):
+            time.sleep(0.05)
+
+    def wait_for(self, cond, what, seconds=20):
+        end = time.time() + seconds
+        while time.time() < end:
+            if cond():
+                return
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for {what}")
+
+    def test_the_holder_keeps_the_lock_while_orca_runs_though_aw_died_unacknowledged(self):
+        aw = subprocess.run([sys.executable, "-c", self.HARNESS, str(self.lock), self.orca],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+        self.assertEqual(aw.returncode, -signal.SIGKILL)
+        self.wait_for(self.pid.exists, "orca to start")
+        time.sleep(1.0)  # the holder has had its chance to die of the closed pipe
+        self.assertTrue(wf._launch_busy(self.owner), "orca is alive: the lock must be held")
+        self.assertFalse(self.done.exists())
+        self.gate.touch()
+        self.wait_for(self.done.exists, "orca to finish")
+        self.wait_for(lambda: not wf._launch_busy(self.owner), "the lock to free once orca ended")
 
 
 if __name__ == "__main__":

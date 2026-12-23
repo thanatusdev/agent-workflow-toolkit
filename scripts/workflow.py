@@ -1696,7 +1696,7 @@ REVIEW_NOTE = ("\n<base> is the Base recorded in TASK.md or the latest handoff; 
 # so a small holder sits between aw and orca: it inherits the lock, starts orca with every other
 # descriptor closed (orca, and a daemon it leaves, hold nothing), waits, and exits with orca's
 # status (a signal death is re-raised as the same signal). It reports on a pipe whether orca
-# could be started. Ctrl-C reaches orca through the terminal; SIGTERM and SIGHUP are forwarded.
+# could be started; if nobody reads the pipe any more (aw died first) it still waits for orca. Ctrl-C reaches orca through the terminal; SIGTERM and SIGHUP are forwarded.
 _HOLDER = r"""
 import os, signal, subprocess, sys
 st, cmd, got, proc = int(sys.argv[1]), sys.argv[2:], [], None
@@ -1712,13 +1712,18 @@ for n in (signal.SIGTERM, signal.SIGHUP):
     signal.signal(n, forward)
 if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:  # ignored at start (a background job): stays so
     signal.signal(signal.SIGINT, lambda *_: None)
+def say(text):  # best effort: aw may be gone, and what orca does is no business of the pipe
+    try:
+        os.write(st, text)
+        os.close(st)
+    except OSError:
+        pass
 try:
     proc = subprocess.Popen(cmd)
 except BaseException as exc:
-    os.write(st, b"E" + str(exc).encode("utf-8", "replace"))
+    say(b"E" + str(exc).encode("utf-8", "replace"))
     sys.exit(255)
-os.write(st, b"O")
-os.close(st)
+say(b"O")
 for n in got:
     forward(n)
 rc = proc.wait()
