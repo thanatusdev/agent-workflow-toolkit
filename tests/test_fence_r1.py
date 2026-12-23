@@ -637,5 +637,64 @@ class HandoffUseTimeTests(tf.FenceBase):
         self.assertIn("took over from", out)
 
 
+class GitHubHandoffOriginTests(tf.FenceBase):
+    """Finding 12: a GitHub handoff is tied to this repository's origin at release and again at
+    switch (no network), the host is anchored, and the prompt says it is attested, not read."""
+
+    URL = "https://github.com/o/r/issues/42#issuecomment-123"
+
+    def setUp(self):
+        super().setUp()
+        tw.git(self.root, "remote", "add", "origin", "https://github.com/o/r.git")
+        self.ok("start", "42", "codex")
+        self.before = self.launches()
+
+    def release(self):
+        return self.cli("release", "42", "--worktree", f"path:{self.root}", "--handoff", self.URL,
+                        "--apply")
+
+    def switch(self):
+        return self.cli("switch", "42", "claude", "--worktree", f"path:{self.root}")
+
+    def test_a_changed_origin_refuses_the_switch(self):
+        self.assertEqual(self.release()[0], wf.OK)
+        tw.git(self.root, "remote", "set-url", "origin", "https://github.com/different/repo.git")
+        code, out = self.switch()
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("this repository's GitHub remote", out)
+        self.assertEqual(self.launches(), self.before)
+
+    def test_a_removed_origin_refuses_the_switch(self):
+        self.assertEqual(self.release()[0], wf.OK)
+        tw.git(self.root, "remote", "remove", "origin")
+        self.assertEqual(self.switch()[0], wf.REFUSED)
+        self.assertEqual(self.launches(), self.before)
+
+    def test_a_host_that_only_ends_in_github_com_does_not_qualify(self):
+        for url in ("https://notgithub.com/o/r.git", "git@notgithub.com:o/r.git",
+                    "https://example.com/github.com/o/r.git"):
+            tw.git(self.root, "remote", "set-url", "origin", url)
+            code, out = self.release()
+            self.assertEqual(code, wf.REFUSED, (url, out))
+
+    def test_the_usual_github_remote_forms_qualify(self):
+        for url in ("https://github.com/o/r.git", "https://github.com/o/r", "git@github.com:o/r.git",
+                    "ssh://git@github.com/o/r.git", "git@legacy.github.com:O/R.git",
+                    "https://user@github.com:443/o/r/"):
+            tw.git(self.root, "remote", "set-url", "origin", url)
+            code, out = self.release()
+            self.assertEqual(code, wf.OK, (url, out))
+
+    def test_the_prompt_says_the_handoff_was_attested_not_read(self):
+        self.assertEqual(self.release()[0], wf.OK)
+        code, out = self.switch()
+        self.assertEqual(code, wf.OK, out)
+        prompt = self.last_prompt()
+        self.assertIn(self.URL, prompt)
+        self.assertIn("did not read", prompt)
+        self.assertNotIn("Skip the state comparison", prompt)
+        self.assertNotIn("aw checked the handoff", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

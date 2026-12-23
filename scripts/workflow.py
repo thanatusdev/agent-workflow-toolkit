@@ -3677,7 +3677,43 @@ def _worktree_stamp(top: str, exclude: str | None = None) -> dict:
 GITHUB_COMMENT_RE = re.compile(
     r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/([1-9][0-9]{0,9})"
     r"#issuecomment-([0-9]{1,20})")
-GITHUB_ORIGIN_RE = re.compile(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", re.I)
+_ORIGIN_URL_RE = re.compile(
+    r"(?:[a-z][a-z0-9+.-]*://(?:[^/@]*@)?(?P<h1>[^/:@]+)(?::[0-9]*)?/|"
+    r"(?:[^/@:]+@)?(?P<h2>[^/:@]+):)(?P<path>[^:]+)", re.I)
+
+
+def _github_origin(top: str) -> tuple[str, str] | None:
+    """(owner, repository) of `origin` when its host is github.com (or a subdomain, an SSH alias
+    such as legacy.github.com) and its path is exactly owner/repo; else None. Local: reads the
+    configured URL, no network."""
+    url = _own_git_text(Path(top), "remote", "get-url", "origin")
+    m = _ORIGIN_URL_RE.fullmatch(url or "")
+    if not m:
+        return None
+    host = (m.group("h1") or m.group("h2")).lower()
+    if host != "github.com" and not host.endswith(".github.com"):
+        return None
+    path = m.group("path").strip("/")
+    path = path[:-4] if path.endswith(".git") else path
+    parts = path.split("/")
+    if len(parts) != 2 or not all(parts) or any(c.isspace() for c in path):
+        return None
+    return parts[0], parts[1]
+
+
+def _github_handoff_refusal(task: str) -> Refused:
+    return Refused("--handoff must be a HANDOFF.md path inside the worktree, or "
+                   f"https://github.com/<owner>/<repo>/issues/{issue_number(task) or '<n>'}"
+                   "#issuecomment-<n> for this repository's GitHub remote.")
+
+
+def _check_github_handoff(ref: str, top: str, task: str) -> None:
+    """The comment URL names this task's issue in the repository `origin` points at."""
+    m = GITHUB_COMMENT_RE.fullmatch(ref)
+    origin = _github_origin(top) if m else None
+    if not m or not origin or issue_number(task) != m.group(3) or \
+            [origin[0].lower(), origin[1].lower()] != [m.group(1).lower(), m.group(2).lower()]:
+        raise _github_handoff_refusal(task)
 
 
 def _ts(t) -> str:
@@ -3702,9 +3738,7 @@ def _handoff_default(task: str) -> str | None:
 def _local_handoff(path_arg: str, top: str, task: str) -> tuple[str, str, bytes]:
     """(path relative to the real top, absolute path, bytes) of a local handoff, which must be a
     regular non-symlink file inside the worktree of at most 64 KiB."""
-    bad = Refused("--handoff must be a HANDOFF.md path inside the worktree, or "
-                  f"https://github.com/<owner>/<repo>/issues/{issue_number(task) or '<n>'}"
-                  "#issuecomment-<n> for this repository's GitHub remote.")
+    bad = _github_handoff_refusal(task)
     realtop = os.path.realpath(top)
     cand = os.path.abspath(path_arg)
     real = os.path.realpath(cand)
@@ -3770,13 +3804,7 @@ def _handoff_ref(arg: str | None, top: str, task: str, stamp_fn) -> tuple[dict |
     local handoff. A local handoff must name the state; a GitHub one is attested only."""
     arg = arg or None
     if arg and GITHUB_COMMENT_RE.fullmatch(arg):
-        owner, repo, n, _ = GITHUB_COMMENT_RE.fullmatch(arg).groups()
-        origin = GITHUB_ORIGIN_RE.search(github_remote(Path(top)) or "")
-        if issue_number(task) != n or not origin or \
-                f"{origin.group(1)}/{origin.group(2)}".lower() != f"{owner}/{repo}".lower():
-            raise Refused("--handoff must be a HANDOFF.md path inside the worktree, or "
-                          f"https://github.com/<owner>/<repo>/issues/{issue_number(task) or '<n>'}"
-                          "#issuecomment-<n> for this repository's GitHub remote.")
+        _check_github_handoff(arg, top, task)
         return ({"kind": "github", "ref": arg, "sha256": None, "checked": False,
                  "at": int(time.time())}, stamp_fn(None))
     if arg is None:
@@ -3786,9 +3814,7 @@ def _handoff_ref(arg: str | None, top: str, task: str, stamp_fn) -> tuple[dict |
         else:
             return None, stamp_fn(None)
     elif re.match(r"[a-z][a-z0-9+.-]*://", arg):
-        raise Refused("--handoff must be a HANDOFF.md path inside the worktree, or "
-                      f"https://github.com/<owner>/<repo>/issues/{issue_number(task) or '<n>'}"
-                      "#issuecomment-<n> for this repository's GitHub remote.")
+        raise _github_handoff_refusal(task)
     rel, real, data = _local_handoff(arg, top, task)
     stamp = stamp_fn(rel)
     text = data.decode("utf-8")
@@ -4090,11 +4116,16 @@ class _Fence:
         self.verified = True
         print(f"ownership: {_lease_line(cur) if cur else 'no record'} -> new lease")
         print(f"handoff: {_handoff_label(handoff)} ({label})")
-        self.note = ("\naw checked the handoff " + handoff["ref"] + ": it matches branch "
-                     f"{self.branch or 'detached'} at HEAD {self.base[:9]} "
-                     f"({self._state}). Skip the state comparison in Taking over step 2, "
-                     "continue from its Pending actions, and don't redo work or checks it "
-                     "reports as done.")
+        where = (f"branch {self.branch or 'detached'} at HEAD {self.base[:9]} ({self._state})")
+        if handoff["kind"] == "github":
+            self.note = (f"\naw did not read the handoff {handoff['ref']}: the releasing agent "
+                         "attested it. aw checked only that the worktree is as it was released "
+                         f"({where}). Read the handoff, compare it with the worktree in Taking "
+                         "over step 2, then continue from its Pending actions.")
+        else:
+            self.note = ("\naw checked the handoff " + handoff["ref"] + f": it matches {where}. "
+                         "Skip the state comparison in Taking over step 2, continue from its "
+                         "Pending actions, and don't redo work or checks it reports as done.")
 
     def _verify(self, doc):
         top, key, task = self.top, self.key, self.task
@@ -4133,6 +4164,7 @@ class _Fence:
                                   f"since task {_visible(task)} was released; release again.")
                 label = "verified"
             else:
+                _check_github_handoff(handoff["ref"], top, task)
                 label = "attested, content not checked"
         self.branch = stamp["branch"]
         self.base = stamp["head"]
