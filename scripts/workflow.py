@@ -4334,6 +4334,19 @@ def cmd_release(args, env: dict, home: Path) -> int:
         if cur and cur["status"] == "active" and cur["launch"] == "pending" \
                 and _launch_busy(path):
             raise _busy_refusal(task, cur)
+        sel = getattr(args, "worktree", None)
+        if cur and not cur["key"] and sel and not sel.startswith("path:"):
+            raise Refused(
+                f"task {_visible(task)}'s lease names no worktree yet, so aw binds it only to a "
+                "worktree identified exactly: the current directory or path:<dir>. Orca resolves "
+                f"{_visible(sel)} by a lookup that may give a worktree created after the start. "
+                "Run "
+                + _sh('aw', 'release', task, '--worktree', 'path:<the worktree the start made>',
+                      '--handoff', args.handoff or '<URL or path>', '--apply')
+                + ", or the same command without --worktree inside that worktree. If the start "
+                "made no worktree, run "
+                + _sh('aw', 'release', task, '--unbound', '--worktree',
+                      'path:' + _main_checkout(repo), '--apply') + ". Nothing was recorded.")
         took = cur["took_over"] if cur else None  # fixed at acquire; survives every release
         want = args.handoff
         reuse = bool(not want and cur and cur["status"] == "active" and cur["handoff"]

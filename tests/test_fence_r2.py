@@ -210,6 +210,54 @@ class StartBindingTests(OwnerFiles):
         self.assertIn("task t1", out)
         self.assertEqual(self.launches(), 1)
 
+    def handoff_file(self, d, task="t1"):
+        p = Path(d) / "docs/agent/tasks" / task / "HANDOFF.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"branch: {wf.git(d, 'branch', '--show-current')}\n"
+                     f"HEAD: {wf.git(d, 'rev-parse', 'HEAD')[:9]}\n")
+        return str(p)
+
+    def test_a_provisional_lease_is_bound_only_by_path_never_a_looked_up_selector(self):
+        """#92: Orca may resolve name:/id: to a worktree made after the start."""
+        self.ok("start", "t1", "codex", "do", "it")
+        other = self.new_worktree("other")  # created after the start
+        self.env["SHOW_PATH"] = str(other)
+        h = self.handoff_file(other)
+        before = self.path("t1").read_bytes()
+        launches = self.launches()
+        for sel in ("name:t1", "id:abc", "current"):
+            for extra in ((), ("--apply",), ("--apply", "--json")):
+                with self.subTest(sel=sel, extra=extra):
+                    out = self.refused("release", "t1", "--worktree", sel, "--handoff", h,
+                                       *extra)
+                    self.assertIn("names no worktree yet", out)
+                    self.assertIn("--worktree path:", out)
+                    self.assertIn("--unbound", out)
+                    self.assertEqual(self.path("t1").read_bytes(), before)
+        self.assertEqual(self.launches(), launches)
+        self.assertIsNone(self.record("t1")["current"]["key"])
+
+    def test_the_selector_refusal_comes_before_a_bad_handoff(self):
+        self.ok("start", "t1", "codex", "do", "it")
+        self.env["SHOW_PATH"] = str(self.new_worktree("other"))
+        out = self.refused("release", "t1", "--worktree", "name:t1", "--handoff", "nope")
+        self.assertIn("names no worktree yet", out)
+
+    def test_a_bound_lease_still_accepts_a_name_selector(self):
+        d = self.started_new()  # bound to wts/t1
+        h = self.handoff_file(d)
+        self.ok("release", "t1", "--worktree", "name:t1", "--handoff", h, "--apply")
+        cur = self.record("t1")["current"]
+        self.assertEqual((cur["status"], cur["key"]), ("released", wf._checkout(d).key))
+
+    def test_unbound_release_still_takes_a_name_selector(self):
+        self.ok("start", "t1", "codex", "do", "it")
+        self.env["SHOW_PATH"] = str(self.root)
+        code, out = self.cli("release", "t1", "--unbound", "--worktree", "name:main")
+        self.assertNotIn("names no worktree yet", out)
+        self.assertEqual(code, wf.REFUSED)  # by its own rule: the start did make a worktree
+        self.assertIn("worktrees were created since", out)
+
     def test_the_exact_branch_does_not_bind_and_the_release_records_no_base(self):
         self.ok("start", "t1", "codex", "do", "it")
         self.assertIsNone(self.record("t1")["current"]["key"])
