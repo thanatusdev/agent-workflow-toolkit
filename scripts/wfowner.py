@@ -32,7 +32,6 @@ GITHUB_COMMENT_RE = re.compile(
     r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/([1-9][0-9]{0,9})"
     r"#issuecomment-([0-9]{1,20})")
 TS_MAX = 253402300799  # 9999-12-31: the last second a datetime can show
-HEX_TOKEN = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{7,64}(?![0-9A-Za-z])")
 
 
 class Invalid(ValueError):
@@ -241,70 +240,63 @@ def stamp_diff(a: dict, b: dict) -> str | None:
     return None
 
 
-def hex_tokens(text: str, limit: int = 64) -> list[str]:
-    """Distinct lowercase hex words of 7 to 64 digits (commit id candidates), in order."""
-    seen: list[str] = []
-    for m in HEX_TOKEN.finditer(text.lower()):
-        if m.group(0) not in seen:
-            seen.append(m.group(0))
-        if len(seen) >= limit:
-            break
-    return seen
+# The handoff grammar a local HANDOFF.md must follow (docs: README "Ownership and handoffs"):
+# exactly one `HEAD:` field whose value starts with the commit SHA, then ` dirty: <files>` when
+# the worktree has uncommitted changes; and exactly one `branch:` field (the template's
+# `Worktree / branch: <path> / <branch>`). The label may be bold, italic or in backticks and may
+# follow other text on its line (`Base: <sha>  HEAD: <sha>`). Nothing else in the text counts.
+def _field(name: str):
+    return re.compile(rf"(?i)(?<![\w-])[*_`]*{name}[*_`]*[ \t]*:[*_`]*[ \t]*(?P<v>[^\n]*)")
 
 
-NEGATORS = {"not", "no", "non", "never", "without", "nor", "or", "either", "if", "whether",
-            "isn't", "wasn't", "n't"}
+HEAD_FIELD = _field("HEAD")
+BRANCH_FIELD = _field("branch")
+SHA_START = re.compile(r"[`*_(\[]*(?P<sha>[0-9a-f]{7,64})(?![0-9A-Za-z])")
+DIRTY_WORD = re.compile(r"(?i)(?<![\w-])[*_`]*dirty[*_`]*[ \t]*:")
 
 
-def _declares(text: str, word: str) -> bool:
-    """`word` stated (lower-case text), not negated or offered as an option: 'not dirty',
-    'non-dirty', 'no dirty files' and '(or dirty)' do not declare it."""
-    for m in re.finditer(rf"(?<![\w-]){word}\b", text):
-        before = re.findall(r"[a-z']+", text[:m.start()])[-1:]
-        if not before or before[0] not in NEGATORS:
-            return True
-    return False
-
-
-def _fields(text: str, name: str) -> list[str]:
-    """The value (rest of the line) of every `name:` field, as the HANDOFF template writes
-    them: `Worktree / branch: <wt> / <branch>` and `Base: <sha>  HEAD: <sha, or dirty: files>`."""
-    return [m.group(1).strip() for m in re.finditer(rf"(?i)\b{name}\s*:[ \t]*(.*)", text)]
+def head_sha(text: str) -> str | None:
+    """The commit SHA the handoff's one HEAD field starts with, else None."""
+    fields = list(HEAD_FIELD.finditer(text))
+    m = SHA_START.match(fields[0]["v"]) if len(fields) == 1 else None
+    return m["sha"] if m else None
 
 
 def names_state(text: str, branch: str | None, heads: list[str], dirty: bool) -> list[str]:
-    """What the handoff text fails to name or contradicts: the commit (any of `heads`, full ids
-    the caller has accepted: HEAD, or an ancestor whose only later change is the handoff
-    itself), the branch (a whole name) and the word `dirty` for uncommitted changes. An explicit
-    `HEAD:` or `branch:` field decides; a field that contradicts the state fails even when
-    another token in the text would match. Empty when it matches."""
-    low = text.lower()
+    """What the handoff text fails to state, under the grammar above, for a worktree at `branch`
+    (None when detached) whose HEAD is `heads[0]`; `heads` also holds an ancestor commit the
+    caller has accepted (the only path changed since being the handoff itself). Empty when it
+    follows the grammar and matches."""
     problems = []
-    head_fields = _fields(text, "head")
-    explicit = []
-    for v in head_fields:
-        first = (v.split() or [""])[0].strip("`*,;:()[]\"'").lower()
-        if re.fullmatch(r"[0-9a-f]{7,64}", first):
-            explicit.append(first)
-    toks = explicit or hex_tokens(low)
-    if not (toks and (all if explicit else any)(any(h.startswith(t) for h in heads)
-                                                 for t in toks)):
-        problems.append(f"HEAD {heads[0][:9]}")
-    if branch:
-        named = [(v.split(" / ")[-1].split() or [""])[0].strip("`*,;()[]\"'")
-                 for v in _fields(text, "branch")]
-        if named:
-            ok = all(n == branch for n in named)
+    fields = list(HEAD_FIELD.finditer(text))
+    if not fields:
+        problems.append("no HEAD field")
+    elif len(fields) > 1:
+        problems.append(f"{len(fields)} HEAD fields")
+    else:
+        value = fields[0]["v"]
+        m = SHA_START.match(value)
+        if not m:
+            problems.append("the HEAD field does not start with a commit SHA")
         else:
-            ok = re.search(rf"(?<![\w./-]){re.escape(branch)}(?![\w/-])(?!\.\w)", text)
-        if not ok:
-            problems.append(f"branch {branch}")
-    said = " ".join(head_fields).lower()
-    if dirty:
-        if not _declares(low, "dirty"):
-            problems.append('the uncommitted changes (say "dirty")')
-        elif _declares(said, "clean"):
-            problems.append('the uncommitted changes (its HEAD field says "clean")')
-    elif _declares(said, "dirty"):
-        problems.append('a clean worktree (its HEAD field says "dirty")')
+            if not any(h.startswith(m["sha"]) for h in heads):
+                problems.append(f"HEAD field names {m['sha']}, not HEAD {heads[0][:7]}")
+            declared = DIRTY_WORD.search(value, m.end()) is not None
+            if dirty and not declared:
+                problems.append('says clean but the worktree has uncommitted changes (add '
+                                '"dirty: <files>")')
+            elif declared and not dirty:
+                problems.append("says dirty: but the worktree is clean")
+    if branch:
+        named = list(BRANCH_FIELD.finditer(text))
+        if not named:
+            problems.append("no branch field")
+        elif len(named) > 1:
+            problems.append(f"{len(named)} branch fields")
+        else:
+            toks = named[0]["v"].split(" / ")[-1].split()
+            first = toks[0] if toks else ""
+            if branch not in (first, first.strip("`*_")):
+                problems.append(f"branch field names {first.strip('`*_') or 'nothing'}, "
+                                f"not {branch}")
     return problems

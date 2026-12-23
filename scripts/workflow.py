@@ -3835,28 +3835,24 @@ def _read_handoff_file(real: str, top: str) -> bytes | None:
         return None
 
 
-def _accepted_heads(top: str, text: str, head: str, rel: str | None) -> list[str]:
-    """HEAD, plus the commits the handoff names that are ancestors of HEAD when the only path
-    changed since is the handoff file itself (a handoff cannot name the commit holding it). Rename
-    detection is off: a rename into the handoff also deletes its source, which must show."""
+def _accepted_heads(top: str, sha: str | None, head: str, rel: str | None) -> list[str]:
+    """HEAD, plus the commit `sha` (the one the handoff's HEAD field names) when it is an
+    ancestor of HEAD and the only path changed since is the handoff file itself (a handoff
+    cannot name the commit holding it). Rename detection is off: a rename into the handoff also
+    deletes its source, which must show. A changed submodule commit shows too, whatever the
+    config says."""
     heads = [head]
-    if not rel:
+    if not rel or not sha or head.startswith(sha):
         return heads
-    tried = 0
-    for tok in wfowner.hex_tokens(text):
-        if head.startswith(tok) or tried >= 8:
-            continue
-        full = _own_git_text(Path(top), "rev-parse", "--verify", "-q", f"{tok}^{{commit}}")
-        if not full or not re.fullmatch(HEAD_PATTERN, full) or full in heads:
-            continue
-        tried += 1
-        anc = _own_git(Path(top), "merge-base", "--is-ancestor", full, head)
-        # a changed gitlink is a path too: config must not hide it (diff.ignoreSubmodules, .gitmodules)
-        diff = _own_git(Path(top), "diff", "--no-renames", "--name-only", "-z",
-                        "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", full, head)
-        if anc is not None and anc.returncode == 0 and diff is not None and diff.returncode == 0 \
-                and diff.stdout.decode("utf-8", "replace").split("\0")[:-1] == [rel]:
-            heads.append(full)
+    full = _own_git_text(Path(top), "rev-parse", "--verify", "-q", f"{sha}^{{commit}}")
+    if not full or not re.fullmatch(HEAD_PATTERN, full):
+        return heads
+    anc = _own_git(Path(top), "merge-base", "--is-ancestor", full, head)
+    diff = _own_git(Path(top), "diff", "--no-renames", "--name-only", "-z",
+                    "--ignore-submodules=none", "--no-ext-diff", "--no-textconv", full, head)
+    if anc is not None and anc.returncode == 0 and diff is not None and diff.returncode == 0 \
+            and diff.stdout.decode("utf-8", "replace").split("\0")[:-1] == [rel]:
+        heads.append(full)
     return heads
 
 
@@ -3879,11 +3875,14 @@ def _handoff_ref(arg: str | None, top: str, task: str, stamp_fn) -> tuple[dict |
     rel, real, data = _local_handoff(arg, top, task)
     stamp = stamp_fn(rel)
     text = data.decode("utf-8")
-    problems = wfowner.names_state(text, stamp["branch"],
-                                   _accepted_heads(top, text, stamp["head"], rel), stamp["dirty"])
+    problems = wfowner.names_state(
+        text, stamp["branch"], _accepted_heads(top, wfowner.head_sha(text), stamp["head"], rel),
+        stamp["dirty"])
     if problems:
-        raise Refused(f"{_visible(arg)} does not name {'; nor '.join(problems)}; update the "
-                      "handoff, then rerun.")
+        raise Refused(f"{_visible(arg)} does not follow the handoff format: {'; '.join(problems)}. "
+                      'The HEAD line must read "HEAD: <sha of HEAD>" or "HEAD: <sha> dirty: '
+                      '<files>" (one HEAD field), and the branch line "Worktree / branch: <path> '
+                      '/ <branch>". Update the handoff, then rerun.')
     return ({"kind": "local", "ref": real, "sha256": hashlib.sha256(data).hexdigest(),
              "checked": True, "at": int(time.time())}, stamp)
 

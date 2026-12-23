@@ -18,7 +18,7 @@ The next agent reads the task record and its latest handoff, never the old chat.
    - `git branch --show-current` and `git rev-parse --short HEAD`
    - `git status --short`
    - `git diff --stat <Base>...HEAD` (Base from `TASK.md` or the previous handoff; else the merge-base)
-3. Other worktrees can't see uncommitted work. Commit on the task branch if this repo allows it; otherwise record HEAD as `dirty: <files not committed>`. Pushing is outward-facing: push only if the user agreed, and say in the handoff whether the branch is pushed.
+3. Other worktrees can't see uncommitted work. Commit on the task branch if this repo allows it; otherwise record HEAD as `<sha> dirty: <files not committed>`. Pushing is outward-facing: push only if the user agreed, and say in the handoff whether the branch is pushed.
 4. Write the handoff with the fields of `docs/agent/templates/HANDOFF.md` (the toolkit's template if the repo lacks it), in 10–20 lines. Checks get their real results. Link logs and code; don't paste them.
    - **GitHub**: post it with `gh issue comment <n> --body-file -`, the body starting `## Handoff`. Tick the acceptance criteria that now pass in the issue body. Don't edit or delete earlier handoffs.
    - **Local**: rewrite `HANDOFF.md`, replacing the previous report; git keeps the history.

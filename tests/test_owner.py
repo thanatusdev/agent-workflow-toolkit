@@ -243,7 +243,7 @@ class ReleaseTests(OwnerBase):
     def handoff(self, text=None, path=None):
         p = path or self.hf
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(text if text is not None else f"branch main\nHEAD: {self.head[:9]}\n")
+        p.write_text(text if text is not None else f"branch: main\nHEAD: {self.head[:9]}\n")
         return p
 
     def put(self, launch="started", handoff=None, status="active", worktree=True):
@@ -290,14 +290,14 @@ class ReleaseTests(OwnerBase):
             self.handoff(text)
             code, out = self.rel("--apply")
             self.assertEqual(code, wf.REFUSED, text)
-            self.assertIn("does not name", out)
+            self.assertIn("does not follow the handoff format", out)
         self.assertFalse(self.path.exists())
         (self.root / "dirty.txt").write_text("x")
         self.handoff()
         code, out = self.rel("--apply")
         self.assertEqual(code, wf.REFUSED)
         self.assertIn("dirty", out)
-        self.handoff(f"branch main HEAD {self.head[:9]} dirty: dirty.txt")
+        self.handoff(f"branch: main\nHEAD: {self.head[:9]} dirty: dirty.txt")
         self.assertEqual(self.rel("--apply")[0], wf.OK)
         self.assertTrue(wf._read_owner(self.path)["current"]["stamp"]["dirty"])
 

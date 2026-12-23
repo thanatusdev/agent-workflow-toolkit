@@ -208,7 +208,7 @@ class DuplicateWriterTests(FenceBase):
                "--allow-empty", "-m", "i")
         hf = nested / "docs/agent/tasks/t2/HANDOFF.md"
         hf.parent.mkdir(parents=True)
-        hf.write_text("branch main\nHEAD: " + wf.git(nested, "rev-parse", "HEAD")[:9] + "\n")
+        hf.write_text("branch: main\nHEAD: " + wf.git(nested, "rev-parse", "HEAD")[:9] + "\n")
         out = self.ok("switch", "t2", "claude", "--worktree", f"path:{nested}")
         self.assertIn("handoff:", out)
         self.assertEqual(self.launches(), 2)
@@ -344,8 +344,8 @@ class HandoffVerificationTests(FenceBase):
     def test_untracked_content_changing_under_the_same_name_is_caught(self):
         (self.root / "u.txt").write_text("one\n")
         self.put("t1")
-        self.write_handoff(text="branch main\nHEAD: " + wf.git(self.root, "rev-parse", "HEAD")[:9]
-                           + "\n dirty\n")
+        self.write_handoff(text="branch: main\nHEAD: " + wf.git(self.root, "rev-parse", "HEAD")[:9]
+                           + " dirty: u.txt\n")
         self.release()
         (self.root / "u.txt").write_text("two\n")
         out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}")
@@ -382,7 +382,7 @@ class HandoffVerificationTests(FenceBase):
         tw.git(self.root, "add", "-A")
         self.commit("code and handoff")
         out = self.refused("release", "t1", "--worktree", f"path:{self.root}", "--apply")
-        self.assertIn("does not name", out)
+        self.assertIn("does not follow the handoff format", out)
 
     def test_legacy_no_record_a_local_handoff_naming_the_state_passes(self):
         self.write_handoff("t9")
@@ -402,7 +402,7 @@ class HandoffVerificationTests(FenceBase):
     def test_legacy_handoff_that_misses_the_state_is_refused(self):
         self.write_handoff("t9", text="branch: main\nHEAD: 1234567\n")
         out = self.refused("switch", "t9", "claude", "--worktree", f"path:{self.root}")
-        self.assertIn("does not name", out)
+        self.assertIn("does not follow the handoff format", out)
 
     def test_legacy_issue_task_without_a_record_gives_r3(self):
         out = self.refused("switch", "42", "claude", "--worktree", f"path:{self.root}")

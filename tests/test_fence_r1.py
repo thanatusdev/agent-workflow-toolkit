@@ -237,7 +237,7 @@ class StampIntegrityTests(tf.FenceBase):
     def refused_switch(self):
         code, out = self.cli("switch", "t1", "claude", "--worktree", f"path:{self.root}")
         self.assertEqual(code, wf.REFUSED, out)
-        self.assertIn("does not name", out)
+        self.assertIn("does not follow the handoff format", out)
         self.assertEqual(self.launches(), 0)
 
     def test_a_gitlink_change_with_the_handoff_is_not_hidden_by_diff_ignore_submodules(self):
@@ -605,7 +605,9 @@ class IndexAndHiddenStateTests(tf.FenceBase):
     def release(self, task="t1"):
         h = self.root / "docs/agent/tasks" / task / "HANDOFF.md"
         h.parent.mkdir(parents=True, exist_ok=True)
-        h.write_text(f"branch main\nHEAD {wf.git(self.root, 'rev-parse', 'HEAD')[:9]}\ndirty\n")
+        dirty = wf._worktree_stamp(str(self.root), os.path.relpath(h, self.root))["dirty"]
+        h.write_text(f"branch: main\nHEAD: {wf.git(self.root, 'rev-parse', 'HEAD')[:9]}"
+                     f"{' dirty: f.txt' if dirty else ''}\n")
         self.ok("release", task, "--worktree", f"path:{self.root}", "--handoff", str(h),
                 "--apply")
 
@@ -659,8 +661,9 @@ class IndexAndHiddenStateTests(tf.FenceBase):
 
 
 class LegacyHandoffContentTests(tf.FenceBase):
-    """Finding 9: a legacy handoff (no release record) must state the worktree's state; a field
-    that contradicts it fails."""
+    """Finding 9, and review 2 finding 7: a legacy handoff (no release record) must follow the
+    handoff grammar and state the worktree's state; the same line the template and the skill
+    teach passes, and a HEAD field that does not name the commit fails whatever else is said."""
 
     def setUp(self):
         super().setUp()
@@ -673,18 +676,54 @@ class LegacyHandoffContentTests(tf.FenceBase):
         self.h.write_text(text)
         return self.cli("switch", "t1", "claude", "--worktree", f"path:{self.root}")
 
-    def test_contradicting_fields_are_refused(self):
-        code, out = self.switch(f"Branch: mainline\nBase: {self.head[:9]}\nHEAD: 0000000\n"
-                                "Clean, not dirty\n")
-        self.assertEqual(code, wf.REFUSED, out)
-        self.assertIn("does not name", out)
+    def refused_for(self, text, *words):
+        code, out = self.switch(text)
+        self.assertEqual(code, wf.REFUSED, (text, out))
+        self.assertIn("does not follow the handoff format", out)
+        for w in words:
+            self.assertIn(w, out)
         self.assertEqual(self.launches(), 0)
+
+    def test_contradicting_fields_are_refused(self):
+        self.refused_for(f"Branch: mainline\nBase: {self.head[:9]}\nHEAD: 0000000\n"
+                         "Clean, not dirty\n")
+
+    def test_a_head_field_that_is_not_a_commit_is_refused_whatever_the_text_says(self):
+        for head_line in ("**HEAD:** 0000000", "HEAD: unknown", "HEAD: dirty: wip.txt",
+                          f"HEAD: 0000000 {self.head[:9]}"):
+            for tail in ("Dirty: false", "Dirty: no", f"{self.head[:9]} dirty: wip.txt"):
+                with self.subTest(head_line=head_line, tail=tail):
+                    self.refused_for(f"Branch: main\nBase: {self.head[:9]}\n{head_line}\n{tail}\n")
+
+    def test_a_dirty_worktree_needs_dirty_colon_in_the_head_field(self):
+        for text in (f"branch: main\nHEAD: {self.head[:9]}\nDirty: yes\n",
+                     f"branch: main\nHEAD: {self.head[:9]} dirty\n",
+                     f"branch: main\nHEAD: {self.head[:9]}\ndirty: wip.txt\n"):
+            with self.subTest(text=text):
+                self.refused_for(text, "says clean but the worktree has uncommitted changes")
 
     def test_a_handoff_that_names_the_state_is_accepted(self):
         code, out = self.switch(f"Worktree / branch: wt / main\nBase: {self.head[:9]}  HEAD: "
                                 f"{self.head[:9]} dirty: wip.txt\n")
         self.assertEqual(code, wf.OK, out)
         self.assertEqual(self.launches(), 1)
+
+    def test_the_templates_head_line_passes_clean_and_dirty_with_base_behind_head(self):
+        template = (Path(wf.__file__).resolve().parent.parent / "templates/HANDOFF.md").read_text()
+        self.commit("later")  # Base is now behind HEAD
+        head = wf.git(self.root, "rev-parse", "HEAD")
+        base = wf.git(self.root, "rev-parse", "HEAD~1")
+        for dirty in (True, False):
+            with self.subTest(dirty=dirty):
+                if not dirty:
+                    (self.root / "wip.txt").unlink(missing_ok=True)
+                head_value = f"{head[:9]} dirty: wip.txt" if dirty else head[:9]
+                text = template.replace("{{BASE}}", base[:9]).replace("{{BRANCH}}", "main")
+                text = text.replace("TODO(agent-workflow) / main", "wt / main").replace(
+                    'TODO(agent-workflow): commit SHA, then " dirty: <files not committed>" if '
+                    "any", head_value)
+                self.assertEqual(self.switch(text)[0], wf.OK)
+                shutil.rmtree(self.tmp / "state", ignore_errors=True)
 
     def test_the_recheck_ignores_the_handoff_timestamp(self):
         ticks = iter(range(1_700_000_000, 1_700_000_100))  # every call to the clock moves on
@@ -714,7 +753,7 @@ class RenamedHandoffTests(tf.FenceBase):
         self.assertTrue(renamed.startswith("R"), renamed)  # the setup is a detected rename
         code, out = self.cli("switch", "t1", "claude", "--worktree", f"path:{self.root}")
         self.assertEqual(code, wf.REFUSED, out)
-        self.assertIn("does not name", out)
+        self.assertIn("does not follow the handoff format", out)
         self.assertEqual(self.launches(), 0)
 
     def test_a_handoff_added_alone_after_the_named_commit_is_accepted(self):

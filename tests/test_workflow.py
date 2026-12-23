@@ -84,7 +84,7 @@ class Base(unittest.TestCase):
         self._handoffs = getattr(self, "_handoffs", 0) + 1  # each handoff is a new one (R13)
         dirty = wf._worktree_stamp(top, os.path.relpath(path, os.path.realpath(top)))["dirty"]
         path.write_text(text or f"Worktree / branch: {branch}\n"
-                                f"HEAD: {head[:9]}{' dirty' if dirty else ''}\n"
+                                f"HEAD: {head[:9]}{' dirty: files' if dirty else ''}\n"
                                 f"Handoff number {self._handoffs}\n")
         code, out = self.cli("release", task, "--worktree", f"path:{self.work()}",
                              "--handoff", str(path), "--apply")
