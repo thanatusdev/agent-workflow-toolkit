@@ -30,6 +30,31 @@ FAKE_ORCA = ('#!/bin/sh\n' + tw.SHOW_OK + '\n'
              'exit "${ORCA_EXIT:-0}"\n')
 
 
+# the fake orca of the tests that need a start to really create a worktree: `worktree create` adds a real git worktree under
+# $WTS (and may run $NESTED, another aw command, before it returns); `worktree show` answers
+# with $WTS/<name> (or fails, or names $SHOW_PATH); every launch is logged
+BINDING_ORCA = """#!/bin/sh
+case "$2" in
+  create)
+    while [ $# -gt 0 ]; do
+      [ "$1" = --name ] && name=$2
+      [ "$1" = --branch ] && br=$2
+      shift
+    done
+    d="$WTS/$name"
+    "$GIT" -C "$ROOT" worktree add -q -b "$br" "$d" || exit 1
+    echo "==LAUNCH==" >> "$ORCA_LOG"
+    [ -n "$NESTED" ] && /bin/sh "$NESTED" "$d" >> "$NEST_OUT" 2>&1
+    exit "${CREATE_EXIT:-0}" ;;
+  show)
+    [ -n "$SHOW_FAIL" ] && exit 1
+    if [ -n "$SHOW_PATH" ]; then p="$SHOW_PATH"; else p="$WTS/${4#*:}"; fi
+    printf '{"result": {"worktree": {"path": "%s"}}}' "$p"; exit 0 ;;
+  *) echo "==LAUNCH==" >> "$ORCA_LOG"; exit 0 ;;
+esac
+"""
+
+
 class FenceBase(tw.Base):
     def setUp(self):
         super().setUp()
@@ -49,6 +74,35 @@ class FenceBase(tw.Base):
     def commit(self, msg="c"):
         tw.git(self.root, "-c", "user.email=t@example.invalid", "-c", "user.name=t",
                "commit", "-q", "--allow-empty", "-m", msg)
+
+    def real_orca(self):
+        """A fake orca whose `worktree create` makes a real linked worktree under self.wts."""
+        self.wts = self.tmp / "wts"
+        self.wts.mkdir(exist_ok=True)
+        orca = self.bin / "orca"
+        orca.write_text(BINDING_ORCA)
+        orca.chmod(0o755)
+        self.env.update(PATH=f"{self.bin}:{os.environ['PATH']}", WTS=str(self.wts),
+                        ROOT=str(self.root), GIT=shutil.which("git"))
+
+    def new_worktree(self, name):
+        d = self.wts / name
+        tw.git(self.root, "worktree", "add", "-q", "-b", f"br-{name}", str(d))
+        return d
+
+    def started_new(self, task="t1", agent="codex"):
+        """aw start with a fake orca that really creates the worktree; returns its path."""
+        self.real_orca()
+        self.ok("start", task, agent, "do", "it")
+        return self.wts / task
+
+    def handed_off_in(self, d, task):
+        d = Path(d)
+        p = d / "docs/agent/tasks" / task / "HANDOFF.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        branch = wf.git(d, "branch", "--show-current")
+        p.write_text(f"branch: {branch}\nHEAD: {wf.git(d, 'rev-parse', 'HEAD')[:9]}\n")
+        self.ok("release", task, "--worktree", f"path:{d}", "--handoff", str(p), "--apply")
 
     def launches(self):
         return self.log.read_text().count("==LAUNCH==") if self.log.exists() else 0
@@ -108,12 +162,12 @@ class DuplicateWriterTests(FenceBase):
 
     def test_a_second_task_cannot_take_a_worktree_a_start_just_launched_into(self):
         # amendment A: start made the worktree inside orca; its lease must name it at once
-        self.started("t1")
+        wt = self.started_new("t1")
         cur = self.record("t1")["current"]
-        top, key = wf._worktree_identity(self.root)
+        top, key = wf._worktree_identity(wt)
         self.assertEqual((cur["worktree"], cur["key"], cur["launch"]), (top, key, "started"))
-        self.handed_off("t2")
-        out = self.refused("switch", "t2", "claude", "--worktree", f"path:{self.root}")
+        self.handed_off_in(wt, "t2")
+        out = self.refused("switch", "t2", "claude", "--worktree", f"path:{wt}")
         self.assertIn("worktree", out)
         self.assertIn("held by task t1", out)
         self.assertIn("one writer per worktree", out)
@@ -123,19 +177,19 @@ class DuplicateWriterTests(FenceBase):
         orca = self.bin / "orca"  # `worktree show` finds nothing
         orca.write_text(FAKE_ORCA.replace(tw.SHOW_OK, '[ "$2" = show ] && exit 1'))
         out = self.ok("start", "t1", "codex", "x")
-        self.assertIn("could not be resolved", out)
+        self.assertIn("was not bound to the lease", out)
         cur = self.record("t1")["current"]
         self.assertEqual((cur["status"], cur["launch"], cur["worktree"], cur["key"]),
                          ("active", "started", None, None))
         self.refused("start", "t1", "codex", "x")  # still fenced by task
 
     def test_the_same_worktree_through_alias_and_subdirectory_is_refused(self):
-        self.started("t1")
-        (self.root / "sub").mkdir()
+        wt = self.started_new("t1")
+        (wt / "sub").mkdir()
         alias = self.tmp / "alias"
-        alias.symlink_to(self.root)
-        for sel in (f"path:{alias}", f"path:{self.root / 'sub'}", f"path:{alias / 'sub'}"):
-            self.handed_off("t2")
+        alias.symlink_to(wt)
+        for sel in (f"path:{alias}", f"path:{wt / 'sub'}", f"path:{alias / 'sub'}"):
+            self.handed_off_in(wt, "t2")
             out = self.refused("switch", "t2", "claude", "--worktree", sel)
             self.assertIn("held by task t1", out, sel)
         self.assertEqual(self.launches(), 1)
@@ -729,10 +783,9 @@ class ForceTests(FenceBase):
         self.assertFalse(self.record()["current"]["forced"])
 
     def test_a_force_does_not_override_another_tasks_worktree(self):
-        self.started("t1")
+        wt = self.started_new("t1")
         self.person("t2")
-        out = self.refused("switch", "t2", "claude", "--worktree", f"path:{self.root}",
-                           "--force")
+        out = self.refused("switch", "t2", "claude", "--worktree", f"path:{wt}", "--force")
         self.assertIn("held by task t1", out)
 
 

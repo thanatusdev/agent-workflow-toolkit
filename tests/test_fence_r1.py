@@ -2,7 +2,12 @@
 HOME and a fake orca only."""
 from __future__ import annotations
 
+import contextlib
+import io
 import os
+import re
+import shlex
+import shutil
 import subprocess
 import sys
 import unittest
@@ -116,6 +121,114 @@ class GitProgramTests(tf.FenceBase):
                         f"{wf.git(self.root, 'rev-parse', 'HEAD')[:9]} dirty\n")
         self.ok("switch", "t1", "claude", "--worktree", f"path:{self.root}")
         self.assertFalse(self.marker.exists())
+
+
+class StartBindingTests(tf.FenceBase):
+    """Finding 2: until a start lease is bound to the worktree it created, a switch of another
+    task into a worktree that did not exist at its start is refused."""
+
+    def setUp(self):
+        super().setUp()
+        self.real_orca()
+        self.nest_out = self.tmp / "nested.out"
+        self.env["NEST_OUT"] = str(self.nest_out)
+        self.nested = self.tmp / "nested.sh"
+
+    def nested_switch(self, task="t2"):
+        """A script run inside `worktree create`, after the worktree exists: task t2 is handed
+        off in it and then switched into it, as a second agent would, in the same instant."""
+        self.nested.write_text(f"""d=$1
+/bin/mkdir -p "$d/docs/agent/tasks/{task}"
+b=$("$GIT" -C "$d" branch --show-current)
+h=$("$GIT" -C "$d" rev-parse HEAD | /usr/bin/cut -c1-9)
+printf 'branch: %s\nHEAD: %s\n' "$b" "$h" > "$d/docs/agent/tasks/{task}/HANDOFF.md"
+{shlex.quote(sys.executable)} {shlex.quote(str(tf.SCRIPT))} release {task} --home {shlex.quote(str(self.home))} --worktree "path:$d" --handoff "$d/docs/agent/tasks/{task}/HANDOFF.md" --apply
+{shlex.quote(sys.executable)} {shlex.quote(str(tf.SCRIPT))} switch {task} claude --home {shlex.quote(str(self.home))} --worktree "path:$d"
+echo "switch exit $?"
+""")
+        self.env["NESTED"] = str(self.nested)
+
+    def test_a_switch_between_create_and_bind_is_refused(self):
+        self.nested_switch("t2")
+        self.ok("start", "t1", "codex", "do", "it")
+        nested = self.nest_out.read_text()
+        self.assertIn("switch exit 2", nested)
+        self.assertIn("may be the one task t1 is creating", nested)
+        self.assertEqual(self.launches(), 1, nested)  # the start; the switch never launched
+        self.assertEqual(self.record("t1")["current"]["key"],
+                         wf._worktree_identity(self.wts / "t1")[1])
+
+    def test_an_unresolved_start_keeps_blocking_new_worktrees_with_a_working_recovery(self):
+        self.env["SHOW_FAIL"] = "1"
+        self.ok("start", "t1", "codex", "do", "it")
+        self.assertIsNone(self.record("t1")["current"]["key"])
+        new = self.wts / "t1"
+        self.assertTrue(new.is_dir())  # create did succeed
+        self.handed_off_in(new, "t2")
+        out = self.refused("switch", "t2", "claude", "--worktree", f"path:{new}")
+        self.assertIn("may be the one task t1 is creating", out)
+        self.assertEqual(self.launches(), 1)
+        # the printed recovery works
+        cmd = re.search(r"(aw release t1 --worktree \S+ --apply)", out).group(1)
+        self.ok(*shlex.split(cmd)[1:])
+        self.ok("switch", "t2", "claude", "--worktree", f"path:{new}")
+        self.assertEqual(self.launches(), 2)
+
+    def test_a_nonzero_create_still_tries_to_bind(self):
+        self.env["CREATE_EXIT"] = "3"
+        code, out = self.cli("start", "t1", "codex", "do", "it")
+        self.assertEqual(code, wf.REFUSED, out)
+        cur = self.record("t1")["current"]
+        self.assertEqual(cur["key"], wf._worktree_identity(self.wts / "t1")[1])
+
+    def test_worktrees_that_existed_stay_usable_and_other_starts_proceed(self):
+        old = self.new_worktree("old")
+        self.env["SHOW_FAIL"] = "1"
+        self.ok("start", "t1", "codex", "do", "it")
+        self.assertIsNone(self.record("t1")["current"]["key"])
+        self.handed_off_in(old, "t2")
+        self.ok("switch", "t2", "claude", "--worktree", f"path:{old}")  # existed at t1's start
+        self.ok("start", "t3", "codex", "other")  # a parallel start is not fenced by t1
+        self.assertEqual(self.launches(), 3)
+
+    def test_binding_refuses_a_checkout_that_existed_before_the_start(self):
+        old = self.new_worktree("t1")  # `worktree show name:t1` will name an existing checkout
+        (self.bin / "orca").write_text(tf.BINDING_ORCA.replace(
+            '"$GIT" -C "$ROOT" worktree add -q -b "$br" "$d" || exit 1', 'true'))
+        out = self.ok("start", "t1", "codex", "do", "it")
+        cur = self.record("t1")["current"]
+        self.assertIsNone(cur["key"])
+        self.assertIn("existed before", out)
+        self.assertIn("aw release t1 --worktree", out)
+
+    def test_binding_checks_cross_task_conflicts(self):
+        # t2 ends up active on the new worktree (as a forced lease would); t1's bind must not
+        # take it silently
+        fence = wf._Fence(self.env, self.home, "t1", wf._task_scope("t1", self.root), self.root,
+                          "start", "implementer", "codex", None, None, "name:t1", "br")
+        fence.check(None, False)
+        reserve = fence.wrap(None)
+        reserve()
+        d = self.new_worktree("t1")
+        other = wfowner.lease("1123456789abcdef", "start", "implementer", "claude", None, None,
+                              "name:t2", *wf._worktree_identity(d), "br-t1", "a" * 40, 1)
+        wf._write_owner(self.path("t2"), wfowner.acquire(
+            None, other, "t2", wf._task_scope("t2", self.root), str(self.root)))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            fence.after(0)
+        self.assertIsNone(self.record("t1")["current"]["key"])
+        self.assertIn("held by task t2", out.getvalue())
+
+    def test_past_the_bound_every_new_worktree_is_refused(self):
+        a, b = self.new_worktree("a"), self.new_worktree("b")
+        with mock.patch.object(wf, "EXISTING_MAX", 2):  # three worktrees exist: over the bound
+            self.env["SHOW_FAIL"] = "1"
+            self.ok("start", "t1", "codex", "do", "it")
+        self.assertIsNone(self.record("t1")["current"]["existing"])
+        self.handed_off_in(a, "t2")
+        out = self.refused("switch", "t2", "claude", "--worktree", f"path:{a}")
+        self.assertIn("task t1", out)
 
 
 if __name__ == "__main__":

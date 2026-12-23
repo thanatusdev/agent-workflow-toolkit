@@ -12,6 +12,7 @@ import re
 
 VERSION = 1
 HISTORY_MAX = 20
+EXISTING_MAX = 64
 STATUSES = ("active", "released")
 LAUNCHES = ("pending", "started", "unknown")
 VIAS = ("start", "switch", "release")
@@ -21,9 +22,10 @@ STALE_SECONDS = 24 * 3600
 TOP_KEYS = {"version", "scope", "task", "repo", "retries", "current", "history"}
 LEASE_KEYS = {"lease", "status", "launch", "via", "role", "agent", "model", "effort", "selector",
               "worktree", "key", "branch", "base", "acquired_at", "released_at", "stamp",
-              "handoff", "forced", "session"}
+              "handoff", "forced", "session", "existing"}
 STAMP_KEYS = {"branch", "head", "dirty", "fingerprint"}
 HANDOFF_KEYS = {"kind", "ref", "sha256", "checked", "at"}
+KEY_RE = re.compile(r"[0-9]{1,30}:[0-9]{1,30}")
 HEAD_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 HEX_TOKEN = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{7,64}(?![0-9A-Za-z])")
 
@@ -72,9 +74,13 @@ def _check_lease(c, ended: bool) -> None:
         _text(c[k], k, 255, null=k != "role", printable=True)
     _text(c["selector"], "selector", 1024, printable=True)
     _text(c["worktree"], "worktree", null=True)
-    if c["key"] is not None and not (isinstance(c["key"], str)
-                                     and re.fullmatch(r"[0-9]{1,30}:[0-9]{1,30}", c["key"])):
+    if c["key"] is not None and not (isinstance(c["key"], str) and KEY_RE.fullmatch(c["key"])):
         _fail("worktree key is not valid")
+    ex = c["existing"]
+    if ex is not None and (c["via"] != "start" or not isinstance(ex, list)
+                           or len(ex) > EXISTING_MAX or len(set(ex)) != len(ex)
+                           or not all(isinstance(k, str) and KEY_RE.fullmatch(k) for k in ex)):
+        _fail("existing worktrees are not valid")
     _text(c["branch"], "branch", 255, null=True, printable=True)
     if c["base"] is not None and not (isinstance(c["base"], str) and HEAD_RE.fullmatch(c["base"])):
         _fail("base is not a commit id")
@@ -129,12 +135,15 @@ def check(doc) -> dict:
 
 def lease(lease_id: str, via: str, role: str, agent: str, model: str | None,
           effort: str | None, selector: str, worktree: str | None, key: str | None,
-          branch: str | None, base: str | None, now: int, handoff: dict | None = None) -> dict:
+          branch: str | None, base: str | None, now: int, handoff: dict | None = None,
+          existing: list | None = None) -> dict:
+    """`existing`: for a `start` lease, the worktrees (keys) that existed when it began, so a
+    worktree that did not can be recognised as the one it is creating; None: not recorded."""
     return {"lease": lease_id, "status": "active", "launch": "pending", "via": via,
             "role": role, "agent": agent, "model": model, "effort": effort,
             "selector": selector, "worktree": worktree, "key": key, "branch": branch,
             "base": base, "acquired_at": int(now), "released_at": None, "stamp": None,
-            "handoff": handoff, "forced": False, "session": None}
+            "handoff": handoff, "forced": False, "session": None, "existing": existing}
 
 
 def _push(doc: dict, ended: str) -> list:
@@ -181,7 +190,7 @@ def mark(doc: dict, lease_id: str, launch: str) -> dict:
 def bind(doc: dict, lease_id: str, worktree: str, key: str, branch: str | None) -> dict:
     """Record which worktree a `start` lease launched into, once it is known."""
     cur = _own(doc, lease_id)
-    return dict(doc, current=dict(cur, worktree=worktree, key=key,
+    return dict(doc, current=dict(cur, worktree=worktree, key=key, existing=None,
                                   branch=cur["branch"] or branch))
 
 

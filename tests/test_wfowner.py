@@ -36,6 +36,25 @@ class OwnerTests(unittest.TestCase):
         self.assertIs(wfowner.check(d), d)
         self.assertEqual((d["current"]["status"], d["retries"]), ("active", 0))
 
+    def test_existing_worktrees_are_a_bounded_list_on_start_leases_only(self):
+        d = self.doc()
+        for ok in (None, [], ["1:2", "3:4"]):
+            d["current"]["existing"] = ok
+            wfowner.check(d)
+        for bad in ("1:2", ["x"], ["1:2", "1:2"], [f"{i}:1" for i in range(wfowner.EXISTING_MAX + 1)]):
+            d["current"]["existing"] = bad
+            with self.assertRaises(wfowner.Invalid, msg=bad):
+                wfowner.check(d)
+        d["current"].update(existing=["1:2"], via="switch")
+        with self.assertRaises(wfowner.Invalid):
+            wfowner.check(d)
+
+    def test_binding_clears_the_existing_list(self):
+        d = wfowner.acquire(None, new(existing=["1:2"]), "59", "issue-59@abcd1234", "/repo")
+        wfowner.check(d)
+        d = wfowner.bind(d, "0123456789abcdef", "/wt", "5:6", "issue/59")
+        self.assertIsNone(d["current"]["existing"])
+
     def test_second_acquire_conflicts_until_release(self):
         d = self.doc()
         with self.assertRaises(wfowner.Conflict):

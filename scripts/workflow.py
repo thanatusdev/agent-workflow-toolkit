@@ -2504,11 +2504,14 @@ def _repo_root(repo: Path | None = None) -> Path | None:
     return Path(common).parent if common else None
 
 
+def _repo_tag(root: Path | None) -> str:
+    return hashlib.sha256(str(root).encode("utf-8", "surrogateescape")).hexdigest()[:8] \
+        if root else "norepo"
+
+
 def _task_scope(task_id: str, repo: Path | None = None) -> str:
     """Ledger key: the task in this repository, so another repo's task 22 is a separate budget."""
-    root = _repo_root(repo)
-    tag = hashlib.sha256(str(root).encode("utf-8", "surrogateescape")).hexdigest()[:8] if root else "norepo"
-    return f"{worktree_name(task_id)}@{tag}"
+    return f"{worktree_name(task_id)}@{_repo_tag(_repo_root(repo))}"
 
 
 def _scope_file(home: Path, env: dict, scope: str) -> Path:
@@ -3422,6 +3425,7 @@ def wait_for_ci(env: dict, ref: str, timeout: float, required: list[str] | None 
 # read-modify-write holds the registry lock; it is never held across the orca call.
 OWNER_MAX = 64 * 1024
 HANDOFF_MAX = 64 * 1024
+EXISTING_MAX = wfowner.EXISTING_MAX
 FINGERPRINT_CAP = 256 * 1024 * 1024
 GIT_STAMP_TIMEOUT = 30
 
@@ -3865,30 +3869,62 @@ def _owner_refusal_active(task: str, cur: dict, sel: str) -> Refused:
         "do not release or force another agent's lease; report this message.")
 
 
-def _cross_task(home: Path, env: dict, key: str | None, own: Path) -> None:
-    """R2: another task's active lease on the same checkout. Another task's unreadable record
-    is skipped here (`aw sessions` lists it)."""
+def _sh(*parts: str) -> str:
+    """A command line to paste: every argument quoted for a shell, then made printable."""
+    return _visible(" ".join(shlex.quote(p) for p in parts))
+
+
+def _cross_task(home: Path, env: dict, key: str | None, own: Path | None,
+                repo: Path | None = None, top: str | None = None,
+                unbound: bool = True) -> None:
+    """R2: another task's active lease on the same checkout, and an unbound `start` lease of
+    this repository that may be creating it (the checkout did not exist when that start began).
+    An unreadable record, or a listing that fails, refuses when the record is this repository's
+    (the file name carries the repository tag), because ownership cannot be verified."""
     if not key:
         return
     d = _owners_dir(home, env)
     try:
         names = sorted(os.listdir(d))
-    except OSError:
+    except FileNotFoundError:
         return
+    except OSError as exc:
+        raise Refused(f"cannot list the ownership records in {_visible(d)} "
+                      f"({exc.strerror or 'error'}), so aw cannot tell who is writing; "
+                      "nothing was launched.") from None
+    tag = _repo_tag(repo)
+    repo_s = str(repo) if repo else None
     for name in names:
         p = d / name
         if p == own or not name.endswith(".json"):
             continue
         try:
             doc = _read_owner(p)
-        except Refused:
+        except Refused as exc:
+            if name[:-5].rsplit("@", 1)[-1] == tag:
+                raise Refused(f"{exc} It is this repository's, so aw cannot rule out a writer "
+                              "in this worktree; nothing was launched.") from None
             continue
         cur = doc["current"] if doc else None
-        if cur and cur["status"] == "active" and cur["key"] == key:
+        if not cur or cur["status"] != "active":
+            continue
+        if cur["key"] == key:
             raise Refused(f"worktree {_visible(cur['worktree'])} is held by task "
                           f"{_visible(doc['task'])} ({_lease_line(cur)}); one writer per "
                           f"worktree. Use this task's own worktree, or release task "
                           f"{_visible(doc['task'])} first.")
+        if unbound and cur["key"] is None and doc["repo"] == repo_s and (
+                cur["existing"] is None or key not in cur["existing"]):
+            t = _visible(doc["task"])
+            raise Refused(
+                f"this worktree may be the one task {t} is creating: its aw start lease "
+                f"({_lease_line(cur)}) has no worktree yet and this one did not exist when it "
+                f"began. Wait for that launch to finish and rerun. If it already finished and "
+                f"this is task {t}'s worktree, run "
+                f"{_sh('aw', 'release', doc['task'], '--worktree', 'path:' + (top or str(repo or '.')), '--apply')}"
+                f"; if task {t} never created a worktree, run "
+                f"{_sh('aw', 'release', doc['task'], '--worktree', 'path:' + str(repo or '.'), '--apply')}"
+                " to free it.")
 
 
 FORCE_HELP = ("replace another writer's active lease; a person must confirm at a terminal "
@@ -3940,6 +3976,7 @@ class _Fence:
         self.selector, self.branch, self.force = selector, branch, force
         self.path = _owner_file(home, env, scope)
         self.top = self.key = self.snap = self.prev = self.inherited = self.base = None
+        self.existing = None
         self.note = ""
         self.lease_id = _lease_id()
         self.forcing = False
@@ -3957,7 +3994,7 @@ class _Fence:
             raise Refused(f"cannot resolve the worktree {_visible(self.selector)} to a git "
                           "checkout, so ownership cannot be fenced; nothing was recorded or "
                           "launched. Check the selector or use path:<dir>.")
-        _cross_task(self.home, self.env, self.key, self.path)
+        _cross_task(self.home, self.env, self.key, self.path, self.repo, self.top)
         cur = doc["current"] if doc else None
         if cur and cur["status"] == "active":
             if not self.force:
@@ -4052,10 +4089,12 @@ class _Fence:
                                   f"command ran (now: "
                                   f"{_lease_line(doc['current']) if doc else 'none'}); nothing "
                                   "was launched. Rerun it.")
-                _cross_task(self.home, self.env, self.key, self.path)
+                _cross_task(self.home, self.env, self.key, self.path, self.repo, self.top)
+                if self.via == "start":
+                    self.existing = self._existing_worktrees()
                 new = wfowner.lease(self.lease_id, self.via, self.role, self.agent, self.model,
                                     self.effort, self.selector, self.top, self.key, self.branch,
-                                    self.base, int(time.time()), self.inherited)
+                                    self.base, int(time.time()), self.inherited, self.existing)
                 self.prev = doc
                 scope_repo = str(self.repo) if self.repo else None
                 if self.forcing:
@@ -4078,6 +4117,25 @@ class _Fence:
             return undo
         return reserve
 
+    def _existing_worktrees(self) -> list | None:
+        """The worktrees of the repository that exist now (device:inode), or None when they
+        cannot be listed or there are more than EXISTING_MAX: then no new worktree is
+        recognised as old, which fails closed."""
+        r = _own_git(self.repo, "worktree", "list", "--porcelain", "-z") if self.repo else None
+        if r is None or r.returncode != 0:
+            return None
+        keys = []
+        for field in r.stdout.split(b"\0"):
+            if not field.startswith(b"worktree "):
+                continue
+            try:
+                st = os.stat(field[9:])
+            except OSError:
+                continue  # a worktree whose directory is gone cannot be the one created now
+            keys.append(f"{st.st_dev}:{st.st_ino}")
+        keys = sorted(set(keys))
+        return keys if len(keys) <= EXISTING_MAX else None
+
     def _rollback(self) -> None:
         with _owner_lock(self.home, self.env):
             doc = _read_owner(self.path)
@@ -4096,14 +4154,20 @@ class _Fence:
             print(f"ownership: could not record the launch outcome ({_visible(exc)})")
 
     def _after(self, rc: int) -> None:
-        bound = None
-        if rc == 0 and self.top is None:  # `start` made the worktree: find it now
-            bound = self._resolve_new()
+        bound, problem = None, None
+        if self.top is None:  # `start` makes the worktree (even a failed launch may have): find it
+            bound, problem = self._resolve_new()
         with _owner_lock(self.home, self.env):
             doc = _read_owner(self.path)
             if not doc or doc["current"]["lease"] != self.lease_id:
                 print("ownership: the lease changed during the launch; not updated")
                 return
+            if bound:
+                try:
+                    _cross_task(self.home, self.env, bound[1], self.path, self.repo, bound[0],
+                                unbound=False)
+                except Refused as exc:
+                    bound, problem = None, f"it is not free: {exc}"
             doc = wfowner.mark(doc, self.lease_id, "started" if rc == 0 else "unknown")
             if bound:
                 doc = wfowner.bind(doc, self.lease_id, *bound)
@@ -4118,19 +4182,30 @@ class _Fence:
             print(f"ownership kept: orca exited with status {rc} after the launch began, so an "
                   f"agent may be running. If none started (orca agent list --worktree {sel}), "
                   f"run {again} and then rerun the command that failed.")
-        elif self.top is None and not bound:
-            print("ownership: the new worktree could not be resolved; the lease is recorded by "
-                  "task only until aw release or aw switch finds it")
+        if self.top is None and not bound:
+            t = self.task
+            print(f"ownership: the new worktree was not bound to the lease ({problem}). Until "
+                  "it is, other tasks cannot switch into a worktree created since this start "
+                  f"began. If task {_visible(t)}'s worktree exists, run "
+                  f"{_sh('aw', 'release', t, '--worktree', 'path:<its path>', '--apply')}; "
+                  f"if none was created, run "
+                  f"{_sh('aw', 'release', t, '--worktree', 'path:' + str(self.repo), '--apply')}.")
 
     def _resolve_new(self):
+        """((top, key, branch) of the checkout the start made, None) or (None, why not)."""
         target = _selector_repo(self.selector, self.env)
         if target is None:
-            return None
+            return None, "orca did not say where it is"
         try:
             top, key = _worktree_identity(target)
         except Refused:
-            return None
-        return top, key, _bounded(_own_git_text(Path(top), "branch", "--show-current"))
+            return None, "its identity cannot be read"
+        if _repo_root(Path(top)) != self.repo:
+            return None, "it belongs to another repository"
+        if self.existing is None or key in self.existing:
+            return None, "it existed before this start began, or the worktrees that existed " \
+                         "were not recorded"
+        return (top, key, _bounded(_own_git_text(Path(top), "branch", "--show-current"))), None
 
 
 # ----- `aw sessions` and `aw status`: read-only views of the ownership records
