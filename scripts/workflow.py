@@ -5144,6 +5144,7 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
     except Refused as exc:
         out["state"] = {"error": str(exc).split(" (", 1)[-1].split(");")[0]}
     reason = None
+    found = None  # the handoff verified by content when the task has no ownership record
     try:
         doc = _read_task_owner(_owner_file(home, env, scope), task, repo)
     except Refused as exc:
@@ -5159,7 +5160,7 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
         match, why = "unknown", "the ownership record is unreadable"
     else:
         try:
-            match, why, *_rest = _takeover_verdict(home, env, task, ck, doc,
+            match, why, found, *_rest = _takeover_verdict(home, env, task, ck, doc,
                                                    _owner_file(home, env, scope), repo,
                                                    args.check_github)
         except Refused as exc:
@@ -5174,9 +5175,13 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
     if match == "no":
         code = CHANGES
     h = cur["handoff"] if cur else None
+    by_content = bool(cur is None and match == "yes" and found)
+    if by_content:
+        h = found
     verified = bool(h and h["kind"] == "github" and args.check_github and match == "yes")
     out["handoff"] = ({"kind": h["kind"], "ref": h["ref"], "checked": h["checked"],
-                       "matches": match, "reason": why, "github_verified": verified} if h else
+                       "matches": match, "reason": why, "github_verified": verified,
+                       **({"release_record": False} if by_content else {})} if h else
                       {"kind": None, "matches": match, "reason": why, "github_verified": False})
     ctx = "not recorded (pass --session K)"
     out["context"] = None
@@ -5223,7 +5228,9 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
                 "; GitHub comment not read" if not args.check_github else
                 "; GitHub comment read and matches" if verified else
                 "; GitHub comment not verified")
-        print(f"handoff: {label}; matches the worktree: {match}"
+        print(f"handoff: {label}"
+              + ("; verified by content, no release record" if by_content else "")
+              + f"; matches the worktree: {match}"
               + (f" ({_visible(why)})" if why else "") + note)
     else:
         print(f"handoff: none; matches the worktree: {match}"
