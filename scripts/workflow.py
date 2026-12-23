@@ -3674,9 +3674,7 @@ def _worktree_stamp(top: str, exclude: str | None = None) -> dict:
 
 
 # ----- handoff matching, leases and `aw release`
-GITHUB_COMMENT_RE = re.compile(
-    r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/([1-9][0-9]{0,9})"
-    r"#issuecomment-([0-9]{1,20})")
+GITHUB_COMMENT_RE = wfowner.GITHUB_COMMENT_RE
 _ORIGIN_URL_RE = re.compile(
     r"(?:[a-z][a-z0-9+.-]*://(?:[^/@]*@)?(?P<h1>[^/:@]+)(?::[0-9]*)?/|"
     r"(?:[^/@:]+@)?(?P<h2>[^/:@]+):)(?P<path>[^:]+)", re.I)
@@ -4432,8 +4430,8 @@ def _handoff_match(cur: dict, top: str) -> tuple[str, str | None]:
             exclude = os.path.relpath(h["ref"], realtop)
         data = _read_handoff_file(h["ref"], top)
         if data is None:
-            return "no", ("the handoff file is missing, unreadable or no longer a regular file "
-                          "inside the worktree (no symlink)")
+            return "no", ("the handoff file is missing or unreadable, or no longer a regular "
+                          "file inside the worktree (no symlink)")
         if hashlib.sha256(data).hexdigest() != h["sha256"]:
             return "no", "the handoff file changed since the release"
     try:

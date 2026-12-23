@@ -24,7 +24,7 @@ def stamp(head=H1, branch="issue/59", dirty=False):
 
 
 def handoff():
-    return {"kind": "local", "ref": "HANDOFF.md", "sha256": "c" * 64, "checked": False, "at": 5}
+    return {"kind": "local", "ref": "/repo/HANDOFF.md", "sha256": "c" * 64, "checked": True, "at": 5}
 
 
 class OwnerTests(unittest.TestCase):
@@ -98,13 +98,13 @@ class OwnerTests(unittest.TestCase):
     def test_history_is_capped(self):
         d = self.doc()
         for i in range(30):
-            d = wfowner.release(d, d["current"]["lease"], stamp(), None, 9)
+            d = wfowner.release(d, d["current"]["lease"], stamp(), None, 2000)
             d = wfowner.acquire(d, new(f"{i:016x}"), "59", d["scope"], None)
         self.assertEqual(len(d["history"]), wfowner.HISTORY_MAX)
         wfowner.check(d)
 
     def test_check_rejects_bad_records(self):
-        base = wfowner.release(self.doc(), "0123456789abcdef", stamp(dirty=True), handoff(), 9)
+        base = wfowner.release(self.doc(), "0123456789abcdef", stamp(dirty=True), handoff(), 2000)
         wfowner.check(base)
         bad = []
         for mutate in (lambda d: d.update(version=2), lambda d: d.update(extra=1),
@@ -131,7 +131,7 @@ class OwnerTests(unittest.TestCase):
                                       worktree="/tmp/line\nbreak\u00e9", key="1:2",
                                       base="d" * 64), "59", "s", None)
         wfowner.check(d)
-        d = wfowner.release(d, d["current"]["lease"], stamp(head="e" * 64, branch=None), None, 9)
+        d = wfowner.release(d, d["current"]["lease"], stamp(head="e" * 64, branch=None), None, 2000)
         wfowner.check(d)
 
     def test_stale_labels(self):

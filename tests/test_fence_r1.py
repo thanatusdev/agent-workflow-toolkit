@@ -277,9 +277,9 @@ class FailClosedTests(tf.FenceBase):
     def test_a_partial_active_record_with_a_path_but_no_key_refuses(self):
         doc = self.record("t1")
         doc["current"].update(key=None, via="switch")
-        wf._write_owner(self.path("t1"), doc)
+        self.path("t1").write_text(json.dumps(doc))  # the writer itself would not write this
         out = self.switch_t2()
-        self.assertIn("may be the one task t1 is creating", out)
+        self.assertIn("worktree and key must both be set", out)
         self.assertEqual(self.launches(), 1)
 
     def test_a_failing_listing_refuses(self):
@@ -797,6 +797,101 @@ class RecoveryCommandTests(tf.FenceBase):
         self.assertEqual(second[second.index("--worktree") + 1],
                          "path:" + os.path.realpath(self.weird))
         self.run_printed(second)
+
+
+class RecordInvariantTests(tf.FenceBase):
+    """Finding 14: the one reader enforces the invariants of a record (handoff kind against its
+    fields, worktree against key, timestamps in range and in order), so no command trusts or
+    crashes on a record that breaks them; whatever the writer produces passes the same reader."""
+
+    person = tf.ForceTests.person
+
+    def setUp(self):
+        super().setUp()
+        self.wt = self.started_new("t1")
+        self.handed_off_in(self.wt, "t1")
+        self.doc = self.record("t1")
+        self.before = self.launches()
+
+    def corrupt(self, change):
+        doc = json.loads(json.dumps(self.doc))
+        change(doc["current"])
+        self.path("t1").write_text(json.dumps(doc))
+
+    def every_command_refuses_cleanly(self):
+        for argv in (("status", "t1", "--worktree", f"path:{self.wt}"),
+                     ("status", "t1", "--worktree", f"path:{self.wt}", "--json"),
+                     ("sessions",), ("sessions", "--json"),
+                     ("switch", "t1", "claude", "--worktree", f"path:{self.wt}"),
+                     ("release", "t1", "--worktree", f"path:{self.wt}", "--apply")):
+            code, out = self.cli(*argv)  # an uncaught exception fails the test here
+            self.assertNotEqual(code, wf.OK, (argv, out))
+            self.assertNotIn("Traceback", out)
+        self.assertEqual(self.launches(), self.before)
+
+    def test_a_github_handoff_that_is_not_a_comment_url(self):
+        def bad(c):
+            c["handoff"] = {"kind": "github", "ref": "this is not a URL", "sha256": None,
+                            "checked": True, "at": 5}
+        self.corrupt(bad)
+        self.every_command_refuses_cleanly()
+
+    def test_a_local_handoff_without_a_digest(self):
+        self.corrupt(lambda c: c["handoff"].update(sha256=None))
+        self.every_command_refuses_cleanly()
+
+    def test_a_local_handoff_that_was_not_checked_or_is_relative(self):
+        self.corrupt(lambda c: c["handoff"].update(checked=False))
+        self.every_command_refuses_cleanly()
+        self.corrupt(lambda c: c["handoff"].update(ref="HANDOFF.md"))
+        self.every_command_refuses_cleanly()
+
+    def test_a_timestamp_beyond_the_calendar(self):
+        self.corrupt(lambda c: c.update(acquired_at=10**12))
+        self.every_command_refuses_cleanly()
+
+    def test_a_release_before_the_acquisition(self):
+        self.corrupt(lambda c: c.update(released_at=c["acquired_at"] - 1))
+        self.every_command_refuses_cleanly()
+
+    def test_a_worktree_without_a_key(self):
+        self.corrupt(lambda c: c.update(key=None))
+        self.every_command_refuses_cleanly()
+
+    def test_every_record_the_writer_produces_passes_the_reader(self):
+        tw.git(self.root, "remote", "add", "origin", "https://github.com/o/r.git")
+        seen = []
+
+        def read_all():
+            for f in sorted(self.owners().glob("*.json")):
+                seen.append(wf._read_owner(f))  # raises Refused when the reader rejects it
+
+        read_all()                                           # released after a start
+        self.ok("switch", "t1", "claude", "--worktree", f"path:{self.wt}")
+        read_all()                                           # active, started
+        h = self.wt / "docs/agent/tasks/t1/HANDOFF.md"
+        h.write_text(h.read_text() + "more notes\n")
+        self.ok("release", "t1", "--worktree", f"path:{self.wt}", "--handoff", str(h), "--apply")
+        read_all()                                           # released again, a newer handoff
+        code, _ = self.cli("switch", "t1", "claude", "--worktree", f"path:{self.wt}",
+                           env=dict(self.env, LAUNCH_EXIT="1"))
+        self.assertEqual(code, wf.REFUSED)
+        read_all()                                           # active, launch unknown
+        self.person("t1")
+        self.ok("switch", "t1", "claude", "--worktree", f"path:{self.wt}", "--force")
+        read_all()                                           # forced, with history
+        self.env["SHOW_FAIL"] = "1"
+        self.ok("start", "t2", "codex", "do", "it")
+        read_all()                                           # active, not bound (existing set)
+        self.env.pop("SHOW_FAIL")
+        self.ok("start", "42", "codex")
+        url = "https://github.com/o/r/issues/42#issuecomment-9"
+        self.ok("release", "42", "--worktree", f"path:{self.wts / 'issue-42'}", "--handoff", url,
+                "--apply")
+        read_all()                                           # a github handoff
+        self.ok("release", "t9", "--worktree", f"path:{self.wt}", "--apply")
+        read_all()                                           # a legacy task entering released, no handoff
+        self.assertGreaterEqual(len(seen), 8)
 
 
 if __name__ == "__main__":

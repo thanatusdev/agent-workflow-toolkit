@@ -441,7 +441,6 @@ class ReleaseTests(OwnerBase):
         top = wf._worktree_identity(self.root)[0]
         d = wf._read_owner(self.path)
         d["current"]["worktree"] = top + "\x1b[31m\nforged"
-        d["current"]["key"] = None
         wf._write_owner(self.path, d)
         self.rel("--apply")
         self.assertNotIn("\x1b", wf._lease_line(wf._read_owner(self.path)["current"]))

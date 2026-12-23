@@ -8,6 +8,7 @@ really stopped is not known to aw: release is the only automatic signal, and it 
 """
 from __future__ import annotations
 
+import os
 import re
 
 VERSION = 1
@@ -27,6 +28,10 @@ STAMP_KEYS = {"branch", "head", "dirty", "fingerprint"}
 HANDOFF_KEYS = {"kind", "ref", "sha256", "checked", "at"}
 KEY_RE = re.compile(r"[0-9]{1,30}:[0-9]{1,30}")
 HEAD_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+GITHUB_COMMENT_RE = re.compile(
+    r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/issues/([1-9][0-9]{0,9})"
+    r"#issuecomment-([0-9]{1,20})")
+TS_MAX = 253402300799  # 9999-12-31: the last second a datetime can show
 HEX_TOKEN = re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{7,64}(?![0-9A-Za-z])")
 
 
@@ -50,10 +55,10 @@ def _text(v, what: str, hi: int = 4096, null: bool = False, printable: bool = Fa
         _fail(f"{what} is not a valid string")
 
 
-def _int(v, what: str, null: bool = False) -> None:
+def _int(v, what: str, null: bool = False, hi: int = 10**12) -> None:
     if v is None and null:
         return
-    if type(v) is not int or not 0 <= v <= 10**12:
+    if type(v) is not int or not 0 <= v <= hi:
         _fail(f"{what} is not a whole number")
 
 
@@ -84,14 +89,22 @@ def _check_lease(c, ended: bool) -> None:
     _text(c["branch"], "branch", 255, null=True, printable=True)
     if c["base"] is not None and not (isinstance(c["base"], str) and HEAD_RE.fullmatch(c["base"])):
         _fail("base is not a commit id")
-    _int(c["acquired_at"], "acquired_at")
-    _int(c["released_at"], "released_at", null=True)
+    _int(c["acquired_at"], "acquired_at", hi=TS_MAX)
+    _int(c["released_at"], "released_at", null=True, hi=TS_MAX)
+    if c["worktree"] is not None and not os.path.isabs(c["worktree"]):
+        _fail("worktree is not an absolute path")
+    if (c["worktree"] is None) != (c["key"] is None):
+        _fail("worktree and key must both be set or both be empty")
+    if c["via"] == "release" and c["status"] != "released":
+        _fail("a lease made by release is released")
     if type(c["forced"]) is not bool or c["session"] is not None:
         _fail("forced or session is not valid")
     if (c["status"] == "released") != (c["stamp"] is not None):
         _fail("stamp must be present exactly when the lease is released")
     if c["status"] == "released" and c["released_at"] is None:
         _fail("a released lease has no released_at")
+    if c["released_at"] is not None and c["released_at"] < c["acquired_at"]:
+        _fail("released_at is before acquired_at")
     s = c["stamp"]
     if s is not None:
         _exact(s, STAMP_KEYS, "stamp")
@@ -113,7 +126,13 @@ def _check_lease(c, ended: bool) -> None:
         if h["sha256"] is not None and not (isinstance(h["sha256"], str)
                                             and re.fullmatch(r"[0-9a-f]{64}", h["sha256"])):
             _fail("handoff sha256 is not valid")
-        _int(h["at"], "handoff at")
+        if h["kind"] == "local":  # a file aw read: absolute path, content digest, checked
+            if not os.path.isabs(h["ref"]) or h["sha256"] is None or h["checked"] is not True:
+                _fail("a local handoff needs an absolute path, a digest and checked")
+        elif not GITHUB_COMMENT_RE.fullmatch(h["ref"]) or h["sha256"] is not None \
+                or h["checked"] is not False:  # a comment URL aw never read
+            _fail("a github handoff needs a comment URL, no digest and not checked")
+        _int(h["at"], "handoff at", hi=TS_MAX)
 
 
 def check(doc) -> dict:
@@ -124,6 +143,8 @@ def check(doc) -> dict:
     _text(doc["scope"], "scope", 300)
     _text(doc["task"], "task", 255, printable=True)
     _text(doc["repo"], "repo", null=True)
+    if doc["repo"] is not None and not os.path.isabs(doc["repo"]):
+        _fail("repo is not an absolute path")
     _int(doc["retries"], "retries")
     _check_lease(doc["current"], False)
     if not isinstance(doc["history"], list) or len(doc["history"]) > HISTORY_MAX:
