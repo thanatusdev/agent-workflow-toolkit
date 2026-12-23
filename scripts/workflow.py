@@ -5670,6 +5670,14 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                       + "; ".join(shared) + ". Give each its own worktree: use distinct task "
                       "IDs (21 and issue-21 both map to name:issue-21), drop --worktree, or "
                       "use --concurrency 1.")
+    if args.apply:  # one writer per worktree: aw start/switch leases are honoured, one way only
+        for tid in sorted(launchable | _may_retry(recover, resumed, data, launches, env, changed)):
+            key = _checkout_key(selector[tid], env, key_cache)
+            try:
+                _cross_task(home, env, key, None)
+            except Refused as exc:
+                raise Refused(f"workflow task {_plain(tid)} would launch into a worktree that "
+                              f"has an active writer: {exc}; nothing was launched") from None
     _budget_header(ctx, sorted({ln["agent"] for ln in launches.values()}), concurrency=True)
     ledger = _read_budget_json(_scope_file(home, env, scope), "budget ledger")
     sim = ledger

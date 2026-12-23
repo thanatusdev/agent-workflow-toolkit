@@ -2,10 +2,12 @@
 a fake orca only: no real agent is ever launched."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -732,6 +734,80 @@ class ForceTests(FenceBase):
         out = self.refused("switch", "t2", "claude", "--worktree", f"path:{self.root}",
                            "--force")
         self.assertIn("held by task t1", out)
+
+
+class WorkflowRunTests(FenceBase):
+    """`workflow run --apply` refuses a worktree an aw lease holds (one way only: its own
+    launches take no lease)."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["AW_PROFILE"] = "balanced"
+        installed = self.tmp / "installed.json"
+        installed.write_text('{"ok": true, "result": {"agents": [{"id": "claude"}, '
+                             '{"id": "codex"}]}}')
+        reply = self.tmp / "reply.json"
+        reply.write_text('{"ok": true, "result": {"orca_session_id": "s-1", '
+                         '"outcome": {"kind": "structured"}}}')
+        orca = self.bin / "orca"
+        orca.write_text('#!/bin/sh\nif [ "$2" = installed ]; then /bin/cat ' + str(installed)
+                        + '; exit 0; fi\n' + tw.SHOW_SAME + '\n'
+                        'printf "LAUNCH %s\\n" "$*" >> "$ORCA_LOG"\n/bin/cat ' + str(reply) + '\n')
+        orca.chmod(0o755)
+        self.wfile = self.tmp / "wf.json"
+        self.wfile.write_text(json.dumps(tw.wf_data(tw.wf_task("a", provider="codex"))))
+
+    def runs(self):
+        return self.log.read_text().count("LAUNCH ") if self.log.exists() else 0
+
+    def run_apply(self, *extra):
+        shutil.rmtree(self.tmp / "state" / "runs", ignore_errors=True)
+        with mock.patch.object(sys, "stdin", io.StringIO("done\n")):
+            return self.cli("workflow", "run", str(self.wfile), "--apply", *extra)
+
+    def test_an_active_lease_on_the_target_worktree_refuses_the_run_up_front(self):
+        self.put("t1")
+        code, out = self.run_apply()
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("workflow task a", out)
+        self.assertIn("active writer", out)
+        self.assertIn("held by task t1", out)
+        self.assertIn("nothing was launched", out)
+        self.assertEqual(self.runs(), 0)
+
+    def test_a_pending_lease_also_refuses(self):
+        self.put("t1", launch="pending")
+        self.assertEqual(self.run_apply()[0], wf.REFUSED)
+        self.assertEqual(self.runs(), 0)
+
+    def test_a_released_lease_does_not_block_the_run(self):
+        self.put("t1", status="active")
+        self.free("t1")
+        code, out = self.run_apply()
+        self.assertNotEqual(code, wf.REFUSED, out)
+        self.assertEqual(self.runs(), 1)
+
+    def test_a_lease_on_another_worktree_does_not_block_the_run(self):
+        other = self.tmp / "elsewhere"
+        other.mkdir()
+        tw.git(other, "init", "-q", "-b", "main")
+        tw.git(other, "-c", "user.email=t@e.invalid", "-c", "user.name=t", "commit", "-q",
+               "--allow-empty", "-m", "i")
+        top, key = wf._worktree_identity(other)
+        cur = wfowner.lease("0123456789abcdef", "start", "implementer", "claude", None, None,
+                            f"path:{other}", top, key, "main", "a" * 40, 1)
+        wf._write_owner(self.path("t9", other), wfowner.acquire(
+            None, cur, "t9", wf._task_scope("t9", other), str(other)))
+        self.assertNotEqual(self.run_apply()[0], wf.REFUSED)
+        self.assertEqual(self.runs(), 1)
+
+    def test_a_dry_run_launches_and_writes_nothing(self):
+        self.put("t1")
+        before = self.path("t1").read_bytes()
+        code, out = self.cli("workflow", "run", str(self.wfile))
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(self.runs(), 0)
+        self.assertEqual(self.path("t1").read_bytes(), before)
 
 
 if __name__ == "__main__":
