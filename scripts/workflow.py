@@ -4335,11 +4335,15 @@ def cmd_release(args, env: dict, home: Path) -> int:
                 and _launch_busy(path):
             raise _busy_refusal(task, cur)
         sel = getattr(args, "worktree", None)
-        if cur and not cur["key"] and sel and not sel.startswith("path:"):
+        if cur and not cur["key"] and sel is not None and not (
+                sel.startswith("path:") and sel[5:].strip()):
+            why = (f"Orca resolves {_visible(sel)} by a lookup that may give a worktree created "
+                   "after the start. " if sel and not sel.startswith("path:") else
+                   f"{_visible(sel) or 'An empty --worktree'} names no directory (leave "
+                   "--worktree out to use the current directory). ")
             raise Refused(
                 f"task {_visible(task)}'s lease names no worktree yet, so aw binds it only to a "
-                "worktree identified exactly: the current directory or path:<dir>. Orca resolves "
-                f"{_visible(sel)} by a lookup that may give a worktree created after the start. "
+                f"worktree identified exactly: the current directory or path:<dir>. {why}"
                 "Run "
                 + _sh('aw', 'release', task, '--worktree', 'path:<the worktree the start made>',
                       '--handoff', args.handoff or '<URL or path>', '--apply')

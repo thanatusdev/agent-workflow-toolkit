@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shlex
 import pty
 import select
 import shutil
@@ -231,10 +232,31 @@ class StartBindingTests(OwnerFiles):
                     out = self.refused("release", "t1", "--worktree", sel, "--handoff", h,
                                        *extra)
                     self.assertIn("names no worktree yet", out)
-                    self.assertIn("--worktree path:", out)
+                    self.assertIn("aw release t1 --worktree 'path:<the worktree the start "
+                                  f"made>' --handoff {shlex.quote(h)} --apply", out)
+                    self.assertIn("--unbound --worktree path:", out)
                     self.assertIn("--unbound", out)
                     self.assertEqual(self.path("t1").read_bytes(), before)
         self.assertEqual(self.launches(), launches)
+        self.assertIsNone(self.record("t1")["current"]["key"])
+
+    def test_an_empty_selector_binds_nothing(self):
+        """Review of #92: --worktree= (an empty shell variable) is not an omitted flag."""
+        self.ok("start", "t1", "codex", "do", "it")
+        other = self.new_worktree("other")  # the current directory, created after the start
+        h = self.handoff_file(other)
+        before = self.path("t1").read_bytes()
+        cwd = os.getcwd()
+        os.chdir(other)
+        self.addCleanup(os.chdir, cwd)
+        for sel in ("", "path:"):
+            for extra in ((), ("--apply",)):
+                with self.subTest(sel=sel, extra=extra):
+                    out = self.refused("release", "t1", f"--worktree={sel}", "--handoff", h,
+                                       *extra)
+                    self.assertIn("names no worktree yet", out)
+                    self.assertIn("names no directory", out)
+                    self.assertEqual(self.path("t1").read_bytes(), before)
         self.assertIsNone(self.record("t1")["current"]["key"])
 
     def test_the_selector_refusal_comes_before_a_bad_handoff(self):
