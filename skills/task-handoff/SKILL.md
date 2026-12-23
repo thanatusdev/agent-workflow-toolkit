@@ -24,11 +24,11 @@ The next agent reads the task record and its latest handoff, never the old chat.
    - **Local**: rewrite `HANDOFF.md`, replacing the previous report; git keeps the history.
 5. Metrics: context used (Claude `/context`, Codex `/status`, Gemini CLI `/stats`), quota delta, wall time, checks run, rework cycles. Write `n/a` for what you can't read; never estimate.
 6. Set the status. **GitHub**: the Status field of the handoff; for `blocked`, also say on what. Leave the assignee for the next owner to change. **Local**: `Status` in `TASK.md` (for example `review` or `blocked: <reason>`).
-7. Tell the user where the handoff is (the comment URL that `gh` prints, or the file path) and the next action. If another agent should continue, give the launch prompt from `docs/agent/MULTI_AGENT.md` (takeover, implementer or reviewer), or point it at the steps below.
+7. Tell the user where the handoff is (the comment URL that `gh` prints, or the file path) and the next action. If another agent should continue, give the launch prompt from `docs/agent/MULTI_AGENT.md` (takeover, implementer or reviewer), or point it at the steps below. If `aw` is installed, finish with `aw release <ID> --handoff <comment URL or HANDOFF.md path> --apply`; then stop editing.
 
 ## Taking over
 1. Read the task record and its latest handoff (`gh issue view <n> --comments`, or `TASK.md` and `HANDOFF.md`). Load other context only as the task needs it.
-2. Check out the task branch and compare `git rev-parse --short HEAD` with the recorded HEAD. If it differs, or HEAD is recorded as `dirty`, find out why before editing; ask the user if files are missing.
+2. (Skip when the launch prompt says aw checked the handoff.) Check out the task branch and compare `git rev-parse --short HEAD` with the recorded HEAD. If it differs, or HEAD is recorded as `dirty`, find out why before editing; ask the user if files are missing.
 3. Run `git status` and the checks listed in the handoff, and compare the results with the recorded ones.
 4. Make yourself the owner (GitHub: `gh issue edit <n> --add-assignee @me`; local: Owner in `TASK.md`), set the status, and continue from Pending actions. Don't redo finished work.
 5. When you stop, write a new handoff as above.

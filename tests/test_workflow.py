@@ -3070,6 +3070,34 @@ class ContextGuardTests(unittest.TestCase):
         self.assertNotIn("switch <ID> claude", out["reason"])
         self.assertIn("give the user the exact command", out["reason"])
 
+    def test_block_message_releases_before_switching_and_never_forces(self):
+        self.write(190_000)
+        script = self.tmp / "workflow.py"
+        script.write_text("")
+        reason = self.run_guard({"hook_event_name": "Stop"}, AW_WORKFLOW_SCRIPT=str(script))["reason"]
+        self.assertIn(f"{script} release <ID> --worktree", reason)
+        self.assertLess(reason.index("release <ID>"), reason.index("switch <ID> claude"))
+        self.assertLess(reason.index("--apply"), reason.index("switch <ID> claude"))
+        self.assertIn("Only if you are this task's writer", reason)
+        self.assertIn("A reviewer or planner writes its report and does not release or switch",
+                      reason)
+        self.assertIn("don't retry and don't use --force", reason)
+        self.assertIn("If either exits 2", reason)
+        fallback = self.run_guard({"hook_event_name": "Stop", "session_id": "c"},
+                                  AW_WORKFLOW_SCRIPT=str(self.tmp / "gone.py"))["reason"]
+        self.assertLess(fallback.index("aw release <ID>"), fallback.index("aw switch <ID>"))
+
+    def test_the_hook_imports_only_the_standard_library_it_always_did(self):
+        text = (Path(wf.__file__).resolve().parent.parent / "hooks" / "context_guard.py"
+                ).read_text(encoding="utf-8")
+        found = sorted(set(re.findall(r"^\s*(?:import|from)\s+([a-z_]+)", text, re.M)))
+        self.assertEqual(found, ["__future__", "contextlib", "fcntl", "json", "msvcrt", "os",
+                                 "pathlib", "re", "shlex", "stat", "subprocess", "sys",
+                                 "tempfile"])
+        for banned in ("workflow", "wfowner", "wfgraph", "wfbudget"):
+            self.assertNotIn(banned, found)
+        self.assertNotIn("owners/", text)  # it never reads the ownership records
+
     def test_a_relative_workflow_script_falls_back_to_telling_the_user(self):
         self.write(190_000)
         (self.tmp / "workflow.py").write_text("")
