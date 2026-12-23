@@ -5,8 +5,13 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import pty
+import select
+import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -360,8 +365,8 @@ class LaunchLockTests(OwnerFiles):
             except ValueError:  # already collected by the test
                 pass
 
-    def switch_proc(self, task="t1", block=False):
-        env = dict(self.proc_env, **({"GO": str(self.go)} if block else {}))
+    def switch_proc(self, task="t1", block=False, **extra):
+        env = dict(self.proc_env, **({"GO": str(self.go)} if block else {}), **extra)
         p = subprocess.Popen(
             [sys.executable, str(tf.SCRIPT), "switch", task, "claude", "--home", str(self.home),
              "--worktree", f"path:{self.root}"], env=env, cwd=self.root,
@@ -438,6 +443,83 @@ class LaunchLockTests(OwnerFiles):
         self.ok("switch", "t1", "claude", "--worktree", f"path:{self.root}")
         self.assertEqual(self.launches(), before + 2)
 
+    # ----- review round 3, finding 2: the lock follows the orca child, not aw
+    def slow_orca(self, daemon=False):
+        """A fake orca that signals it was entered and waits for the gate BEFORE it logs its
+        launch; with `daemon` it leaves a background process behind and exits."""
+        script = ('#!/bin/sh\n' + tw.SHOW_OK + '\n[ -n "$ENTERED" ] && touch "$ENTERED"\n'
+                  'while [ -n "$GO" ] && [ ! -e "$GO" ]; do sleep 0.05; done\n'
+                  'for a in "$@"; do printf \'%s\\n--\\n\' "$a"; done >> "$ORCA_LOG"\n'
+                  'echo "==LAUNCH==" >> "$ORCA_LOG"\n')
+        if daemon:
+            script += ('sleep 300 </dev/null >/dev/null 2>&1 &\necho $! > "$DAEMON"\n')
+        (self.bin / "orca").write_text(script + 'exit "${ORCA_EXIT:-0}"\n')
+        self.entered, self.daemon = self.tmp / "entered", self.tmp / "daemon"
+        self.extra = {"ENTERED": str(self.entered), "DAEMON": str(self.daemon)}
+        self.addCleanup(self.kill_daemon)
+
+    def kill_daemon(self):
+        try:
+            os.kill(int(self.daemon.read_text()), 9)
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def busy(self):
+        return wf._launch_busy(self.path())
+
+    def test_a_killed_aw_does_not_free_the_lock_while_its_orca_child_lives(self):
+        before = self.released()
+        self.slow_orca()
+        a = self.switch_proc(block=True, **self.extra)
+        self.wait_for(self.entered.exists, "orca to be entered")
+        self.assertEqual(self.record()["current"]["launch"], "pending")
+        a.kill()
+        a.wait()
+        self.assertTrue(self.busy(), "the orca child is alive: the lock must be held")
+        code, out = self.cli("release", "t1", "--worktree", f"path:{self.root}", "--apply")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("is being launched by another aw process right now", out)
+        self.assertEqual(self.launches(), before)
+        with mock.patch.object(wf, "_confirm_force") as confirm:
+            out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}",
+                               "--force")
+        confirm.assert_not_called()
+        out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.assertEqual(self.launches(), before)
+        self.go.touch()  # the orphan dispatches; only then is the launch over
+        self.wait_for(lambda: self.launches() == before + 1 and not self.busy(),
+                      "the orphan to dispatch and the lock to free")
+        code, out = self.cli("release", "t1", "--worktree", f"path:{self.root}", "--apply")
+        self.assertEqual(code, wf.OK, out)
+        self.ok("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+        self.assertEqual(self.launches(), before + 2)
+
+    def test_a_daemon_left_behind_by_orca_does_not_hold_the_lock(self):
+        before = self.released()
+        self.slow_orca(daemon=True)
+        self.go.touch()
+        a = self.switch_proc(block=True, **self.extra)
+        out = a.communicate(timeout=60)[0]
+        self.assertEqual(a.returncode, wf.OK, out)
+        self.assertEqual(self.launches(), before + 1)
+        os.kill(int(self.daemon.read_text()), 0)  # the daemon is alive
+        self.assertFalse(self.busy(), "a descendant of orca must not hold the launch lock")
+        self.assertEqual(self.record()["current"]["launch"], "started")
+
+    def test_start_holds_the_lock_while_orca_runs_after_aw_is_killed(self):
+        self.slow_orca()
+        env = dict(self.proc_env, GO=str(self.go), **self.extra)
+        a = subprocess.Popen([sys.executable, str(tf.SCRIPT), "start", "t7", "codex", "x",
+                              "--home", str(self.home)], env=env, cwd=self.root,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.procs.append(a)
+        self.wait_for(self.entered.exists, "orca to be entered")
+        a.kill()
+        a.wait()
+        self.assertTrue(wf._launch_busy(self.path("t7")))
+        self.go.touch()
+        self.wait_for(lambda: not wf._launch_busy(self.path("t7")), "the lock to free")
+
     def test_dry_runs_create_no_launch_lock(self):
         self.ok("start", "t9", "codex", "x", "--dry-run")
         self.assertFalse(self.owners().exists())
@@ -456,6 +538,205 @@ class LaunchLockTests(OwnerFiles):
         self.assertIn(".launch is not a regular file", out)
         self.assertEqual(self.launches(), before)
         self.assertEqual(self.record()["current"]["status"], "released")
+
+
+class LaunchHolderTests(unittest.TestCase):
+    """The holder between aw and orca (finding 2): exit status and signals pass through, stdin and
+    stdout are orca's own, a start that fails is reported, Ctrl-C reaches orca once. Real
+    processes and a real pty; temp dirs only."""
+
+    HARNESS = (
+        "import fcntl, os, sys\n"
+        "sys.path.insert(0, %r)\n"
+        "import workflow as wf\n"
+        "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT)\n"
+        "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+        "try:\n"
+        "    rc = wf._run_held(sys.argv[2], sys.argv[3:], dict(os.environ), fd)\n"
+        "except KeyboardInterrupt:\n"
+        "    print('HARNESS-INTERRUPTED', flush=True); sys.exit(130)\n"
+        "except OSError as exc:\n"
+        "    print('HARNESS-OSERROR', exc, flush=True); sys.exit(99)\n"
+        "print('HARNESS-RC', rc, flush=True)\n"
+        "sys.exit(0)\n") % str(Path(wf.__file__).resolve().parent)
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="aw-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.owner, self.lock = self.tmp / "t.json", self.tmp / "t.launch"
+        self.addCleanup(self.reap)
+        self.procs = []
+
+    def reap(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+            if p.stdout:
+                p.stdout.close()
+
+    def orca(self, body):
+        path = self.tmp / "fake-orca"
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+        return str(path)
+
+    def busy(self):
+        return wf._launch_busy(self.owner)
+
+    def run_harness(self, exe, *args, **kw):
+        return subprocess.run([sys.executable, "-c", self.HARNESS, str(self.lock), exe, *args],
+                              capture_output=True, text=True, timeout=60, **kw)
+
+    def wait_for(self, cond, what, seconds=20):
+        end = time.time() + seconds
+        while time.time() < end:
+            if cond():
+                return
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for {what}")
+
+    def test_the_exit_status_of_orca_is_the_status_aw_sees(self):
+        for code in (0, 1, 7, 130, 255):
+            with self.subTest(code=code):
+                r = self.run_harness(self.orca(f"exit {code}\n"))
+                self.assertIn(f"HARNESS-RC {code}", r.stdout, r)
+        self.assertFalse(self.busy())
+
+    def test_a_signal_death_of_orca_is_the_same_signal_for_aw(self):
+        for name, num in (("KILL", 9), ("TERM", 15), ("HUP", 1), ("SEGV", 11)):
+            with self.subTest(sig=name):
+                r = self.run_harness(self.orca(f"kill -{name} $$\nsleep 5\n"))
+                self.assertIn(f"HARNESS-RC {-num}", r.stdout, r)
+        self.assertFalse(self.busy())
+
+    def test_stdin_and_stdout_are_orcas_own(self):
+        r = self.run_harness(self.orca('cat\necho to-stderr >&2\nexit 3\n'),
+                             input="line one\nline two\n")
+        self.assertEqual(r.stdout, "line one\nline two\nHARNESS-RC 3\n", r)
+        self.assertEqual(r.stderr, "to-stderr\n", r)
+
+    def test_orca_that_cannot_start_is_reported_and_holds_nothing(self):
+        r = self.run_harness(str(self.tmp / "missing"))
+        self.assertIn("HARNESS-OSERROR", r.stdout, r)
+        self.assertEqual(r.returncode, 99)
+        self.assertFalse(self.busy())
+
+    def test_the_lock_is_held_while_orca_runs_and_not_by_what_it_leaves(self):
+        gate, pidfile = self.tmp / "gate", self.tmp / "pid"
+        exe = self.orca(f'sleep 300 </dev/null >/dev/null 2>&1 &\necho $! > "{pidfile}"\n'
+                        f'while [ ! -e "{gate}" ]; do sleep 0.05; done\nexit 0\n')
+        p = subprocess.Popen([sys.executable, "-c", self.HARNESS, str(self.lock), exe],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.procs.append(p)
+        self.wait_for(pidfile.exists, "orca to start")
+        self.addCleanup(lambda: os.kill(int(pidfile.read_text()), 9))
+        self.assertTrue(self.busy())
+        p.kill()
+        p.wait()
+        self.assertTrue(self.busy(), "aw is dead, orca is alive")
+        gate.touch()
+        self.wait_for(lambda: not self.busy(), "the lock to free once orca exited")
+        os.kill(int(pidfile.read_text()), 0)  # its daemon still lives, and does not hold it
+
+    def test_sigterm_and_sighup_sent_to_the_holder_reach_orca(self):
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(sig=sig):
+                mark = self.tmp / f"got{int(sig)}"
+                exe = self.orca(f'trap \'echo got > "{mark}"; exit 4\' TERM HUP\n'
+                                'while :; do sleep 0.05; done\n')
+                p = subprocess.Popen([sys.executable, "-c", self.HARNESS, str(self.lock), exe],
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                self.procs.append(p)
+                self.wait_for(self.busy, "the lock to be taken")
+                time.sleep(0.5)  # orca is installed its traps
+                holder = subprocess.run(["pgrep", "-P", str(p.pid)], capture_output=True,
+                                        text=True).stdout.split()
+                self.assertEqual(len(holder), 1, holder)
+                os.kill(int(holder[0]), sig)
+                out = p.communicate(timeout=30)[0]
+                self.assertTrue(mark.exists(), out)
+                self.assertIn("HARNESS-RC 4", out)
+
+    def pty_run(self, exe, send, seconds=20):
+        """Run the harness on a pty as the foreground process group, send `send` bytes once the
+        lock is held, and return (output, exit status)."""
+        pid, master = pty.fork()
+        if pid == 0:  # the child: a session leader with the pty as its controlling terminal
+            signal.signal(signal.SIGINT, signal.SIG_DFL)  # a test run in the background ignores it
+            os.execv(sys.executable, [sys.executable, "-c", self.HARNESS, str(self.lock), exe])
+        self.addCleanup(self.kill_pty, pid)
+        if send:  # orca touches `ready` once its traps are set
+            self.wait_for((self.tmp / "ready").exists, "orca to be ready")
+            self.assertTrue(self.busy())
+        for chunk in send:
+            os.write(master, chunk)
+            time.sleep(1.0)
+        out, end = b"", time.time() + seconds
+        while time.time() < end:  # until aw is gone (orca may outlive it, holding the pty)
+            if select.select([master], [], [], 0.2)[0]:
+                try:
+                    data = os.read(master, 4096)
+                except OSError:
+                    break
+                if not data:
+                    break
+                out += data
+            elif os.waitpid(pid, os.WNOHANG) != (0, 0):
+                break
+        status = None
+        for _ in range(100):  # bounded: a harness that never ended is a failure, not a hang
+            try:
+                done, status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:  # collected above
+                break
+            if done:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail("aw (the harness) did not end: " + out.decode(errors="replace"))
+        return out.decode(errors="replace"), status
+
+    @staticmethod
+    def kill_pty(pid):
+        try:
+            os.kill(pid, 9)
+            os.waitpid(pid, 0)
+        except OSError:  # already gone and collected
+            pass
+
+    def test_ctrl_c_reaches_orca_once_and_the_lock_follows_orca(self):
+        count = self.tmp / "ints"
+        exe = self.orca(f'trap \'echo x >> "{count}"; exit 130\' INT\n'
+                        f'touch "{self.tmp}/ready"\nwhile :; do sleep 0.05; done\n')
+        out, status = self.pty_run(exe, [b"\x03"])
+        self.assertEqual(count.read_text().count("x"), 1, out)  # once: not forwarded again
+        self.assertIn("HARNESS-INTERRUPTED", out)  # aw is interrupted as it was before
+        self.assertFalse(self.busy())
+
+    def test_ctrl_c_that_orca_ignores_ends_with_a_terminate_and_never_frees_the_lock_early(self):
+        mark = self.tmp / "term"
+        exe = self.orca(f'trap \'\' INT\ntrap \'echo t > "{mark}"; exit 0\' TERM\n'
+                        f'touch "{self.tmp}/ready"\nwhile :; do sleep 0.05; done\n')
+        out, status = self.pty_run(exe, [b"\x03"])
+        self.assertTrue(mark.exists(), out)  # aw asked it to stop after the grace
+        self.assertIn("HARNESS-INTERRUPTED", out)
+        self.assertFalse(self.busy())
+
+    def test_a_second_ctrl_c_leaves_aw_and_the_lock_stays_with_orca(self):
+        gate = self.tmp / "gate"
+        exe = self.orca(f'trap \'\' INT TERM HUP\ntouch "{self.tmp}/ready"\n'
+                        f'while [ ! -e "{gate}" ]; do sleep 0.05; done\n')
+        out, status = self.pty_run(exe, [b"\x03", b"\x03"], seconds=5)
+        self.assertTrue(self.busy(), out)  # aw is gone; orca (and its holder) are not
+        gate.touch()
+        self.wait_for(lambda: not self.busy(), "the lock to free once orca ended")
+
+    def test_orca_sees_the_terminal_aw_has(self):
+        mark = self.tmp / "tty"
+        exe = self.orca(f'[ -t 0 ] && [ -t 1 ] && [ -t 2 ] && echo tty > "{mark}"\nexit 0\n')
+        out, status = self.pty_run(exe, [])
+        self.assertTrue(mark.exists(), out)
 
 
 class TookOverTests(OwnerFiles):

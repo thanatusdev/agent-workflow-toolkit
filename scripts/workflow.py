@@ -1690,8 +1690,80 @@ REVIEW_NOTE = ("\n<base> is the Base recorded in TASK.md or the latest handoff; 
                "`git merge-base HEAD <the branch it started from>`.")
 
 
+# The launch lock must stay held while the orca child lives, even when aw is killed, and must not
+# stay held by what orca leaves behind. A flock lives as long as any process holds the open file,
+# so a small holder sits between aw and orca: it inherits the lock, starts orca with every other
+# descriptor closed (orca, and a daemon it leaves, hold nothing), waits, and exits with orca's
+# status (a signal death is re-raised as the same signal). It reports on a pipe whether orca
+# could be started. Ctrl-C reaches orca through the terminal; SIGTERM and SIGHUP are forwarded.
+_HOLDER = r"""
+import os, signal, subprocess, sys
+st, cmd, got, proc = int(sys.argv[1]), sys.argv[2:], [], None
+def forward(n, _frame=None):
+    if proc is None:
+        got.append(n)
+    else:
+        try:
+            proc.send_signal(n)
+        except OSError:
+            pass
+for n in (signal.SIGTERM, signal.SIGHUP):
+    signal.signal(n, forward)
+if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:  # ignored at start (a background job): stays so
+    signal.signal(signal.SIGINT, lambda *_: None)
+try:
+    proc = subprocess.Popen(cmd)
+except BaseException as exc:
+    os.write(st, b"E" + str(exc).encode("utf-8", "replace"))
+    sys.exit(255)
+os.write(st, b"O")
+os.close(st)
+for n in got:
+    forward(n)
+rc = proc.wait()
+if rc < 0:
+    try:
+        signal.signal(-rc, signal.SIG_DFL)
+    except (OSError, ValueError):
+        pass
+    os.kill(os.getpid(), -rc)
+    rc = 128 - rc
+sys.exit(rc)
+"""
+
+
+def _run_held(exe: str, args: list[str], env: dict, lock_fd: int) -> int:
+    """Run `exe args` under a holder that keeps `lock_fd` (see _HOLDER); orca's exit status, or
+    OSError when orca could not be started."""
+    if not sys.executable:
+        raise OSError("no Python interpreter to hold the launch lock")
+    rfd, wfd = os.pipe()
+    try:
+        holder = subprocess.Popen([sys.executable, "-I", "-c", _HOLDER, str(wfd), exe, *args],
+                                  env=env, pass_fds=(lock_fd, wfd))
+    except BaseException:
+        os.close(rfd)
+        raise
+    finally:
+        os.close(wfd)
+    with os.fdopen(rfd, "rb") as pipe:
+        said = pipe.read()  # EOF when the holder reports or dies
+    if said.startswith(b"E"):
+        holder.wait()
+        raise OSError(said[1:].decode("utf-8", "replace"))
+    try:
+        return holder.wait()
+    except KeyboardInterrupt:  # the terminal sent Ctrl-C to orca too: give it a moment, then ask
+        try:
+            holder.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            holder.terminate()  # forwarded to orca
+        holder.wait()  # a second Ctrl-C leaves aw; the holder keeps the lock until orca ends
+        raise
+
+
 def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
-              supervised: bool = False, reserve=None, after=None) -> int:
+              supervised: bool = False, reserve=None, after=None, hold=None) -> int:
     # shell quoting is not terminal escaping: show control characters escaped (the prompt's own
     # line breaks stay), and send the real argument
     line = "\n".join(_visible(part) for part in
@@ -1710,7 +1782,11 @@ def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
     release = reserve() if reserve else None  # count the launch now: the launcher is about to run
     sys.stdout.flush()
     try:
-        rc = subprocess.run([exe, *cmd[1:]], env=env).returncode
+        lock_fd = hold() if hold else None  # the launch lock of a fenced launch, once reserved
+        if lock_fd is None:
+            rc = subprocess.run([exe, *cmd[1:]], env=env).returncode
+        else:
+            rc = _run_held(exe, cmd[1:], env, lock_fd)
     except (OSError, ValueError) as exc:  # it never started: the slot is given back
         if release:
             release()
@@ -3161,7 +3237,8 @@ def cmd_start(args, env: dict, home: Path) -> int:
         print(route_line)  # after the budget summary, which comes first
     for note in dropped:
         print(note)
-    rc = _run_orca(cmd, env, args.dry_run, reserve=reserve, after=fence.after)
+    rc = _run_orca(cmd, env, args.dry_run, reserve=reserve, after=fence.after,
+                   hold=lambda: fence.launch_fd)
     if rc == OK:
         tid = n or args.task_id
         print(f"Next: when it stops, it runs aw release {tid} --handoff <comment URL or "
@@ -3269,7 +3346,8 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
         return _run_worker(args.worktree or "current", args.agent, args.model, args.effort, prompt,
                            env, args.dry_run, reserve)
     return _run_orca(cmd, env, args.dry_run, reserve=reserve,
-                     after=fence.after if fence else None)
+                     after=fence.after if fence else None,
+                     hold=(lambda: fence.launch_fd) if fence else None)
 
 
 # Orca documents no single "inside an agent session" marker. ORCA_TERMINAL_HANDLE is documented
