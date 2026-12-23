@@ -894,5 +894,28 @@ class RecordInvariantTests(tf.FenceBase):
         self.assertGreaterEqual(len(seen), 8)
 
 
+class PreviewEscapeTests(tf.FenceBase):
+    """Finding 15: the printed command preview shows control characters escaped; the argument
+    sent to orca is the real one."""
+
+    def test_an_escape_in_a_handoff_name_is_shown_escaped_and_sent_unchanged(self):
+        wt = self.root
+        self.started()
+        d = wt / "notes"
+        d.mkdir()
+        h = d / "H\x1b[31m\x07\rred.md"
+        h.write_text(f"branch: main\nHEAD: {wf.git(wt, 'rev-parse', 'HEAD')[:9]}\n")
+        self.ok("release", "t1", "--worktree", f"path:{wt}", "--handoff", str(h), "--apply")
+        for extra in (("--dry-run",), ()):
+            out = self.ok("switch", "t1", "claude", "--worktree", f"path:{wt}", *extra)
+            for ch in ("\x1b", "\x07", "\r"):
+                self.assertNotIn(ch, out, repr(ch))
+            self.assertIn("\\x1b[31m", out)
+            self.assertIn("Take over task t1.", out)  # the prompt's own newlines still show
+        with open(self.log, newline="") as fh:  # raw: a CR must not be read back as a newline
+            sent = fh.read()
+        self.assertIn("H\x1b[31m\x07\rred.md", sent)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1685,7 +1685,10 @@ REVIEW_NOTE = ("\n<base> is the Base recorded in TASK.md or the latest handoff; 
 
 def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
               supervised: bool = False, reserve=None, after=None) -> int:
-    line = "$ " + " ".join(shlex.quote(c) for c in cmd)
+    # shell quoting is not terminal escaping: show control characters escaped (the prompt's own
+    # line breaks stay), and send the real argument
+    line = "\n".join(_visible(part) for part in
+                     ("$ " + " ".join(shlex.quote(c) for c in cmd)).split("\n"))
     if supervised:  # a temp path the terminal cannot encode must not stop the launch
         enc = getattr(sys.stdout, "encoding", None) or "utf-8"
         line = line.encode(enc, "backslashreplace").decode(enc)
