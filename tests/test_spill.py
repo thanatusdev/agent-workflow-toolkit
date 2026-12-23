@@ -761,6 +761,55 @@ class Pure(unittest.TestCase):
         self.assertEqual(wfspill.sanitize(b"10%\r50%\r100%\n"), "100%\n")
         self.assertEqual(wfspill.sanitize(b"a\tb\xff\n"), "a\tb\ufffd\n")
 
+    def san(self, data, step):
+        s = wfspill.Sanitizer()
+        out = b"".join(s.feed(data[i:i + step]) for i in range(0, len(data), step))
+        return (out + s.finish()).decode()
+
+    def test_osc_across_the_line_split(self):
+        hold = wfspill.LINE_HOLD
+        for term in (b"\x07", b"\x1b\\"):
+            for before in (0, 1, 100, 255, 257, 300, 1000, hold - 10):
+                for plen in (50, 1000, hold, hold + 500, 3 * hold):
+                    data = (b"a" * before + b"\x1b]0;" + b"SECRET" * (plen // 6) + term
+                            + b"tail\n" + b"ok\n")
+                    want = "a" * before + "tail\nok\n"
+                    for step in (1000, 4096, wfspill.READ_CHUNK, len(data)):
+                        self.assertEqual(self.san(data, step), want, (term, before, plen, step))
+
+    def test_osc_split_point_sweep(self):
+        hold = wfspill.LINE_HOLD
+        for before in range(hold - 600, hold - 200, 7):
+            data = b"a" * before + b"\x1b]8;;SECRET\x07" + b"b" * 600 + b"\n"
+            self.assertEqual(self.san(data, 5000), "a" * before + "b" * 600 + "\n", before)
+
+    def test_osc_unterminated(self):
+        self.assertEqual(wfspill.sanitize(b"x\x1b]0;SECRET\n"), "x\n")
+        for n in (50, wfspill.LINE_HOLD * 3):
+            data = b"x\x1b]0;" + b"S" * n + b"\nnext\n"
+            for step in (1, 777, 65536):
+                if n > 100 and step == 1:
+                    continue
+                self.assertEqual(self.san(data, step), "x\nnext\n", (n, step))
+            self.assertEqual(self.san(b"x\x1b]0;" + b"S" * n, 4096), "x")
+
+    def test_osc_memory_bounded(self):
+        s = wfspill.Sanitizer()
+        s.feed(b"\x1b]0;")
+        for _ in range(200):
+            s.feed(b"S" * 65536)
+        self.assertLessEqual(len(s._buf), wfspill.LINE_HOLD)
+
+    def test_inspect_grep_shows_match_past_column_limit(self):
+        line = "a" * 5000 + "NEEDLE" + "b" * 5000 + "\n"
+        out, status = wfspill.inspect_lines([line, "short NEEDLE\n"], None, "NEEDLE", 10, False)
+        self.assertEqual(status, "ok")
+        self.assertIn("NEEDLE", out[0])
+        self.assertLess(len(out[0]), wfspill.INSPECT_LINE + 60)
+        self.assertEqual(out[1], "2: short NEEDLE")
+        out, _ = wfspill.inspect_lines([line], (1, 1), None, 10, False)
+        self.assertNotIn("NEEDLE", out[0])
+
     def test_names(self):
         self.assertIsNone(wfspill.bare_artifact_name("../x"))
         self.assertIsNone(wfspill.bare_artifact_name("a..b"))
@@ -770,3 +819,28 @@ class Pure(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Issue86Review(unittest.TestCase):
+    def test_cr_inside_osc_does_not_expose_payload(self):
+        for raw in (b"ab\x1b]0;x\rSECRET\x07z", b"x\x1b]8;;\rSECRET"):
+            out = wfspill.sanitize(raw)
+            self.assertNotIn("SECRET", out)
+            self.assertNotIn("\x1b", out)
+        self.assertEqual(wfspill.sanitize(b"a\rb\x1b]0;t\x07c\r"), "bc\n")
+
+    def test_cr_inside_osc_in_held_fragment_and_at_eof(self):
+        data = b"\x1b]0;x\rSECRET" + b"y" * (wfspill.LINE_HOLD * 2)
+        s = wfspill.Sanitizer()
+        out = s.feed(data) + s.finish()
+        self.assertNotIn(b"SECRET", out)
+        s = wfspill.Sanitizer()
+        self.assertNotIn(b"SECRET", s.feed(b"q\x1b]0;x\rSECRET") + s.finish())
+
+    def test_inspect_grep_shows_late_match_that_depends_on_the_newline(self):
+        n = wfspill.INSPECT_LINE
+        line = "a" * (n - 3) + "NEEDLE" + "b" * 50 + "\n"
+        for pat in (r"NEEDLE\s", r"NEEDLE(?=\n)", "NEEDLEb"):
+            ln = line if pat != r"NEEDLE\s" and pat != r"NEEDLE(?=\n)" else "a" * (n + 10) + "NEEDLE\n"
+            out, _ = wfspill.inspect_lines([ln], None, pat, 5, False)
+            self.assertIn("NEEDLE", out[0], pat)
