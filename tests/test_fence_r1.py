@@ -501,5 +501,41 @@ class IndexAndHiddenStateTests(tf.FenceBase):
         self.assertEqual(self.switch()[0], wf.OK)
 
 
+class LegacyHandoffContentTests(tf.FenceBase):
+    """Finding 9: a legacy handoff (no release record) must state the worktree's state; a field
+    that contradicts it fails."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "wip.txt").write_text("uncommitted\n")  # the branch is dirty
+        self.head = wf.git(self.root, "rev-parse", "HEAD")
+        self.h = self.root / "docs/agent/tasks/t1/HANDOFF.md"
+        self.h.parent.mkdir(parents=True)
+
+    def switch(self, text):
+        self.h.write_text(text)
+        return self.cli("switch", "t1", "claude", "--worktree", f"path:{self.root}")
+
+    def test_contradicting_fields_are_refused(self):
+        code, out = self.switch(f"Branch: mainline\nBase: {self.head[:9]}\nHEAD: 0000000\n"
+                                "Clean, not dirty\n")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("does not name", out)
+        self.assertEqual(self.launches(), 0)
+
+    def test_a_handoff_that_names_the_state_is_accepted(self):
+        code, out = self.switch(f"Worktree / branch: wt / main\nBase: {self.head[:9]}  HEAD: "
+                                f"{self.head[:9]} dirty: wip.txt\n")
+        self.assertEqual(code, wf.OK, out)
+        self.assertEqual(self.launches(), 1)
+
+    def test_the_recheck_ignores_the_handoff_timestamp(self):
+        ticks = iter(range(1_700_000_000, 1_700_000_100))  # every call to the clock moves on
+        with mock.patch.object(wf.time, "time", lambda: next(ticks)):
+            code, out = self.switch(f"Worktree / branch: wt / main\nHEAD: {self.head[:9]} "
+                                    "dirty: wip.txt\n")
+        self.assertEqual(code, wf.OK, out)
+
+
 if __name__ == "__main__":
     unittest.main()

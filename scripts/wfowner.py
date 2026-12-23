@@ -231,16 +231,59 @@ def hex_tokens(text: str, limit: int = 64) -> list[str]:
     return seen
 
 
+NEGATORS = {"not", "no", "non", "never", "without", "nor", "or", "either", "if", "whether",
+            "isn't", "wasn't", "n't"}
+
+
+def _declares(text: str, word: str) -> bool:
+    """`word` stated (lower-case text), not negated or offered as an option: 'not dirty',
+    'non-dirty', 'no dirty files' and '(or dirty)' do not declare it."""
+    for m in re.finditer(rf"(?<![\w-]){word}\b", text):
+        before = re.findall(r"[a-z']+", text[:m.start()])[-1:]
+        if not before or before[0] not in NEGATORS:
+            return True
+    return False
+
+
+def _fields(text: str, name: str) -> list[str]:
+    """The value (rest of the line) of every `name:` field, as the HANDOFF template writes
+    them: `Worktree / branch: <wt> / <branch>` and `Base: <sha>  HEAD: <sha, or dirty: files>`."""
+    return [m.group(1).strip() for m in re.finditer(rf"(?i)\b{name}\s*:[ \t]*(.*)", text)]
+
+
 def names_state(text: str, branch: str | None, heads: list[str], dirty: bool) -> list[str]:
-    """What the handoff text fails to name: the commit (any of `heads`, full ids the caller has
-    accepted: HEAD, or an ancestor whose only later change is the handoff itself), the branch,
-    and the word `dirty` for uncommitted changes. Empty when it matches."""
+    """What the handoff text fails to name or contradicts: the commit (any of `heads`, full ids
+    the caller has accepted: HEAD, or an ancestor whose only later change is the handoff
+    itself), the branch (a whole name) and the word `dirty` for uncommitted changes. An explicit
+    `HEAD:` or `branch:` field decides; a field that contradicts the state fails even when
+    another token in the text would match. Empty when it matches."""
     low = text.lower()
     problems = []
-    if not any(h.startswith(t) for t in hex_tokens(low) for h in heads):
+    head_fields = _fields(text, "head")
+    explicit = []
+    for v in head_fields:
+        first = (v.split() or [""])[0].strip("`*,;:()[]\"'").lower()
+        if re.fullmatch(r"[0-9a-f]{7,64}", first):
+            explicit.append(first)
+    toks = explicit or hex_tokens(low)
+    if not (toks and (all if explicit else any)(any(h.startswith(t) for h in heads)
+                                                 for t in toks)):
         problems.append(f"HEAD {heads[0][:9]}")
-    if branch and branch not in text:
-        problems.append(f"branch {branch}")
-    if dirty and not re.search(r"\bdirty\b", low):
-        problems.append('the uncommitted changes (say "dirty")')
+    if branch:
+        named = [(v.split(" / ")[-1].split() or [""])[0].strip("`*,;()[]\"'")
+                 for v in _fields(text, "branch")]
+        if named:
+            ok = all(n == branch for n in named)
+        else:
+            ok = re.search(rf"(?<![\w./-]){re.escape(branch)}(?![\w/-])(?!\.\w)", text)
+        if not ok:
+            problems.append(f"branch {branch}")
+    said = " ".join(head_fields).lower()
+    if dirty:
+        if not _declares(low, "dirty"):
+            problems.append('the uncommitted changes (say "dirty")')
+        elif _declares(said, "clean"):
+            problems.append('the uncommitted changes (its HEAD field says "clean")')
+    elif _declares(said, "dirty"):
+        problems.append('a clean worktree (its HEAD field says "dirty")')
     return problems

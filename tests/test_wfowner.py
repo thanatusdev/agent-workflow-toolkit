@@ -155,6 +155,38 @@ class OwnerTests(unittest.TestCase):
         self.assertEqual(wfowner.names_state(f"x{H1[:9]}", None, [H1], False), [f"HEAD {H1[:9]}"])
         self.assertEqual(wfowner.names_state(H2[:9], None, [H1, H2], False), [])
 
+    # review 1, finding 9: explicit fields decide, as the task-handoff template writes them
+    def test_an_explicit_head_field_that_contradicts_fails_even_if_base_matches(self):
+        text = f"Worktree / branch: wt / main\nBase: {H1[:9]}  HEAD: 0000000\ndirty\n"
+        self.assertEqual(wfowner.names_state(text, "main", [H1], True), [f"HEAD {H1[:9]}"])
+
+    def test_the_template_head_line_is_accepted(self):
+        text = f"Worktree / branch: wt / main\nBase: {H2[:9]}  HEAD: {H1[:9]} dirty: a.py\n"
+        self.assertEqual(wfowner.names_state(text, "main", [H1], True), [])
+
+    def test_a_branch_must_match_as_a_whole_name(self):
+        self.assertEqual(wfowner.names_state(f"Branch: mainline\n{H1[:9]}\ndirty", "main",
+                                             [H1], True), ["branch main"])
+        self.assertEqual(wfowner.names_state(f"on mainline at {H1[:9]}, dirty", "main", [H1],
+                                             True), ["branch main"])
+        self.assertEqual(wfowner.names_state(f"on main at {H1[:9]}, dirty", "main", [H1], True),
+                         [])
+        self.assertEqual(wfowner.names_state(f"Worktree / branch: wt / issue/59\n{H1[:9]} "
+                                             "dirty", "issue/59", [H1], True), [])
+
+    def test_a_negated_or_optional_dirty_does_not_declare_dirty(self):
+        for said in ("clean, not dirty", "not dirty", "no dirty files", "non-dirty",
+                     "HEAD: {h} (or dirty)", "either clean or dirty"):
+            text = f"main {H1[:9]} " + said.replace("{h}", H1[:9])
+            self.assertEqual(len(wfowner.names_state(text, "main", [H1], True)), 1, said)
+
+    def test_a_head_field_that_says_clean_or_dirty_against_the_state_fails(self):
+        self.assertEqual(len(wfowner.names_state(f"main\nHEAD: {H1[:9]} clean, dirty", "main",
+                                                 [H1], True)), 1)
+        self.assertEqual(len(wfowner.names_state(f"main\nHEAD: dirty: a.py {H1[:9]}", "main",
+                                                 [H1], False)), 1)
+        self.assertEqual(wfowner.names_state(f"main\nHEAD: {H1[:9]}", "main", [H1], False), [])
+
 
 if __name__ == "__main__":
     unittest.main()

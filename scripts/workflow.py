@@ -4140,7 +4140,8 @@ class _Fence:
                 _cross_task(self.home, self.env, self.key, self.path, self.repo, self.top)
                 if self.verified:  # the checkout and the handoff may have changed since check
                     again, _label = self._verify(doc)
-                    if again != self.inherited:
+                    if {k: v for k, v in again.items() if k != "at"} != {
+                            k: v for k, v in self.inherited.items() if k != "at"}:
                         raise Refused(f"the handoff of task {_visible(self.task)} changed while "
                                       "this command ran; nothing was launched. Rerun it.")
                 if self.via == "start":
