@@ -116,7 +116,7 @@ mkdir -p "$O" && git -C "$O" init -q -b issue/7
 printf 'demo\n' > "$O/app.txt"
 (cd "$O" && $GIT add -A && $GIT commit -qm init)
 (cd "$O" && run switch 7 codex --worktree "path:$O" --dry-run)
-echo; echo "# The writer's handoff has one HEAD: field and one branch field (the template's format); then it releases (dry run, then --apply):"
+echo; echo "# The writer's handoff has one HEAD line and one branch line, each a whole line (the template's format); then it releases (dry run, then --apply):"
 printf '# Handoff\n- Worktree / branch: %s / issue/7\n- HEAD: %s\n' "$O" "$(git -C "$O" rev-parse HEAD)" > "$O/HANDOFF.md"
 (cd "$O" && run release 7 --home "$H" --worktree "path:$O" --handoff HANDOFF.md)
 (cd "$O" && run release 7 --home "$H" --worktree "path:$O" --handoff HANDOFF.md --apply)
