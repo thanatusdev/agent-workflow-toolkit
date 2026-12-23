@@ -268,6 +268,16 @@ class GitHubHandoffReadTests(tf.FenceBase):
         self.gh_reply.write_text("[" * 1500 + "]" * 1500)
         self.both_refuse("not a JSON object")
 
+    def test_a_login_that_is_not_text_is_not_rendered(self):
+        for login in ([[[1]]], {"a": 1}, 7, None):
+            self.reply(author_association="NONE", user={"login": login})
+            out = self.both_refuse("no write access")
+            self.assertIn("(unknown, NONE)", out)
+        self.reply(author_association="NONE", user={"login": "x" * 500})
+        out = self.refuses("no write access")
+        self.assertIn(f"({'x' * 40}, NONE)", out)
+        self.assertNotIn("x" * 41, out)
+
     # -- P1: a pull request comment
     def test_a_pull_request_comment_is_refused(self):
         for url in ("https://github.com/o/r/pull/42#issuecomment-123",

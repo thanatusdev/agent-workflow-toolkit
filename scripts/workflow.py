@@ -4001,7 +4001,8 @@ def _read_github_handoff(env: dict, ref: str, released_at: int) -> str:
     if info["author_association"] not in GITHUB_WRITERS:
         user = info.get("user")
         login = user.get("login") if isinstance(user, dict) else None
-        raise no(f"its author ({_visible(str(login))}, {_visible(info['author_association'])}) "
+        login = login[:40] if isinstance(login, str) else "unknown"  # never render a non-string
+        raise no(f"its author ({_visible(login)}, {_visible(info['author_association'][:40])}) "
                  "has no write access to the repository")
     try:
         edited = dt.datetime.strptime(info["updated_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
