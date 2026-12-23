@@ -6490,6 +6490,55 @@ class BudgetCommandTests(Base):
         for sel, want in ((a, "max_launches: 1 (enforced)"), (b, "max_launches: 6 (enforced)")):
             out = self.cli("review", "22", "codex", "--worktree", f"path:{sel}", "--dry-run")[1]
             self.assertIn(want, out)
+        linked2 = self.tmp / "a-linked2"  # made after the config was committed
+        self.git_in(a, "worktree", "add", "-q", "-b", "y", str(linked2))
+        self.assertEqual(self.cli("review", "23", "codex", "--worktree", f"path:{a}")[0], 0)
+        self.assertEqual(self.ledger_repos("23"), [str(a.resolve())])  # a checkout, never a git dir
+        code, out = self.cli("review", "23", "codex", "--worktree", f"path:{linked2}")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("max_launches: 1 (enforced)", out)
+        self.assertEqual(self.ledger_repos("23"), [str(a.resolve())])
+
+    def ledger_repos(self, task="22"):
+        d = self.tmp / "state" / "budget" / "ledgers"
+        return [json.loads(f.read_text()).get("repo")
+                for f in sorted(d.glob(wf.worktree_name(task) + "@*.json"))]
+
+    def test_an_unreadable_checkout_is_a_refusal_not_the_git_directorys_config(self):
+        gd = self.tmp / "gd"
+        gd.mkdir()
+        r = self.tmp / "r"
+        r.mkdir()
+        self.git_in(r, "init", "-q", "-b", "main", f"--separate-git-dir={gd / 's.git'}")
+        self.git_in(r, "commit", "-q", "--allow-empty", "-m", "i")
+        self.cap_config(r, 1)
+        self.assertEqual(self.cli("review", "22", "codex", "--worktree", f"path:{r}")[0], 0)
+        real = wf.subprocess.run
+
+        def flaky(argv, *a, **kw):
+            if "--show-toplevel" in argv:
+                raise subprocess.TimeoutExpired(argv, 30)
+            return real(argv, *a, **kw)
+        with mock.patch.object(wf.subprocess, "run", flaky):
+            code, out = self.cli("review", "22", "codex", "--worktree", f"path:{r}")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertEqual(self.launches(), 1)
+        self.assertEqual(self.ledger_repos(), [str(r.resolve())])
+
+    def test_a_bare_repository_uses_its_git_directory_as_the_checkout(self):
+        bare = self.tmp / "bare.git"
+        self.git_in(self.tmp, "init", "-q", "--bare", str(bare))
+        self.assertEqual(wf._repo_checkout(bare), bare.resolve())
+
+    def test_a_carriage_return_in_an_ordinary_path_keeps_its_old_ledger_name(self):
+        import hashlib
+        d = self.tmp / "plain\rcr"
+        d.mkdir()
+        self.git_in(d, "init", "-q", "-b", "main")
+        old = str(d.resolve()).replace("\r", "\n")  # what git() normalized it to
+        want = f"{wf.worktree_name('22')}@" + hashlib.sha256(old.encode()).hexdigest()[:8]
+        self.assertEqual(wf._task_scope("22", d), want)
+        self.assertEqual(wf._repo_checkout(d), d.resolve())  # the config and ctx use the true path
 
     def test_separate_git_dirs_have_separate_ledgers_and_configs(self):
         gd = self.tmp / "gd"

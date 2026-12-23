@@ -2603,18 +2603,24 @@ def _git_common_dir(here: Path) -> str | None:
 def _repo_root(repo: Path | None = None) -> Path | None:
     """The repository's identity for budgets, the same for every worktree of it: the parent of
     `<checkout>/.git` (the main checkout), else the git directory itself (a submodule's, a
-    separate git directory, a bare repository). A non-.git directory D hashes like a repository
-    whose git dir is D/.git; that needs a git directory holding a repository, and is accepted."""
+    separate git directory, a bare repository). For `<checkout>/.git` the name is the one older
+    versions hashed, line breaks inside it normalized as `git()` did, so ledgers keep counting.
+    A non-.git directory D hashes like a repository whose git dir is D/.git; that needs a git
+    directory holding a repository, and is accepted. A separate git directory that is itself
+    named `.git` is treated like `<checkout>/.git`: a known limit."""
     common = _git_common_dir((repo or Path.cwd()).resolve())
     if not common:
         return None
     c = Path(common)
-    return c.parent if c.name == ".git" else c
+    if c.name != ".git":
+        return c
+    return Path(common.replace("\r\n", "\n").replace("\r", "\n").strip()).parent
 
 
 def _repo_checkout(repo: Path | None = None) -> Path | None:
     """A checkout path for the repository of `repo` (ctx["repo"], the budget config's home):
-    the main checkout for <checkout>/.git, else the target's own toplevel, else the git dir."""
+    the main checkout for <checkout>/.git, else the target's own toplevel; the git directory
+    only when git reports a bare repository. A toplevel that cannot be read is a refusal."""
     here = (repo or Path.cwd()).resolve()
     common = _git_common_dir(here)
     if not common:
@@ -2622,8 +2628,21 @@ def _repo_checkout(repo: Path | None = None) -> Path | None:
     c = Path(common)
     if c.name == ".git":
         return c.parent
-    top = git_toplevel(here)
-    return Path(top) if top else c
+    def run(*argv):
+        try:
+            return subprocess.run(["git", "-C", str(here), "rev-parse", *argv],
+                                  capture_output=True, timeout=30, env=_no_git_env())
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise Refused(f"cannot find the checkout of {_visible(str(here))} "
+                          f"({type(exc).__name__}), so its budget is unknown; try again")
+    r = run("--show-toplevel")
+    out = os.fsdecode(r.stdout[:-1] if r.stdout.endswith(b"\n") else r.stdout)
+    if r.returncode == 0 and out:
+        return Path(out)
+    bare = run("--is-bare-repository")
+    if bare.returncode == 0 and bare.stdout.strip() == b"true":
+        return c
+    raise Refused(f"cannot find the checkout of {_visible(str(here))}, so its budget is unknown")
 
 
 def _repo_tag(root: Path | None) -> str:
