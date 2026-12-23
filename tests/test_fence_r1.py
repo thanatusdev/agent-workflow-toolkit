@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import os
 import re
 import shlex
@@ -229,6 +230,54 @@ echo "switch exit $?"
         self.handed_off_in(a, "t2")
         out = self.refused("switch", "t2", "claude", "--worktree", f"path:{a}")
         self.assertIn("task t1", out)
+
+
+class FailClosedTests(tf.FenceBase):
+    """Finding 3: another task's record that cannot be verified refuses a launch into a
+    worktree of the same repository, and only of that repository."""
+
+    def setUp(self):
+        super().setUp()
+        self.wt = self.started_new("t1")
+        self.handed_off_in(self.wt, "t2")
+
+    def switch_t2(self):
+        return self.refused("switch", "t2", "claude", "--worktree", f"path:{self.wt}")
+
+    def test_a_truncated_record_of_this_repository_refuses(self):
+        self.path("t1").write_text("{")
+        out = self.switch_t2()
+        self.assertIn("is unreadable", out)
+        self.assertIn("nothing was launched", out)
+        self.assertEqual(self.launches(), 1)
+
+    def test_an_unreadable_record_of_another_repository_does_not_block(self):
+        elsewhere = self.owners() / "t9@0badc0de.json"
+        elsewhere.write_text("{")
+        # t1 still holds the worktree: the refusal must name t1, not the foreign file
+        out = self.switch_t2()
+        self.assertIn("held by task t1", out)
+        self.assertNotIn("t9@0badc0de", out)
+
+    def test_a_partial_active_record_with_a_path_but_no_key_refuses(self):
+        doc = self.record("t1")
+        doc["current"].update(key=None, via="switch")
+        wf._write_owner(self.path("t1"), doc)
+        out = self.switch_t2()
+        self.assertIn("may be the one task t1 is creating", out)
+        self.assertEqual(self.launches(), 1)
+
+    def test_a_failing_listing_refuses(self):
+        real = os.listdir
+
+        def boom(p="."):
+            if str(p) == str(self.owners()):
+                raise PermissionError(13, "Permission denied")
+            return real(p)
+        with mock.patch.object(wf.os, "listdir", boom):
+            out = self.switch_t2()
+        self.assertIn("cannot list the ownership records", out)
+        self.assertEqual(self.launches(), 1)
 
 
 if __name__ == "__main__":
