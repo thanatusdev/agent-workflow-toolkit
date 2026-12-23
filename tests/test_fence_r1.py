@@ -488,31 +488,173 @@ echo "switch exit $?"
         self.assertIn("switch exit 2", nested)
         self.assertIn("may be the one task t1 is creating", nested)
         self.assertEqual(self.launches(), 1, nested)  # the start; the switch never launched
-        self.assertEqual(self.record("t1")["current"]["key"],
-                         wf._checkout(self.wts / "t1")[1])
+        self.assertIsNone(self.record("t1")["current"]["key"])  # provisional: aw never guesses
 
-    def test_an_unresolved_start_keeps_blocking_new_worktrees_with_a_working_recovery(self):
-        self.env["SHOW_FAIL"] = "1"
+    def test_a_provisional_start_blocks_new_worktrees_until_released_from_its_own(self):
         self.ok("start", "t1", "codex", "do", "it")
         self.assertIsNone(self.record("t1")["current"]["key"])
         new = self.wts / "t1"
         self.assertTrue(new.is_dir())  # create did succeed
-        self.handed_off_in(new, "t2")
         out = self.refused("switch", "t2", "claude", "--worktree", f"path:{new}")
-        self.assertIn("may be the one task t1 is creating", out)
+        self.assertIn("may be the one task t1 is creating", out)  # names the blocking task
         self.assertEqual(self.launches(), 1)
-        # the printed recovery works
-        cmd = re.search(r"(aw release t1 --worktree \S+ --apply)", out).group(1)
-        self.ok(*shlex.split(cmd)[1:])
+        # the printed --unbound recovery, run as printed, refuses to free a start that made one
+        unbound = printed_command(out, "aw release t1 --unbound")
+        code, refusal = self.cli(*unbound[1:])
+        self.assertEqual(code, wf.REFUSED, refusal)
+        self.assertIn("worktrees were created since", refusal)
+        self.assertIn(os.path.realpath(new), refusal)
+        self.assertEqual(self.record("t1")["current"]["status"], "active")
+        # the writer's own release, from its worktree, binds and frees it
+        self.handed_off_in(new, "t1")
+        self.assertEqual(self.record("t1")["current"]["key"], wf._checkout(new).key)
+        tw.git(new, "add", "-A")
+        tw.git(new, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q",
+               "-m", "handoff")
+        self.handed_off_in(new, "t2")
         self.ok("switch", "t2", "claude", "--worktree", f"path:{new}")
         self.assertEqual(self.launches(), 2)
 
-    def test_a_nonzero_create_still_tries_to_bind(self):
+    def test_a_nonzero_create_keeps_the_lease_provisional_with_a_working_recovery(self):
         self.env["CREATE_EXIT"] = "3"
         code, out = self.cli("start", "t1", "codex", "do", "it")
         self.assertEqual(code, wf.REFUSED, out)
+        self.assertIsNone(self.record("t1")["current"]["key"])
+        unbound = printed_command(out, "aw release t1 --unbound")
+        code, refusal = self.cli(*unbound[1:])  # it did create a worktree: not freed
+        self.assertEqual(code, wf.REFUSED, refusal)
+        self.assertIn(os.path.realpath(self.wts / "t1"), refusal)
+        self.handed_off_in(self.wts / "t1", "t1")  # the printed advice: release from there
+        self.assertEqual(self.record("t1")["current"]["status"], "released")
+
+    def test_a_start_that_failed_before_any_worktree_releases_unbound_as_printed(self):
+        self.env["PRE_FAIL"] = "1"
+        code, out = self.cli("start", "t1", "codex", "do", "it")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertFalse((self.wts / "t1").exists())
+        self.assertIsNone(self.record("t1")["current"]["key"])
+        unbound = printed_command(out, "aw release t1 --unbound")
+        dry = self.cli(*unbound[1:-1])  # the dry run first: exit 1, nothing written
+        self.assertEqual(dry[0], wf.CHANGES, dry[1])
+        self.assertEqual(self.record("t1")["current"]["status"], "active")
+        self.ok(*unbound[1:])
         cur = self.record("t1")["current"]
-        self.assertEqual(cur["key"], wf._checkout(self.wts / "t1")[1])
+        self.assertEqual((cur["status"], cur["worktree"], cur["key"], cur["stamp"], cur["handoff"]),
+                         ("released", None, None, None, None))
+        code, out = self.cli(*unbound[1:])  # again: already released, nothing to do
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("already released", out)
+        del self.env["PRE_FAIL"]
+        self.ok("start", "t1", "codex", "do", "it")  # no dead end: the task can start again
+        self.assertEqual(self.launches(), 1)
+
+    def test_a_failed_start_while_another_task_holds_main_is_not_a_dead_end(self):
+        self.started("t1")  # t1 is active on the main checkout
+        self.bind_started("t1", self.root)
+        self.env["PRE_FAIL"] = "1"
+        code, out = self.cli("start", "t2", "codex", "do", "it")
+        self.assertEqual(code, wf.REFUSED, out)
+        printed = printed_command(out, "aw release t2 --unbound")
+        self.ok(*printed[1:])  # works as printed although t1 holds the main checkout it names
+        self.assertEqual(self.record("t2")["current"]["status"], "released")
+        self.assertEqual(self.record("t1")["current"]["status"], "active")
+
+    def test_two_provisional_starts_release_in_either_order(self):
+        for order in ((1, 2), (2, 1)):
+            for t in ("t1", "t2"):
+                self.cleanup_task(t)
+            self.ok("start", "t1", "codex", "do", "it")
+            self.ok("start", "t2", "codex", "do", "it")  # t1 is still provisional
+            wt = {1: self.wts / "t1", 2: self.wts / "t2"}
+            for n in order:
+                self.handed_off_in(wt[n], f"t{n}")
+            for n in (1, 2):
+                cur = self.record(f"t{n}")["current"]
+                self.assertEqual((cur["status"], cur["key"]),
+                                 ("released", wf._checkout(wt[n]).key), order)
+
+    def cleanup_task(self, t):
+        d = self.wts / t
+        if d.exists():
+            tw.git(self.root, "worktree", "remove", "--force", str(d))
+            tw.git(self.root, "branch", "-D", f"task/{t}")
+        if self.path(t).exists():
+            self.path(t).unlink()
+
+    def test_a_later_provisional_start_names_the_blocking_task_and_its_release(self):
+        self.ok("start", "t1", "codex", "do", "it")
+        self.ok("start", "t2", "codex", "do", "it")
+        self.handed_off_in(self.wts / "t2", "t3")
+        out = self.refused("switch", "t3", "claude", "--worktree", f"path:{self.wts / 't2'}")
+        self.assertIn("task t1", out)  # t1 began first: this worktree is newer than its start
+        self.assertIn("aw release t1 --unbound", out)
+
+    def test_an_unbound_release_is_refused_while_the_launch_runs(self):
+        import fcntl
+        self.env["PRE_FAIL"] = "1"
+        self.cli("start", "t1", "codex", "do", "it")
+        doc = self.record("t1")
+        doc["current"]["launch"] = "pending"
+        wf._write_owner(self.path("t1"), doc)
+        fd = os.open(wf._launch_path(self.path("t1")), os.O_RDWR | os.O_CREAT)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        out = self.refused("release", "t1", "--unbound", "--apply")
+        self.assertIn("being launched by another aw process", out)
+        self.assertEqual(self.record("t1")["current"]["status"], "active")
+        fcntl.flock(fd, fcntl.LOCK_UN)  # the launcher is gone: recoverable
+        self.ok("release", "t1", "--unbound", "--apply")
+
+    def test_an_unbound_release_that_cannot_tell_needs_a_person(self):
+        self.env["PRE_FAIL"] = "1"
+        self.cli("start", "t1", "codex", "do", "it")
+        doc = self.record("t1")
+        doc["current"]["existing"] = None  # the worktrees that existed were not recorded
+        wf._write_owner(self.path("t1"), doc)
+        out = self.refused("release", "t1", "--unbound", "--apply")
+        self.assertIn("cannot tell whether this start made a worktree", out)
+        out = self.refused("release", "t1", "--unbound", "--force", "--apply")  # no terminal
+        self.assertIn("needs a person at a terminal", out)
+        self.assertEqual(self.record("t1")["current"]["status"], "active")
+        tf.ForceTests.person(self, "t1")
+        self.ok("release", "t1", "--unbound", "--force", "--apply")
+        self.assertEqual(self.record("t1")["current"]["status"], "released")
+
+    def test_unbound_is_only_for_a_start_without_a_worktree(self):
+        wt = self.started_new("t1")  # bound to its worktree
+        out = self.refused("release", "t1", "--unbound", "--apply")
+        self.assertIn("not a start lease without a worktree", out)
+        self.assertIn(f"--worktree path:{os.path.realpath(wt)}", out)
+        self.refused("release", "t1", "--force", "--apply")  # --force only goes with --unbound
+        self.assertEqual(self.record("t1")["current"]["status"], "active")
+
+    def test_a_release_cannot_bind_a_worktree_another_task_holds(self):
+        self.ok("start", "t1", "codex", "do", "it")
+        d = self.wts / "t1"
+        other = wfowner.lease("1123456789abcdef", "start", "implementer", "claude", None, None,
+                              "name:t2", *wf._checkout(d)[:2], "br-t1", "a" * 40, 1)
+        common = wf._checkout(self.root).common
+        wf._write_owner(self.path("t2"), wfowner.acquire(
+            None, other, "t2", wf._owner_scope("t2", common), common))
+        before = self.path("t1").read_bytes()
+        hf = d / "docs/agent/tasks/t1/HANDOFF.md"
+        hf.parent.mkdir(parents=True)
+        hf.write_text("branch: task/t1\nHEAD: " + wf.git(d, "rev-parse", "HEAD")[:9] + "\n")
+        out = self.refused("release", "t1", "--worktree", f"path:{d}", "--handoff", str(hf),
+                           "--apply")
+        self.assertIn("held by task t2", out)
+        self.assertEqual(self.path("t1").read_bytes(), before)
+
+    def test_a_release_from_an_old_checkout_cannot_stand_for_a_worktree_the_start_made(self):
+        self.ok("start", "t1", "codex", "do", "it")  # made wts/t1, still unbound
+        hf = self.root / "HANDOFF.md"
+        hf.write_text("branch: main\nHEAD: " + wf.git(self.root, "rev-parse", "HEAD")[:9] + "\n")
+        before = self.path("t1").read_bytes()
+        out = self.refused("release", "t1", "--worktree", f"path:{self.root}", "--handoff",
+                           str(hf), "--apply")
+        self.assertIn("existed before task t1's start began", out)
+        self.assertIn("worktrees created since", out)  # names the one it did make
+        self.assertEqual(self.path("t1").read_bytes(), before)
 
     def test_worktrees_that_existed_stay_usable_and_other_starts_proceed(self):
         old = self.new_worktree("old")
@@ -523,36 +665,6 @@ echo "switch exit $?"
         self.ok("switch", "t2", "claude", "--worktree", f"path:{old}")  # existed at t1's start
         self.ok("start", "t3", "codex", "other")  # a parallel start is not fenced by t1
         self.assertEqual(self.launches(), 3)
-
-    def test_binding_refuses_a_checkout_that_existed_before_the_start(self):
-        old = self.new_worktree("t1")  # `worktree show name:t1` will name an existing checkout
-        (self.bin / "orca").write_text(tf.BINDING_ORCA.replace(
-            '"$GIT" -C "$ROOT" worktree add -q -b "$br" "$d" || exit 1', 'true'))
-        out = self.ok("start", "t1", "codex", "do", "it")
-        cur = self.record("t1")["current"]
-        self.assertIsNone(cur["key"])
-        self.assertIn("existed before", out)
-        self.assertIn("aw release t1 --worktree", out)
-
-    def test_binding_checks_cross_task_conflicts(self):
-        # t2 ends up active on the new worktree (as a forced lease would); t1's bind must not
-        # take it silently
-        fence = wf._Fence(self.env, self.home, "t1", wf._owner_scope("t1", wf._checkout(self.root).common),
-                          wf._checkout(self.root).common,
-                          "start", "implementer", "codex", None, None, "name:t1", "br-t1")
-        fence.check(False)
-        reserve = fence.wrap(None)
-        reserve()
-        d = self.new_worktree("t1")
-        other = wfowner.lease("1123456789abcdef", "start", "implementer", "claude", None, None,
-                              "name:t2", *wf._checkout(d)[:2], "br-t1", "a" * 40, 1)
-        wf._write_owner(self.path("t2"), wfowner.acquire(
-            None, other, "t2", wf._owner_scope("t2", wf._checkout(self.root).common), wf._checkout(self.root).common))
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            fence.after(0)
-        self.assertIsNone(self.record("t1")["current"]["key"])
-        self.assertIn("held by task t2", out.getvalue())
 
     def test_past_the_bound_every_new_worktree_is_refused(self):
         a, b = self.new_worktree("a"), self.new_worktree("b")
@@ -1178,15 +1290,25 @@ class RecoveryCommandTests(tf.FenceBase):
         self.assertEqual(code, wf.OK, out)
         self.assertEqual(self.launches(), launches + 1)
 
-    def test_an_unresolved_start_keeps_its_selector_in_the_hint(self):
+    def test_a_failed_start_prints_a_recovery_that_runs_as_printed(self):
         self.real_orca()
-        self.env["SHOW_FAIL"] = "1"
+        self.env["PRE_FAIL"] = "1"
+        code, out = self.cli("start", "t1", "codex", "do", "it")
+        self.assertEqual(code, wf.REFUSED, out)
+        argv = printed_command(out, "aw release t1 --unbound")
+        self.assertEqual(argv[argv.index("--worktree") + 1], "path:" + os.path.realpath(self.weird))
+        self.run_printed(argv)  # the path has spaces and a `$(`: quoted, nothing runs
+        self.assertEqual(self.record("t1")["current"]["status"], "released")
+
+    def test_an_unreleased_start_says_how_to_release_it(self):
+        self.real_orca()
         self.ok("start", "t1", "codex", "do", "it")
         code, out = self.cli("start", "t1", "codex", "again")
         self.assertEqual(code, wf.REFUSED, out)
         self.assertNotIn("path:name:", out)
-        argv = printed_command(out, "aw release")
-        self.assertEqual(argv[argv.index("--worktree") + 1], "name:t1")
+        self.assertIn("aw release t1 --handoff", out)  # the writer's, run in its worktree
+        argv = printed_command(out, "aw release t1 --unbound")
+        self.assertEqual(argv[argv.index("--worktree") + 1], "path:" + os.path.realpath(self.weird))
 
     def test_an_active_writers_hints_quote_the_path(self):
         top = os.path.realpath(self.started_new("t1"))
@@ -1199,17 +1321,15 @@ class RecoveryCommandTests(tf.FenceBase):
 
     def test_the_unbound_start_hints_quote_their_paths(self):
         self.real_orca()
-        self.env["SHOW_FAIL"] = "1"
         self.ok("start", "t1", "codex", "do", "it")
         new = self.wts / "t1"
-        self.handed_off_in(new, "t2")
         out = self.refused("switch", "t2", "claude", "--worktree", f"path:{new}")
-        first = printed_command(out, "aw release t1")
-        second = printed_command(out, "aw release t1", 1)
-        self.assertEqual(first[first.index("--worktree") + 1], "path:" + os.path.realpath(new))
-        self.assertEqual(second[second.index("--worktree") + 1],
-                         "path:" + os.path.realpath(self.weird))
-        self.run_printed(second)
+        argv = printed_command(out, "aw release t1 --unbound")
+        self.assertEqual(argv[argv.index("--worktree") + 1], "path:" + os.path.realpath(self.weird))
+        code, refusal = self.cli(*argv[1:])  # a worktree was made: refused, and nothing ran
+        self.assertEqual(code, wf.REFUSED, refusal)
+        self.assertIn(os.path.realpath(new), refusal)
+        self.assertFalse((self.weird / "pwned").exists() or Path("pwned").exists())
 
 
 class RecordInvariantTests(tf.FenceBase):

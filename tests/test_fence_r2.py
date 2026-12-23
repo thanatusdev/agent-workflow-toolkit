@@ -158,8 +158,8 @@ class PinnedCheckoutTests(OwnerFiles):
 
 
 class StartBindingTests(OwnerFiles):
-    """RC4 (F3): a start binds to the checkout the name lookup gave only when git shows it is the
-    one the start made; the lease records the branch and HEAD observed there."""
+    """RC4 (F3), then review round 3: a start never guesses which worktree it made, by name,
+    listing or branch. The lease stays provisional until a release names the worktree."""
 
     def setUp(self):
         super().setUp()
@@ -186,31 +186,37 @@ class StartBindingTests(OwnerFiles):
         self.assertIn("may be the one task t1 is creating", out)
         self.assertEqual(self.launches(), 1)
 
-    def test_a_suffixed_branch_binds_as_observed_when_the_requested_one_existed(self):
+    def test_a_suffixed_branch_binds_nothing_either(self):
         tw.git(self.root, "branch", "task/t1")
         self.other_orca(True)
-        self.env.pop("SHOW_PATH", None)
         self.ok("start", "t1", "codex", "do", "it")
         cur = self.record("t1")["current"]
-        self.assertEqual(cur["branch"], "task/t1-2")
-        self.assertEqual(cur["key"], wf._checkout(self.wts / "t1").key)
-        self.assertIsNone(cur["existing"])
-        self.assertEqual(cur["base"], wf.git(self.wts / "t1", "rev-parse", "HEAD"))
-        self.assertRegex(cur["base"], r"^[0-9a-f]{40}$")
+        self.assertEqual((cur["key"], cur["worktree"]), (None, None))
 
-    def test_a_suffixed_branch_does_not_bind_when_the_requested_one_did_not_exist(self):
+    def test_a_branch_taken_by_another_checkout_cannot_be_bound_by_name(self):
+        """Review 3.3: a pre-existing branch checked out in a second worktree made during the
+        create, with the lookup returning that one: nothing binds, so two tasks cannot be
+        switched into the writer's real checkout."""
+        tw.git(self.root, "branch", "task/t1")
         self.other_orca(True)
-        out = self.ok("start", "t1", "codex", "do", "it")
-        cur = self.record("t1")["current"]
-        self.assertIsNone(cur["key"])
-        self.assertIn("its branch is task/t1-2, not the requested task/t1", out)
-
-    def test_the_exact_branch_binds_and_records_the_base(self):
+        nested = self.tmp / "nested.sh"
+        nested.write_text('"$GIT" -C "$ROOT" worktree add -q "$WTS/other" task/t1\n')
+        self.env.update(NESTED=str(nested), NEST_OUT=str(self.tmp / "nest.out"),
+                        SHOW_PATH=str(self.wts / "other"))
         self.ok("start", "t1", "codex", "do", "it")
+        self.assertIsNone(self.record("t1")["current"]["key"])
+        self.handed_off_in(self.wts / "t1", "t2")
+        out = self.refused("switch", "t2", "claude", "--worktree", f"path:{self.wts / 't1'}")
+        self.assertIn("task t1", out)
+        self.assertEqual(self.launches(), 1)
+
+    def test_the_exact_branch_does_not_bind_and_the_release_records_the_base(self):
+        self.ok("start", "t1", "codex", "do", "it")
+        self.assertIsNone(self.record("t1")["current"]["key"])
+        self.handed_off_in(self.wts / "t1", "t1")  # the writer releases from its worktree
         cur = self.record("t1")["current"]
         self.assertEqual((cur["branch"], cur["key"]),
                          ("task/t1", wf._checkout(self.wts / "t1").key))
-        self.assertEqual(cur["base"], wf.git(self.wts / "t1", "rev-parse", "HEAD"))
 
 
 class VerdictTests(OwnerFiles):

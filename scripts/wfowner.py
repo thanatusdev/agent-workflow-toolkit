@@ -106,8 +106,11 @@ def _check_lease(c, ended: bool) -> None:
         _fail("a lease made by release is released")
     if type(c["forced"]) is not bool or c["session"] is not None:
         _fail("forced or session is not valid")
-    if (c["status"] == "released") != (c["stamp"] is not None):
-        _fail("stamp must be present exactly when the lease is released")
+    if c["status"] != "released" and c["stamp"] is not None:
+        _fail("only a released lease has a stamp")
+    if c["status"] == "released" and c["stamp"] is None and (
+            c["worktree"] is not None or c["via"] != "start" or c["handoff"] is not None):
+        _fail("a released lease has a stamp, unless it is a start that made no worktree")
     if c["status"] == "released" and c["released_at"] is None:
         _fail("a released lease has no released_at")
     if c["released_at"] is not None and c["released_at"] < c["acquired_at"]:
@@ -226,15 +229,25 @@ def release(doc: dict, lease_id: str, stamp: dict, handoff: dict | None, now: in
                                   branch=stamp["branch"], released_at=int(now)))
 
 
+def release_unbound(doc: dict, lease_id: str, now: int) -> dict:
+    """Yield a `start` lease that never learned its worktree: the start made none. It has no
+    stamp and no handoff (there is nothing to hand over)."""
+    cur = _own(doc, lease_id)
+    if cur["via"] != "start" or cur["key"] is not None or cur["status"] != "active":
+        raise Conflict("not an unbound start lease")
+    return dict(doc, current=dict(cur, status="released", stamp=None, handoff=None,
+                                  existing=None, released_at=int(now)))
+
+
 def mark(doc: dict, lease_id: str, launch: str) -> dict:
     return dict(doc, current=dict(_own(doc, lease_id), launch=launch))
 
 
 def bind(doc: dict, lease_id: str, worktree: str, key: str, branch: str | None,
          base: str | None = None) -> dict:
-    """Record which worktree a `start` lease launched into, once it is known. The branch is the
-    one observed there (not the one requested: Orca may suffix a taken name); `base` is the
-    observed HEAD, kept as it was when none is given."""
+    """Record which worktree a `start` lease belongs to, once a release names it (aw never
+    guesses it). The branch is the one observed there (Orca may suffix a taken name); `base` is
+    the observed HEAD, kept as it was when none is given."""
     cur = _own(doc, lease_id)
     return dict(doc, current=dict(cur, worktree=worktree, key=key, existing=None, branch=branch,
                                   base=base if base is not None else cur["base"]))

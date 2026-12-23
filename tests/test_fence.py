@@ -43,6 +43,7 @@ case "$2" in
       shift
     done
     d="$WTS/$name"
+    [ -n "$PRE_FAIL" ] && exit 1
     "$GIT" -C "$ROOT" worktree add -q -b "$br" "$d" || exit 1
     echo "==LAUNCH==" >> "$ORCA_LOG"
     [ -n "$NESTED" ] && /bin/sh "$NESTED" "$d" >> "$NEST_OUT" 2>&1
@@ -95,7 +96,18 @@ class FenceBase(tw.Base):
         """aw start with a fake orca that really creates the worktree; returns its path."""
         self.real_orca()
         self.ok("start", task, agent, "do", "it")
+        self.bind_started(task, self.wts / wf.worktree_name(task))
         return self.wts / task
+
+    def bind_started(self, task, d):
+        """What the writer's own `aw release` from its worktree does to a provisional start
+        lease before the lease is released: it names the worktree (aw never guesses it)."""
+        path = self.path(task)
+        doc = wf._read_owner(path)
+        ck = wf._checkout(d)
+        wf._write_owner(path, wfowner.bind(doc, doc["current"]["lease"], ck.top, ck.key,
+                                           wf.git(d, "branch", "--show-current"),
+                                           wf.git(d, "rev-parse", "HEAD")))
 
     def handed_off_in(self, d, task, held=False):
         """Release `task` in `d`. `held`: while another task still holds `d`, which release now
@@ -182,7 +194,7 @@ class DuplicateWriterTests(FenceBase):
         orca = self.bin / "orca"  # `worktree show` finds nothing
         orca.write_text(FAKE_ORCA.replace(tw.SHOW_OK, '[ "$2" = show ] && exit 1'))
         out = self.ok("start", "t1", "codex", "x")
-        self.assertIn("was not bound to the lease", out)
+        self.assertIn("lease stays provisional", out)
         cur = self.record("t1")["current"]
         self.assertEqual((cur["status"], cur["launch"], cur["worktree"], cur["key"]),
                          ("active", "started", None, None))
