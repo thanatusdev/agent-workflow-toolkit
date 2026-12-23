@@ -513,6 +513,10 @@ class ThirdReview(SpillBase):
         import signal
         import threading
         import time
+        # The parent may have SIGINT ignored (nohup, some CI); install Python's handler so the
+        # poke below interrupts, and so "restored" means restored to this handler.
+        before = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, before)
         ready = self.tmp / "ready"
         body = ("import signal,sys,time\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\n"
                 "sys.stdout.write('AAAA');sys.stdout.flush()\n"

@@ -408,7 +408,7 @@ Who writes and who reviews, in any direction (here Codex writes, Claude reviews)
 
 ## Tests and demo
 ```sh
-python3 -m unittest discover -s tests -v   # 84 tests, temp dirs + fake HOME, never your real config
+python3 -m unittest discover -s tests -v   # temp dirs + fake HOME, never your real config
 sh examples/run_demo.sh                    # every command on throwaway fixtures
 ```
 
