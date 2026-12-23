@@ -280,5 +280,70 @@ class FailClosedTests(tf.FenceBase):
         self.assertEqual(self.launches(), 1)
 
 
+class PinnedTargetTests(tf.FenceBase):
+    """Finding 5: a switch launches into the checkout it checked, and rechecks that identity
+    when it reserves; two repositories whose names differ by a trailing space stay apart."""
+
+    def setUp(self):
+        super().setUp()
+        self.a = self.started_new("t1")  # released below: free for t1 to come back to
+        self.handed_off_in(self.a, "t1")
+        self.b = self.started_new("t2")  # t2 is active here
+        (self.bin / "orca").write_text(tf.FAKE_ORCA)  # logs every argument of a launch
+        self.alias = self.tmp / "alias"
+        os.symlink(self.a, self.alias)
+
+    def during_reserve(self, action):
+        """Run `action` after the check and before the lease is reserved (the race window)."""
+        real = wf._Fence.wrap
+
+        def wrap(fence, budget_reserve):
+            reserve = real(fence, budget_reserve)
+
+            def raced():
+                action()
+                return reserve()
+            return raced
+        return mock.patch.object(wf._Fence, "wrap", wrap)
+
+    def last_selector(self):
+        args = self.log.read_text().split("==LAUNCH==\n")[-2].split("\n--\n")
+        return args[args.index("--worktree") + 1]
+
+    def retarget(self):
+        os.unlink(self.alias)
+        os.symlink(self.b, self.alias)
+
+    def test_the_launch_goes_to_the_checked_path_not_the_mutable_alias(self):
+        with self.during_reserve(self.retarget):
+            out = self.ok("switch", "t1", "claude", "--worktree", f"path:{self.alias}")
+        self.assertEqual(self.last_selector(), f"path:{os.path.realpath(self.a)}", out)
+
+    def test_a_checkout_replaced_before_the_reservation_is_refused(self):
+        def swap():
+            os.rename(self.a, f"{self.a}.old")
+            os.symlink(self.b, self.a)  # the checked path now names t2's checkout
+        before = self.launches()
+        with self.during_reserve(swap):
+            out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.a}")
+        self.assertIn("changed while this command ran", out)
+        self.assertEqual(self.launches(), before)
+        self.assertEqual(self.record("t1")["current"]["status"], "released")
+
+    def test_a_name_selector_launches_where_it_was_checked(self):
+        # `active` style selectors: orca resolves them at call time, so aw must pass the path
+        (self.bin / "orca").write_text(tf.FAKE_ORCA.replace(
+            tw.SHOW_OK, f'[ "$2" = show ] && {{ printf \'{{"result": {{"worktree": {{"path": '
+            f'"%s"}}}}}}\' "{self.a}"; exit 0; }}'))
+        self.ok("switch", "t1", "claude", "--worktree", "name:whatever")
+        self.assertEqual(self.last_selector(), f"path:{os.path.realpath(self.a)}")
+
+    def test_a_trailing_space_in_a_checkout_name_is_kept(self):
+        d = self.tmp / "repo "
+        d.mkdir()
+        tw.git(d, "init", "-q", "-b", "main")
+        self.assertEqual(wf._worktree_identity(d)[0], os.path.realpath(d))
+
+
 if __name__ == "__main__":
     unittest.main()

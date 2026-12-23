@@ -3236,6 +3236,8 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
         fence.check(target, args.dry_run)
         reserve = fence.wrap(reserve)
         prompt += fence.note
+        if fence.top:  # launch where the checks ran: a name, alias or `active` may move
+            selector = "path:" + fence.top
     # An agent's own workspace is "current"; a derived name:<worktree> may not exist.
     cmd = None if supervised else _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
     if role_line:
@@ -3559,7 +3561,10 @@ def _worktree_identity(path) -> tuple[str, str]:
     inode of top, so symlinks, subdirectories and case variants of one checkout meet. Nested
     repos and submodules have their own toplevel, so they are separate. Device numbers can
     change when a volume is remounted."""
-    top = _own_git_text(Path(path), "rev-parse", "--show-toplevel")
+    r = _own_git(Path(path), "rev-parse", "--show-toplevel")
+    top = None
+    if r is not None and r.returncode == 0:  # drop only the newline: a name may end in spaces
+        top = os.fsdecode(r.stdout[:-1] if r.stdout.endswith(b"\n") else r.stdout) or None
     if not top:
         raise Refused(f"cannot read the worktree state of {_visible(path)} (not a git "
                       "checkout); nothing was recorded or launched.")
@@ -4094,6 +4099,10 @@ class _Fence:
                                   f"command ran (now: "
                                   f"{_lease_line(doc['current']) if doc else 'none'}); nothing "
                                   "was launched. Rerun it.")
+                if self.top is not None and _worktree_identity(self.top) != (self.top, self.key):
+                    raise Refused(f"the worktree {_visible(self.top)} changed while this command "
+                                  "ran (it no longer names the checkout that was checked); "
+                                  "nothing was launched. Rerun it.")
                 _cross_task(self.home, self.env, self.key, self.path, self.repo, self.top)
                 if self.via == "start":
                     self.existing = self._existing_worktrees()
