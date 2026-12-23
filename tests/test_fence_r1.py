@@ -808,6 +808,49 @@ class HandoffUseTimeTests(tf.FenceBase):
         self.assertEqual(self.launches(), self.before)
         self.assertEqual(self.status()[1]["matches"], "no")
 
+    def test_a_handoff_through_a_symlinked_directory_inside_the_worktree_is_refused(self):
+        os.symlink(self.h.parent, self.wt / "p")
+        before = self.record()
+        out = self.refused("release", "t1", "--worktree", f"path:{self.wt}", "--handoff",
+                           str(self.wt / "p" / "HANDOFF.md"), "--apply")
+        self.assertIn("HANDOFF.md path inside the worktree", out)
+        self.assertEqual(self.record(), before)
+        # a link back at the worktree root is a symlink component too
+        os.symlink(self.wt, self.wt / "root")
+        self.refused("release", "t1", "--worktree", f"path:{self.wt}", "--handoff",
+                     str(self.wt / "root" / "docs/agent/tasks/t1/HANDOFF.md"), "--apply")
+        # the same file by its plain path still releases
+        os.unlink(self.wt / "p")
+        os.unlink(self.wt / "root")
+        self.ok("release", "t1", "--worktree", f"path:{self.wt}", "--handoff", str(self.h),
+                "--apply")
+
+    def test_the_default_handoff_behind_a_symlinked_directory_is_refused_on_the_legacy_path(self):
+        real = self.wt / "real_t3"
+        real.mkdir()
+        head = wf.git(self.wt, "rev-parse", "HEAD")[:9]
+        # the tree is dirty (t1's own handoff is untracked), so the handoff says so
+        (real / "HANDOFF.md").write_text(
+            f"branch: {wf.git(self.wt, 'branch', '--show-current')}\n"
+            f"HEAD: {head} dirty: docs/agent/tasks/t1/HANDOFF.md\n")
+        t3 = self.wt / "docs/agent/tasks/t3"
+        os.symlink(real, t3)
+        before = self.launches()
+        out = self.refused("switch", "t3", "claude", "--worktree", f"path:{self.wt}")
+        self.assertIn("HANDOFF.md path inside the worktree", out)
+        self.assertEqual(self.launches(), before)
+        os.unlink(t3)
+        os.rename(real, t3)
+        self.ok("switch", "t3", "claude", "--worktree", f"path:{self.wt}")
+
+    def test_a_handoff_path_that_is_not_printable_is_refused(self):
+        odd = self.wt / "a\nownership: FORGED.md"
+        odd.write_text(self.h.read_text())
+        out = self.refused("release", "t1", "--worktree", f"path:{self.wt}", "--handoff", str(odd),
+                           "--apply")
+        self.assertIn("HANDOFF.md path inside the worktree", out)
+        self.assertNotIn("\nownership: FORGED", out)
+
     def test_a_regular_handoff_still_matches_and_switches(self):
         self.assertEqual(self.status()[1]["matches"], "yes")
         self.assertEqual(self.switch()[0], wf.OK)
@@ -869,6 +912,16 @@ class GitHubHandoffOriginTests(tf.FenceBase):
     def test_a_host_that_only_ends_in_github_com_does_not_qualify(self):
         for url in ("https://notgithub.com/o/r.git", "git@notgithub.com:o/r.git",
                     "https://example.com/github.com/o/r.git"):
+            tw.git(self.root, "remote", "set-url", "origin", url)
+            code, out = self.release()
+            self.assertEqual(code, wf.REFUSED, (url, out))
+
+    def test_a_url_whose_authority_is_hidden_behind_a_query_or_fragment_does_not_qualify(self):
+        for url in ("https://example.org?@github.com/o/r.git", "https://example.org#@github.com/o/r.git",
+                    "https://github.com/o/r.git?x=1", "https://github.com/o/r.git#x",
+                    "https://example.org/x@github.com/o/r.git", "https://@/o/r.git",
+                    "git@github.com@example.org:o/r.git", "git@example.org?@github.com:o/r.git",
+                    "git@github.com:o/r.git#x", "https://github.com:bad/o/r.git"):
             tw.git(self.root, "remote", "set-url", "origin", url)
             code, out = self.release()
             self.assertEqual(code, wf.REFUSED, (url, out))
@@ -1095,23 +1148,21 @@ class PreviewEscapeTests(tf.FenceBase):
     """Finding 15: the printed command preview shows control characters escaped; the argument
     sent to orca is the real one."""
 
-    def test_an_escape_in_a_handoff_name_is_shown_escaped_and_sent_unchanged(self):
+    def test_a_handoff_name_with_a_control_character_is_refused_not_previewed(self):
+        """Round 2 (15a): a handoff path that is not printable cannot reach a preview or a
+        printed command at all; release refuses it, whatever the character."""
         wt = self.root
         self.started()
         d = wt / "notes"
         d.mkdir()
-        h = d / "H\x1b[31m\x07\rred.md"
-        h.write_text(f"branch: main\nHEAD: {wf.git(wt, 'rev-parse', 'HEAD')[:9]}\n")
-        self.ok("release", "t1", "--worktree", f"path:{wt}", "--handoff", str(h), "--apply")
-        for extra in (("--dry-run",), ()):
-            out = self.ok("switch", "t1", "claude", "--worktree", f"path:{wt}", *extra)
+        for name in ("H\x1b[31m\x07\rred.md", "a\nb.md"):
+            h = d / name
+            h.write_text(f"branch: main\nHEAD: {wf.git(wt, 'rev-parse', 'HEAD')[:9]}\n")
+            out = self.refused("release", "t1", "--worktree", f"path:{wt}", "--handoff", str(h),
+                               "--apply")
             for ch in ("\x1b", "\x07", "\r"):
                 self.assertNotIn(ch, out, repr(ch))
-            self.assertIn("\\x1b[31m", out)
-            self.assertIn("Take over task t1.", out)  # the prompt's own newlines still show
-        with open(self.log, newline="") as fh:  # raw: a CR must not be read back as a newline
-            sent = fh.read()
-        self.assertIn("H\x1b[31m\x07\rred.md", sent)
+        self.assertEqual(self.launches(), 1)
 
 
 class StatusAndReleaseViewTests(tf.FenceBase):

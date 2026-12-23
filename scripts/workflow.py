@@ -28,7 +28,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # the wfgraph package sits next to this file
 _dwb = sys.dont_write_bytecode
@@ -3728,9 +3728,7 @@ def _worktree_stamp(top: str, exclude: str | None = None) -> dict:
 
 # ----- handoff matching, leases and `aw release`
 GITHUB_COMMENT_RE = wfowner.GITHUB_COMMENT_RE
-_ORIGIN_URL_RE = re.compile(
-    r"(?:[a-z][a-z0-9+.-]*://(?:[^/@]*@)?(?P<h1>[^/:@]+)(?::[0-9]*)?/|"
-    r"(?:[^/@:]+@)?(?P<h2>[^/:@]+):)(?P<path>[^:]+)", re.I)
+_SCP_ORIGIN_RE = re.compile(r"(?:[^/@:?#]+@)?(?P<host>[^/@:?#]+):(?P<path>[^:?#@]+)")
 
 
 def _github_origin(top: str) -> tuple[str, str] | None:
@@ -3738,13 +3736,25 @@ def _github_origin(top: str) -> tuple[str, str] | None:
     such as legacy.github.com) and its path is exactly owner/repo; else None. Local: reads the
     configured URL, no network."""
     url = _own_git_text(Path(top), "remote", "get-url", "origin")
-    m = _ORIGIN_URL_RE.fullmatch(url or "")
-    if not m:
-        return None
-    host = (m.group("h1") or m.group("h2")).lower()
+    url = url or ""
+    if re.match(r"[a-z][a-z0-9+.-]*://", url, re.I):
+        try:
+            u = urlsplit(url)
+            host, path = u.hostname, u.path
+            u.port  # noqa: B018 -- raises ValueError on a bad port
+        except ValueError:
+            return None
+        if not host or u.query or u.fragment or "?" in url or "#" in url or "@" in path:
+            return None
+    else:
+        m = _SCP_ORIGIN_RE.fullmatch(url)
+        if not m:
+            return None
+        host, path = m.group("host"), m.group("path")
+    host = host.lower()
     if host != "github.com" and not host.endswith(".github.com"):
         return None
-    path = m.group("path").strip("/")
+    path = path.strip("/")
     path = path[:-4] if path.endswith(".git") else path
     parts = path.split("/")
     if len(parts) != 2 or not all(parts) or any(c.isspace() for c in path):
@@ -3801,8 +3811,28 @@ def _local_handoff(path_arg: str, top: str, task: str) -> tuple[str, str, bytes]
     realtop = os.path.realpath(top)
     cand = os.path.abspath(path_arg)
     real = os.path.realpath(cand)
-    if os.path.islink(cand) or not (real + os.sep).startswith(realtop + os.sep) or real == realtop:
+    if not cand.isprintable() or not real.isprintable() or \
+            not (real + os.sep).startswith(realtop + os.sep) or real == realtop:
         raise bad
+    # The path as written must reach the worktree without a symlink below it: walk up to the
+    # first ancestor that is the worktree, then lstat every component down to the file.
+    chain, anc = [], cand
+    while os.path.realpath(anc) != realtop:
+        chain.append(anc)
+        parent = os.path.dirname(anc)
+        if parent == anc:
+            raise bad
+        anc = parent
+    try:
+        if any(stat.S_ISLNK(os.lstat(c).st_mode) for c in chain):
+            raise bad
+        # An alias of the worktree itself is fine when it lives outside it; a link inside it that
+        # points back at the root (p -> .) is a symlink component too.
+        if os.path.islink(anc) and (os.path.realpath(os.path.dirname(anc)) + os.sep).startswith(
+                realtop + os.sep):
+            raise bad
+    except OSError:
+        raise bad from None
     try:
         st = os.lstat(real)
         if not stat.S_ISREG(st.st_mode) or st.st_size > HANDOFF_MAX:
