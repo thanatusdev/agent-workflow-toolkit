@@ -3525,24 +3525,83 @@ def _unlink_owner(path: Path) -> None:
 
 
 # Git run on a checkout the ownership code does not trust: never a program its repo-local config
-# names. fsmonitor and hooks are off, and every filter driver defined in the repository's own
-# (local or worktree) config, or in a file that config includes, is emptied. Filters from the
-# user's global and system config are theirs and stay.
-FILTER_KEY = re.compile(r"filter\.(.+)\.(clean|smudge|process|required)", re.I | re.S)
+# names, never a repository or config the caller's environment redirects it to. Everything is
+# passed through the environment, not `-c`: git parses `-c a.b=c` at the first `=`, so a driver
+# whose name contains one could not be addressed. fsmonitor, hooks and submodule recursion are
+# off, and every filter driver defined in the repository's own (local or worktree) config, or in
+# a file that config includes, is emptied. Filters from the user's global and system config are
+# theirs and stay.
+FILTER_KEY = re.compile(r"filter\..+\.(clean|smudge|process|required)", re.I | re.S)
+_GIT_SCRUB = frozenset((
+    "GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY "
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_CEILING_DIRECTORIES "
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT "
+    "GIT_EXTERNAL_DIFF GIT_ATTR_SOURCE").split())
+_GIT_CONFIG_ENV = re.compile(r"GIT_CONFIG_(KEY|VALUE)_[0-9]+")
+_GIT_BASE_CONFIG = (("core.fsmonitor", "false"), ("core.hooksPath", os.devnull),
+                    ("submodule.recurse", "false"))
 
 
-def _own_git_argv(cwd, *argv: str, conf: tuple = ()) -> list[str]:
-    return ["git", "-C", str(cwd), "--no-optional-locks", "-c", "core.fsmonitor=false",
-            "-c", f"core.hooksPath={os.devnull}",
-            *[a for c in conf for a in ("-c", c)], *argv]
+def _git_env(pairs: tuple) -> dict:
+    """The caller's environment without what redirects git or injects config, plus the local-only
+    settings and `pairs` of config as GIT_CONFIG_* (the highest-precedence scope)."""
+    env = {k: v for k, v in os.environ.items()
+           if k not in _GIT_SCRUB and not _GIT_CONFIG_ENV.fullmatch(k)}
+    env.update(GIT_LOCAL_ENV)
+    env["GIT_CONFIG_COUNT"] = str(len(pairs))
+    for i, (k, v) in enumerate(pairs):
+        env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = k, v
+    return env
 
 
-def _own_git(cwd, *argv: str, conf: tuple = ()) -> subprocess.CompletedProcess | None:
+def _run_git(cwd, argv: tuple, env: dict) -> subprocess.CompletedProcess | None:
     try:
-        return subprocess.run(_own_git_argv(cwd, *argv, conf=conf), capture_output=True,
-                              timeout=GIT_STAMP_TIMEOUT, env={**os.environ, **GIT_LOCAL_ENV})
+        return subprocess.run(["git", "-C", str(cwd), "--no-optional-locks", *argv],
+                              capture_output=True, timeout=GIT_STAMP_TIMEOUT, env=env)
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def _neutral_keys(top) -> tuple:
+    """(key, value) config that empties every filter driver the checkout's own config defines
+    (scopes local and worktree, includes followed). The listing is NUL-separated `scope key`
+    pairs, decoded losslessly, so any driver name is addressed exactly. Refuses when the config
+    cannot be listed or a key cannot be represented."""
+    def fail():
+        return Refused(f"cannot read the git config of {_visible(top)}; nothing was recorded or "
+                       "launched.")
+    r = _run_git(top, ("config", "--list", "-z", "--show-scope", "--name-only"),
+                 _git_env(_GIT_BASE_CONFIG))
+    if r is None or r.returncode != 0:
+        raise fail()
+    parts = r.stdout.split(b"\0")
+    if parts.pop() != b"" or len(parts) % 2:
+        raise fail()
+    out = set()
+    for scope, key in zip(parts[0::2], parts[1::2]):
+        key = os.fsdecode(key)
+        if "\n" in key:
+            raise fail()
+        m = FILTER_KEY.fullmatch(key)
+        if scope in (b"local", b"worktree") and m:
+            out.add((key, "false" if m.group(1).lower() == "required" else ""))
+    return tuple(sorted(out))
+
+
+def _own_git_env(top) -> dict:
+    return _git_env(_GIT_BASE_CONFIG + _neutral_keys(top))
+
+
+def _own_git(cwd, *argv: str, env: dict | None = None) -> subprocess.CompletedProcess | None:
+    """Run git in `cwd` under the sanitized environment (`env`, from _own_git_env, when the
+    caller makes several calls on one checkout). None when git cannot run or `cwd` is no
+    readable repository."""
+    if env is None:
+        try:
+            env = _own_git_env(cwd)
+        except Refused:
+            return None
+    return _run_git(cwd, argv, env)
 
 
 def _own_git_text(cwd, *argv: str) -> str | None:
@@ -3553,23 +3612,6 @@ def _own_git_text(cwd, *argv: str) -> str | None:
         return r.stdout.decode("utf-8").strip()
     except UnicodeDecodeError:
         return None
-
-
-def _neutral_conf(top) -> tuple:
-    """`-c key=` overrides that empty every filter driver the checkout's own config defines
-    (scopes local and worktree, includes followed). Refuses when the config cannot be listed."""
-    r = _own_git(top, "config", "--list", "--show-scope", "--name-only")
-    if r is None or r.returncode != 0:
-        raise Refused(f"cannot read the git config of {_visible(top)}; nothing was recorded or "
-                      "launched.")
-    out = set()
-    for line in r.stdout.decode("utf-8", "replace").splitlines():
-        scope, _, key = line.partition("\t")
-        m = FILTER_KEY.fullmatch(key)
-        if scope in ("local", "worktree") and m:
-            out.add(f"filter.{m.group(1)}.{m.group(2).lower()}" + ("=false" if m.group(2).lower()
-                                                                     == "required" else "="))
-    return tuple(sorted(out))
 
 
 def _worktree_identity(path) -> tuple[str, str]:
@@ -3592,11 +3634,11 @@ def _worktree_identity(path) -> tuple[str, str]:
     return top, f"{st.st_dev}:{st.st_ino}"
 
 
-def _stamp_git(top: str, *argv: str, conf: tuple = ()) -> bytes:
+def _stamp_git(top: str, env: dict, *argv: str) -> bytes:
     def fail(why):
         return Refused(f"cannot read the worktree state of {_visible(top)} ({why}); nothing was "
                        "recorded or launched.")
-    r = _own_git(top, *argv, conf=conf)
+    r = _own_git(top, *argv, env=env)
     if r is None:
         raise fail("git could not run")
     if r.returncode != 0:
@@ -3635,17 +3677,19 @@ def _worktree_stamp(top: str, exclude: str | None = None) -> dict:
     lock). `exclude` is a path (relative to top) left out, so writing the handoff file does not
     change the state it describes. Any failure refuses (fail closed)."""
     spec = ["--", ".", *([f":(exclude,literal){exclude}"] if exclude else [])]
-    conf = _neutral_conf(top)
-    branch = _bounded(_stamp_git(top, "branch", "--show-current").decode("utf-8", "replace").strip())
-    head = _stamp_git(top, "rev-parse", "--verify", "-q", "HEAD").decode("ascii", "replace").strip()
+    env = _own_git_env(top)
+    branch = _bounded(_stamp_git(top, env, "branch", "--show-current")
+                      .decode("utf-8", "replace").strip())
+    head = _stamp_git(top, env, "rev-parse", "--verify", "-q", "HEAD") \
+        .decode("ascii", "replace").strip()
     if not re.fullmatch(HEAD_PATTERN, head):
         raise Refused(f"cannot read the worktree state of {_visible(top)} (no commit yet); "
                       "nothing was recorded or launched.")
-    status = _stamp_git(top, "status", "--porcelain=v1", "-z", "--untracked-files=all",
-                        "--ignore-submodules=dirty", *spec, conf=conf)
+    status = _stamp_git(top, env, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                        "--ignore-submodules=dirty", *spec)
     # tracked files status does not show: assume-unchanged (lower-case tag) and skip-worktree
     # (S); only those on disk count, so a sparse checkout's absent files are no state
-    hidden = [e[2:] for e in _stamp_git(top, "ls-files", "-v", "-z").split(b"\0")
+    hidden = [e[2:] for e in _stamp_git(top, env, "ls-files", "-v", "-z").split(b"\0")
               if len(e) > 2 and (e[:1] == b"S" or e[:1].islower())
               and (not exclude or e[2:] != os.fsencode(exclude))]
     root_b = os.fsencode(top)
@@ -3654,11 +3698,12 @@ def _worktree_stamp(top: str, exclude: str | None = None) -> dict:
         return {"branch": branch, "head": head, "dirty": False, "fingerprint": None}
     h = hashlib.sha256(status)
     h.update(b"\0diff\0")
-    h.update(_stamp_git(top, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color",
-                        "--ignore-submodules=dirty", "HEAD", *spec, conf=conf))
+    h.update(_stamp_git(top, env, "diff", "--binary", "--no-ext-diff", "--no-textconv",
+                        "--no-color", "--ignore-submodules=dirty", "HEAD", *spec))
     h.update(b"\0index\0")  # the index on its own: staged bytes can change under a same worktree
-    h.update(_stamp_git(top, "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv",
-                        "--no-color", "--ignore-submodules=dirty", "HEAD", *spec, conf=conf))
+    h.update(_stamp_git(top, env, "diff", "--cached", "--binary", "--no-ext-diff",
+                        "--no-textconv", "--no-color", "--ignore-submodules=dirty", "HEAD",
+                        *spec))
     seen, entries = 0, status.split(b"\0")
     i = 0
     while i < len(entries):
