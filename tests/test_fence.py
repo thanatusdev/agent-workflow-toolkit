@@ -353,7 +353,7 @@ class HandoffVerificationTests(FenceBase):
             self.release()
             mutate(p)
             out = self.refused("switch", "t1", "claude", "--worktree", f"path:{self.root}")
-            self.assertIn("changed or is missing since task t1 was released", out)
+            self.assertIn("is no longer a regular file inside the worktree (no symlink) since task t1 was released", out)
             for f in self.owners().glob("*.json"):
                 f.unlink()
 

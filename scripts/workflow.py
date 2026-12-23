@@ -3723,6 +3723,25 @@ def _local_handoff(path_arg: str, top: str, task: str) -> tuple[str, str, bytes]
     return os.path.relpath(real, realtop), real, data
 
 
+def _read_handoff_file(real: str, top: str) -> bytes | None:
+    """The bytes of the recorded local handoff `real`, only if it is still, now, a regular file of
+    at most 64 KiB inside the real worktree that no symlink leads to (not as the last component,
+    not through a directory); else None. The open does not follow a link."""
+    realtop = os.path.realpath(top)
+    if os.path.realpath(real) != real or not (real + os.sep).startswith(realtop + os.sep) \
+            or real == realtop:
+        return None
+    try:
+        fd = os.open(real, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > HANDOFF_MAX:
+                return None
+            return fh.read(HANDOFF_MAX + 1)
+    except OSError:
+        return None
+
+
 def _accepted_heads(top: str, text: str, head: str, rel: str | None) -> list[str]:
     """HEAD, plus the commits the handoff names that are ancestors of HEAD when the only path
     changed since is the handoff file itself (a handoff cannot name the commit holding it). Rename
@@ -3835,8 +3854,8 @@ def cmd_release(args, env: dict, home: Path) -> int:
         if reuse:  # the takeover never started: the handoff it took over from still stands
             want = inherited["ref"]
         handoff, stamp = _handoff_ref(want, top, task, lambda ex: _worktree_stamp(top, ex))
-        if handoff and inherited and cur["launch"] == "started" and (
-                handoff["ref"] == inherited["ref"] and handoff["sha256"] == inherited["sha256"]):
+        if handoff and inherited and cur["launch"] == "started" and _same_handoff(
+                handoff, inherited):
             raise Refused(f"{_visible(handoff['ref'])} is the handoff this lease took over from; "
                           "write a new one.")
         now = int(time.time())
@@ -3887,6 +3906,14 @@ def _owner_sig(doc: dict | None):
     """The whole record, so any change between a read and a locked write (a re-release, a new
     handoff, a rebound checkout) is seen, not only a new lease or status."""
     return json.dumps(doc, sort_keys=True) if doc else None
+
+
+def _same_handoff(a: dict, b: dict) -> bool:
+    """The same handoff: equal content for a local file (wherever it now lives), the same comment
+    URL for GitHub."""
+    if a["kind"] != b["kind"]:
+        return False
+    return a["sha256"] == b["sha256"] if a["kind"] == "local" else a["ref"] == b["ref"]
 
 
 def _release_changed(old: dict, new: dict) -> bool:
@@ -4099,13 +4126,10 @@ class _Fence:
                               "If the change is intended, release again so the handoff "
                               "describes it.")
             if handoff["kind"] == "local":
-                try:
-                    with open(handoff["ref"], "rb") as fh:
-                        ok = hashlib.sha256(fh.read(HANDOFF_MAX + 1)).hexdigest() == handoff["sha256"]
-                except OSError:
-                    ok = False
-                if not ok:
-                    raise Refused(f"the handoff {_visible(handoff['ref'])} changed or is missing "
+                data = _read_handoff_file(handoff["ref"], top)
+                if data is None or hashlib.sha256(data).hexdigest() != handoff["sha256"]:
+                    raise Refused(f"the handoff {_visible(handoff['ref'])} changed, is missing or "
+                                  "is no longer a regular file inside the worktree (no symlink) "
                                   f"since task {_visible(task)} was released; release again.")
                 label = "verified"
             else:
@@ -4363,16 +4387,14 @@ def _handoff_match(cur: dict, top: str) -> tuple[str, str | None]:
         return "unknown", "released without a handoff"
     exclude = None
     if h["kind"] == "local":
-        real = os.path.realpath(h["ref"])
         realtop = os.path.realpath(top)
-        if (real + os.sep).startswith(realtop + os.sep):
-            exclude = os.path.relpath(real, realtop)
-        try:
-            with open(real, "rb") as fh:
-                digest = hashlib.sha256(fh.read(HANDOFF_MAX + 1)).hexdigest()
-        except OSError:
-            return "no", "the handoff file is missing or unreadable"
-        if digest != h["sha256"]:
+        if (h["ref"] + os.sep).startswith(realtop + os.sep):
+            exclude = os.path.relpath(h["ref"], realtop)
+        data = _read_handoff_file(h["ref"], top)
+        if data is None:
+            return "no", ("the handoff file is missing, unreadable or no longer a regular file "
+                          "inside the worktree (no symlink)")
+        if hashlib.sha256(data).hexdigest() != h["sha256"]:
             return "no", "the handoff file changed since the release"
     try:
         now = _worktree_stamp(top, exclude)

@@ -571,5 +571,71 @@ class RenamedHandoffTests(tf.FenceBase):
         self.assertEqual(code, wf.OK, out)
 
 
+class HandoffUseTimeTests(tf.FenceBase):
+    """Finding 11: the recorded local handoff is checked again, as a regular file inside the
+    worktree that no symlink leads to, wherever it is used; a re-release is compared to the
+    handoff it took over from by content (local) or URL (GitHub), not by path."""
+
+    def setUp(self):
+        super().setUp()
+        self.wt = self.started_new("t1")
+        self.handed_off_in(self.wt, "t1")
+        self.h = self.wt / "docs/agent/tasks/t1/HANDOFF.md"
+        self.before = self.launches()
+        self.outside = self.tmp / "outside"
+        self.outside.mkdir()
+
+    def switch(self):
+        return self.cli("switch", "t1", "claude", "--worktree", f"path:{self.wt}")
+
+    def status(self):
+        code, out = self.cli("status", "t1", "--worktree", f"path:{self.wt}", "--json")
+        return code, json.loads(out)["handoff"]
+
+    def test_a_handoff_replaced_by_a_symlink_to_the_same_bytes_is_refused(self):
+        moved = self.outside / "HANDOFF.md"
+        os.rename(self.h, moved)
+        os.symlink(moved, self.h)
+        code, out = self.switch()
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("regular file inside the worktree", out)
+        self.assertEqual(self.launches(), self.before)
+        code, h = self.status()
+        self.assertEqual(h["matches"], "no", h)
+
+    def test_a_handoff_reached_through_a_symlinked_directory_is_refused(self):
+        moved = self.outside / "t1"
+        os.rename(self.h.parent, moved)
+        os.symlink(moved, self.h.parent)
+        code, out = self.switch()
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertEqual(self.launches(), self.before)
+        self.assertEqual(self.status()[1]["matches"], "no")
+
+    def test_a_regular_handoff_still_matches_and_switches(self):
+        self.assertEqual(self.status()[1]["matches"], "yes")
+        self.assertEqual(self.switch()[0], wf.OK)
+
+    def test_a_renamed_unchanged_handoff_cannot_re_release_a_started_takeover(self):
+        self.ok("switch", "t1", "claude", "--worktree", f"path:{self.wt}")
+        copy = self.wt / "copy.md"
+        os.rename(self.h, copy)
+        code, out = self.cli("release", "t1", "--worktree", f"path:{self.wt}", "--handoff",
+                             str(copy), "--apply")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("took over from", out)
+
+    def test_a_github_handoff_is_stale_by_its_url_alone(self):
+        tw.git(self.root, "remote", "add", "origin", "https://github.com/o/r.git")
+        tw.git(self.wt, "config", "--local", "user.name", "t")
+        url = "https://github.com/o/r/issues/7#issuecomment-1"
+        self.ok("release", "7", "--worktree", f"path:{self.wt}", "--handoff", url, "--apply")
+        self.ok("switch", "7", "claude", "--worktree", f"path:{self.wt}")
+        code, out = self.cli("release", "7", "--worktree", f"path:{self.wt}", "--handoff", url,
+                             "--apply")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("took over from", out)
+
+
 if __name__ == "__main__":
     unittest.main()
