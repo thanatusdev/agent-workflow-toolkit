@@ -3334,7 +3334,8 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
         fence = _Fence(env, home, issue_number(args.task_id) or args.task_id,
                        _owner_scope(args.task_id, common), common, "switch", "takeover", args.agent,
                        args.model, args.effort, selector,
-                       force=_confirm_force if getattr(args, "force", False) else None, ck=ck)
+                       force=_confirm_force if getattr(args, "force", False) else None, ck=ck,
+                       check_github=getattr(args, "check_github", False))
         fence.check(args.dry_run)
         reserve = fence.wrap(reserve)
         prompt += fence.note
@@ -3414,10 +3415,11 @@ def _gh_pr(ref: str) -> list[str]:
     return [m.group(2), "-R", m.group(1)] if m else [ref]
 
 
-def _gh(env: dict, *args: str, timeout: float = GH_TIMEOUT_SECONDS) -> subprocess.CompletedProcess:
+def _gh(env: dict, *args: str, timeout: float = GH_TIMEOUT_SECONDS,
+        need: str = "--after-ci needs it to read the pull request") -> subprocess.CompletedProcess:
     exe = shutil.which("gh", path=env.get("PATH", ""))
     if not exe:
-        raise Refused("'gh' is not on PATH; --after-ci needs it to read the pull request")
+        raise Refused(f"'gh' is not on PATH; {need}")
     try:
         return subprocess.run([exe, *args], env=env, text=True, capture_output=True,
                               timeout=timeout)
@@ -3944,6 +3946,84 @@ def _check_github_handoff(ref: str, top: str, task: str) -> None:
         raise _github_handoff_refusal(task)
 
 
+GITHUB_HANDOFF_TIMEOUT = 30
+GITHUB_REPLY_MAX = 1024 * 1024
+GITHUB_WRITERS = ("OWNER", "MEMBER", "COLLABORATOR")
+GITHUB_HANDOFF_HEADING = re.compile(r"##[ \t]+Handoff\b")
+
+
+def _read_github_handoff(env: dict, ref: str, released_at: int) -> str:
+    """The body of the `## Handoff` comment `ref`, read through gh from github.com. Refused
+    unless it is this issue's comment, by a writer, not edited after `released_at`, and at most
+    64 KiB. The only network call of the ownership code; callers make it only for --check-github."""
+    m = GITHUB_COMMENT_RE.fullmatch(ref)
+    if not m:
+        raise Refused(f"cannot verify the handoff comment {_visible(ref)}: not a comment URL")
+    owner, repo, issue, cid = m.group(1), m.group(2), m.group(3), int(m.group(4))
+
+    def no(why: str) -> Refused:
+        return Refused(f"cannot verify the handoff comment {_visible(ref)}: {why}")
+    try:
+        r = _gh(env, "api", "--hostname", "github.com", "-H", "Accept: application/vnd.github+json",
+                f"repos/{owner}/{repo}/issues/comments/{cid}", timeout=GITHUB_HANDOFF_TIMEOUT,
+                need="--check-github needs it to read the handoff comment")
+    except OSError as exc:  # gh cannot be run (a shebang naming a missing interpreter, say)
+        raise no(f"'gh' could not be run ({_visible(exc.strerror or 'error')})") from None
+    except ValueError:  # its output is not UTF-8
+        raise no("the reply from GitHub is not UTF-8 text") from None
+    if r.returncode != 0:
+        raise no(_visible((r.stderr or "").strip()[:200]) or "gh failed")
+    if len(r.stdout) > GITHUB_REPLY_MAX:
+        raise no("the reply from GitHub is too large")
+    def constant(name):  # NaN and Infinity are not JSON
+        raise ValueError(name)
+    try:
+        info = json.loads(r.stdout, parse_constant=constant)
+    except (ValueError, RecursionError):  # a malformed or absurdly nested reply
+        info = None
+    if not isinstance(info, dict):
+        raise no("the reply from GitHub is not a JSON object")
+    got = info.get("id")
+    for key in ("issue_url", "html_url", "body", "author_association", "updated_at"):
+        if not isinstance(info.get(key), str):
+            raise no(f"the reply from GitHub has no valid {key}")
+    if not isinstance(got, int) or isinstance(got, bool):
+        raise no("the reply from GitHub has no valid id")
+    if got != cid:
+        raise no("GitHub returned another comment")
+    if info["issue_url"].lower() != f"https://api.github.com/repos/{owner}/{repo}/issues/{issue}".lower():
+        raise no(f"it is not a comment on issue #{issue} of {owner}/{repo}")
+    # a pull request's comments share the issue endpoint; only its html_url tells them apart
+    if info["html_url"].lower() != \
+            f"https://github.com/{owner}/{repo}/issues/{issue}#issuecomment-{cid}".lower():
+        raise no(f"it is not a comment on issue #{issue} of {owner}/{repo} (a pull request "
+                 "comment does not count)")
+    if info["author_association"] not in GITHUB_WRITERS:
+        user = info.get("user")
+        login = user.get("login") if isinstance(user, dict) else None
+        login = login[:40] if isinstance(login, str) else "unknown"  # never render a non-string
+        raise no(f"its author ({_visible(login)}, {_visible(info['author_association'][:40])}) "
+                 "has no write access to the repository")
+    try:
+        edited = dt.datetime.strptime(info["updated_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=dt.timezone.utc).timestamp()
+    except ValueError:
+        raise no("its update time is not readable") from None
+    if edited > released_at:
+        raise no(f"it was edited at {_visible(info['updated_at'])}, after the release at "
+                 f"{_ts(released_at)}; post a new ## Handoff comment and release again")
+    body = info["body"]
+    try:
+        size = len(body.encode("utf-8"))
+    except UnicodeEncodeError:  # a lone surrogate: not text a file could hold
+        raise no("its text is not valid Unicode") from None
+    if size > HANDOFF_MAX:
+        raise no(f"it is over {HANDOFF_MAX // 1024} KiB")
+    if not GITHUB_HANDOFF_HEADING.match(body.lstrip("\ufeff \t\r\n")):
+        raise no("it does not start with a ## Handoff heading")
+    return body
+
+
 def _ts(t) -> str:
     try:
         return dt.datetime.fromtimestamp(int(t), dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
@@ -4129,7 +4209,8 @@ def _handoff_ref(arg: str | None, top: str, task: str, stamp_fn) -> tuple[dict |
         text, stamp["branch"], _accepted_heads(top, wfowner.head_sha(text), stamp["head"], rel),
         stamp["dirty"])
     if problems:
-        raise Refused(f"{_visible(arg)} does not follow the handoff format: {'; '.join(problems)}. "
+        raise Refused(f"{_visible(arg)} does not follow the handoff format: "
+                      f"{_visible('; '.join(problems))}. "
                       'Each field is one whole line, once: "HEAD: <sha of HEAD>" or "HEAD: <sha> '
                       'dirty: <files not committed>", and "Worktree / branch: <path> / <branch>". '
                       'Update the handoff, then rerun.')
@@ -4137,9 +4218,14 @@ def _handoff_ref(arg: str | None, top: str, task: str, stamp_fn) -> tuple[dict |
              "checked": True, "at": int(time.time())}, stamp)
 
 
-def _handoff_label(h: dict | None) -> str:
+def _handoff_label(h: dict | None, read: bool = False, tried: bool = False) -> str:
+    """`read`: aw read and verified the comment; `tried`: it was asked to, and could not."""
     if not h:
         return "none"
+    if h["kind"] == "github" and read:
+        return f"github {_visible(h['ref'])} (read on GitHub)"
+    if h["kind"] == "github" and tried:
+        return f"github {_visible(h['ref'])} (attested by the releasing agent)"
     if h["kind"] == "github":
         return f"github {_visible(h['ref'])} (attested by the releasing agent, comment not read)"
     return f"local {_visible(h['ref'])} (sha256 {h['sha256'][:12]})"
@@ -4526,10 +4612,11 @@ def _no_handoff(task: str) -> Refused:
 
 
 def _takeover_verdict(home: Path, env: dict, task: str, ck, doc: dict | None, own: Path,
-                      repo: str | None) -> tuple:
+                      repo: str | None, read_github: bool = False) -> tuple:
     """(verdict, reason, handoff, stamp, label): would a switch into `ck` for `task` take over
     `doc`'s lease? `aw switch` decides by this call and `aw status` shows it, with the same
-    arguments, so they cannot disagree. The verdict is "yes", "no" (a refusal: `reason` is its
+    arguments, so they cannot disagree. `read_github` (--check-github) reads a GitHub handoff
+    through gh and checks it like a HANDOFF.md, against the exact HEAD; any failure is "no". The verdict is "yes", "no" (a refusal: `reason` is its
     message) or "active" (the lease has no release: a writer, `--force` or a refusal follows).
     A Refused from reading the identity or the git state propagates: the answer is unknown."""
     top = ck.top
@@ -4577,9 +4664,19 @@ def _takeover_verdict(home: Path, env: dict, task: str, ck, doc: dict | None, ow
         return "yes", None, handoff, stamp, "verified"
     try:
         _check_github_handoff(handoff["ref"], top, task)
+        if not read_github:
+            return "yes", None, handoff, stamp, "attested, content not checked"
+        body = _read_github_handoff(env, handoff["ref"], cur["released_at"])
     except Refused as exc:
         return "no", str(exc), None, None, ""
-    return "yes", None, handoff, stamp, "attested, content not checked"
+    problems = wfowner.names_state(body, stamp["branch"], [stamp["head"]], stamp["dirty"])
+    if problems:
+        return "no", (f"the handoff comment {_visible(handoff['ref'])} does not follow the handoff "
+                      f"format for this worktree: {_visible('; '.join(problems))}. Post a new ## Handoff "
+                      "comment with one HEAD line and one Worktree / branch line, then run "
+                      f"{_sh('aw', 'release', task, '--handoff', '<its URL>', '--apply')}."), \
+            None, None, ""
+    return "yes", None, handoff, stamp, "verified by reading the comment on GitHub"
 
 
 def _repo_worktrees(repo) -> list | None:
@@ -4610,8 +4707,9 @@ class _Fence:
     before orca runs), after (record the outcome). A dry run only checks."""
 
     def __init__(self, env, home, task, scope, repo, via, role, agent, model, effort,
-                 selector, branch=None, force=None, ck=None):
+                 selector, branch=None, force=None, ck=None, check_github=False):
         self.env, self.home, self.task, self.scope = env, home, task, scope
+        self.check_github = check_github  # read a GitHub handoff comment (switch --check-github)
         self.repo, self.via, self.role = repo, via, role
         self.agent, self.model, self.effort = agent, model, effort
         self.selector, self.branch, self.force = selector, branch, force
@@ -4635,7 +4733,8 @@ class _Fence:
         self.snap = _owner_sig(doc)
         if self.ck is not None:  # pinned by the caller: never resolved again here
             self.top, self.key = self.ck.top, self.ck.key
-        elif self.via == "switch" and not dry_run:
+        elif self.via == "switch" and (not dry_run or self.check_github):
+            # a dry run with --check-github must not report success for a handoff it did not check
             raise Refused(f"cannot resolve the worktree {_visible(self.selector)} to a git "
                           "checkout, so ownership cannot be fenced; nothing was recorded or "
                           "launched. Check the selector or use path:<dir>.")
@@ -4674,21 +4773,28 @@ class _Fence:
                        else f"uncommitted changes, fingerprint {stamp['fingerprint']}")
         self.verified = True
         print(f"ownership: {_lease_line(cur) if cur else 'no record'} -> new lease")
-        print(f"handoff: {_handoff_label(handoff)} ({label})")
+        github = handoff["kind"] == "github"
+        read = self.check_github and github
+        print(f"handoff: {_handoff_label(handoff, read)} ({label})")
         where = (f"branch {self.branch or 'detached'} at HEAD {self.base[:9]} ({self._state})")
-        if handoff["kind"] == "github":
+        if github and not read:
             self.note = (f"\naw did not read the handoff {handoff['ref']}: the releasing agent "
                          "attested it. aw checked only that the worktree is as it was released "
                          f"({where}). Read the handoff, compare it with the worktree in Taking "
                          "over step 2, then continue from its Pending actions.")
         else:
-            self.note = ("\naw checked the handoff " + handoff["ref"] + f": it matches {where}. "
+            self.note = (f"\naw {'read' if github else 'checked'} the handoff " + handoff["ref"]
+                         + (" on GitHub" if github else "") + f": it matches {where}. "
                          "Skip the state comparison in Taking over step 2, continue from its "
-                         "Pending actions, and don't redo work or checks it reports as done.")
+                         "Pending actions, and don't redo work or checks it reports as done."
+                         + (f" Take over from exactly that comment ({handoff['ref']}), not from a "
+                            "later ## Handoff comment: aw checked only that one, whatever 'latest "
+                            "handoff' says above." if github else ""))
 
-    def _verdict(self, doc):
+    def _verdict(self, doc, read=True):
+        # `read` False: the check under the owner lock, which makes no network call
         return _takeover_verdict(self.home, self.env, self.task, self.ck, doc, self.path,
-                                 self.repo)
+                                 self.repo, self.check_github and read)
 
     # -- the locked step, right before orca runs
     def wrap(self, budget_reserve):
@@ -4775,7 +4881,7 @@ class _Fence:
                               "ran (it no longer names the checkout that was checked); "
                               "nothing was launched. Rerun it.")
             if self.verified:  # the checkout and the handoff may have changed since check
-                verdict, why, again, stamp, _label = self._verdict(doc)
+                verdict, why, again, stamp, _label = self._verdict(doc, read=False)
                 if verdict != "yes":
                     raise Refused(why)
                 if {k: v for k, v in again.items() if k != "at"} != {
@@ -5005,7 +5111,8 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
     else:
         try:
             match, why, *_rest = _takeover_verdict(home, env, task, ck, doc,
-                                                   _owner_file(home, env, scope), repo)
+                                                   _owner_file(home, env, scope), repo,
+                                                   args.check_github)
         except Refused as exc:
             match, why = "unknown", str(exc).split(" (", 1)[-1].split(");")[0]
         if match == "active":
@@ -5018,9 +5125,10 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
     if match == "no":
         code = CHANGES
     h = cur["handoff"] if cur else None
+    verified = bool(h and h["kind"] == "github" and args.check_github and match == "yes")
     out["handoff"] = ({"kind": h["kind"], "ref": h["ref"], "checked": h["checked"],
-                       "matches": match, "reason": why} if h else
-                      {"kind": None, "matches": match, "reason": why})
+                       "matches": match, "reason": why, "github_verified": verified} if h else
+                      {"kind": None, "matches": match, "reason": why, "github_verified": False})
     ctx = "not recorded (pass --session K)"
     out["context"] = None
     if session:
@@ -5061,10 +5169,13 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
     print("owner: " + (f"unreadable ({_visible(reason)})" if reason else
                        "none" if cur is None else _lease_line(cur, _doc_busy(home, env, doc))))
     if h:
-        label = _handoff_label(h)
+        label = _handoff_label(h, verified, args.check_github)
+        note = ("" if h["kind"] == "local" else
+                "; GitHub comment not read" if not args.check_github else
+                "; GitHub comment read and matches" if verified else
+                "; GitHub comment not verified")
         print(f"handoff: {label}; matches the worktree: {match}"
-              + (f" ({_visible(why)})" if why else "")
-              + ("" if h["kind"] == "local" else "; GitHub comment not read"))
+              + (f" ({_visible(why)})" if why else "") + note)
     else:
         print(f"handoff: none; matches the worktree: {match}"
               + (f" ({_visible(why)})" if why else ""))
@@ -7399,6 +7510,9 @@ def build_parser() -> argparse.ArgumentParser:
                                           "name:issue-<n>)")
         if name == "switch":
             p.add_argument("--force", action="store_true", help=FORCE_HELP)
+            p.add_argument("--check-github", action="store_true",
+                           help="read the GitHub ## Handoff comment through gh and check it like "
+                                "a HANDOFF.md (network; default: the URL is only attested)")
         if name == "review":
             p.add_argument("--after-ci", action="store_true",
                            help="wait for the pull request's CI (polls gh, no agent running) and "
@@ -7447,6 +7561,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--worktree", help="orca worktree selector (default: the current directory)")
     p.add_argument("--session", metavar="K", help="session key of a recorded context observation")
     p.add_argument("--profile", help="budget profile to show (default: the configured one)")
+    p.add_argument("--check-github", action="store_true",
+                   help="read a GitHub handoff comment through gh and check it like a HANDOFF.md "
+                        "(network; default: not read)")
     p.add_argument("--json", action="store_true", help="print one JSON object")
     p = common(sub.add_parser("exec", help="run a command; print small output verbatim, else an "
                                            "excerpt and the path of the full output (put the "
