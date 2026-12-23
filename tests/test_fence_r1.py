@@ -380,7 +380,7 @@ echo "switch exit $?"
         fence = wf._Fence(self.env, self.home, "t1", wf._owner_scope("t1", wf._checkout(self.root).common),
                           wf._checkout(self.root).common,
                           "start", "implementer", "codex", None, None, "name:t1", "br")
-        fence.check(None, False)
+        fence.check(False)
         reserve = fence.wrap(None)
         reserve()
         d = self.new_worktree("t1")

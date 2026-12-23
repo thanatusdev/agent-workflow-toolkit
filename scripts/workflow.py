@@ -3149,7 +3149,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
                     else KIND_ROLES.get(args.kind, "implementer")),
                    args.agent, args.model, args.effort, f"name:{name}", branch,
                    force=_confirm_force if args.force else None)
-    fence.check(None, args.dry_run)
+    fence.check(args.dry_run)
     reserve = fence.wrap(reserve)
     if route_line:
         print(route_line)  # after the budget summary, which comes first
@@ -3221,10 +3221,16 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
     # repo is the target, so one launch never mixes two lookups
     target = (Path(ctx["repo"]) if ctx["repo"] else None) if ctx else _selector_repo(
         selector, env, strict=not args.dry_run)
+    ck = None
+    if role == "takeover" and target is not None:
+        # the one resolution of the target: the budget, the prompt, the role defaults, the fence
+        # and the launch path all come from this checkout, never from the selector again
+        ck = _checkout(target)
+        target = Path(ck.top)
     shown = Path(ctx["target"]) if ctx and ctx.get("target") else target  # the prompt's checkout
-    root = Path(git_toplevel(shown or Path.cwd()) or ".")
+    root = Path(ck.top) if ck else Path(git_toplevel(shown or Path.cwd()) or ".")
     if cfg_role:  # the project layer is the launch target's repository, else the cwd's
-        tl = git_toplevel(target) if target else None
+        tl = ck.top if ck else (git_toplevel(target) if target else None)
         role_line = _role_defaults(args, cfg_role, Path(tl) if tl else _cwd_top(), home, env)
         _need_agent(args, "switch")
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
@@ -3235,16 +3241,16 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
                            args.task_id, target, ctx)
     fence = None
     if role == "takeover":  # a writer: fenced like `start`
-        common = _checkout(target).common if target else None
+        common = ck.common if ck else None
         fence = _Fence(env, home, issue_number(args.task_id) or args.task_id,
                        _owner_scope(args.task_id, common), common, "switch", "takeover", args.agent,
                        args.model, args.effort, selector,
-                       force=_confirm_force if getattr(args, "force", False) else None)
-        fence.check(target, args.dry_run)
+                       force=_confirm_force if getattr(args, "force", False) else None, ck=ck)
+        fence.check(args.dry_run)
         reserve = fence.wrap(reserve)
         prompt += fence.note
-        if fence.top:  # launch where the checks ran: a name, alias or `active` may move
-            selector = "path:" + fence.top
+        if ck:  # launch where the checks ran: a name, alias or `active` may move
+            selector = "path:" + ck.top
     # An agent's own workspace is "current"; a derived name:<worktree> may not exist.
     cmd = None if supervised else _launch_cmd(selector, args.agent, args.model, args.effort, prompt)
     if role_line:
@@ -4201,14 +4207,14 @@ class _Fence:
     before orca runs), after (record the outcome). A dry run only checks."""
 
     def __init__(self, env, home, task, scope, repo, via, role, agent, model, effort,
-                 selector, branch=None, force=None):
+                 selector, branch=None, force=None, ck=None):
         self.env, self.home, self.task, self.scope = env, home, task, scope
         self.repo, self.via, self.role = repo, via, role
         self.agent, self.model, self.effort = agent, model, effort
         self.selector, self.branch, self.force = selector, branch, force
         self.path = _owner_file(home, env, scope)
         self.top = self.key = self.snap = self.prev = self.inherited = self.base = None
-        self.ck = None
+        self.ck = ck  # the checkout the command pinned (None: `start`, whose worktree is not made)
         self.existing = None
         self.verified = False
         self.note = ""
@@ -4216,14 +4222,13 @@ class _Fence:
         self.forcing = False
 
     # -- read-only check
-    def check(self, target: Path | None, dry_run: bool) -> None:
+    def check(self, dry_run: bool) -> None:
         if not self.selector.isprintable() or len(self.selector) > 1024:
             raise Refused("the worktree selector must be printable text of at most 1024 "
                           "characters")
         doc = _read_task_owner(self.path, self.task, self.repo)
         self.snap = _owner_sig(doc)
-        if target is not None:
-            self.ck = _checkout(target)
+        if self.ck is not None:  # pinned by the caller: never resolved again here
             self.top, self.key = self.ck.top, self.ck.key
         elif self.via == "switch" and not dry_run:
             raise Refused(f"cannot resolve the worktree {_visible(self.selector)} to a git "

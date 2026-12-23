@@ -22,7 +22,13 @@ def commit(d, msg="c"):
            "--allow-empty", "-m", msg)
 
 
-class CanonicalCheckoutTests(tf.FenceBase):
+class OwnerFiles(tf.FenceBase):
+    def files(self):
+        return sorted(p.name for p in self.owners().iterdir() if p.suffix == ".json") \
+            if self.owners().exists() else []
+
+
+class CanonicalCheckoutTests(OwnerFiles):
     """RC3: one checkout value (toplevel, key, common git directory) per command decides the
     repository identity, the record name and the launch target."""
 
@@ -36,10 +42,6 @@ class CanonicalCheckoutTests(tf.FenceBase):
                "mod")
         commit(self.root, "add mod")
         return self.root / "mod"
-
-    def files(self):
-        return sorted(p.name for p in self.owners().iterdir() if p.suffix == ".json") \
-            if self.owners().exists() else []
 
     def test_a_submodule_is_one_repository_for_release_switch_and_status(self):
         mod = self.submodule()
@@ -103,6 +105,48 @@ class CanonicalCheckoutTests(tf.FenceBase):
         self.assertIn("cannot read the worktree state", out)
         self.assertNotIn("\nne", out)
         self.assertEqual(self.files(), [])
+
+
+class PinnedCheckoutTests(OwnerFiles):
+    """RC3, F5 and F6: a command resolves its target to one checkout once; the record, the
+    prompt, the budget and the launch path all come from that value, so a path alias that moves
+    mid-command cannot split them."""
+
+    def other_repo(self):
+        b = self.tmp / "repoB"
+        b.mkdir()
+        tw.git(b, "init", "-q", "-b", "main")
+        commit(b, "i")
+        return b
+
+    def legacy_handoff(self, d, task):
+        p = d / "docs/agent/tasks" / task / "HANDOFF.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"branch: main\nHEAD: {wf.git(d, 'rev-parse', 'HEAD')[:9]}\n")
+
+    def selector_of_last_launch(self):
+        args = self.log.read_text().split("==LAUNCH==\n")[-2].split("\n--\n")
+        return args[args.index("--worktree") + 1]
+
+    def test_an_alias_moved_after_the_scope_is_derived_cannot_split_the_command(self):
+        a, b = self.root, self.other_repo()
+        self.legacy_handoff(a, "t1")
+        self.legacy_handoff(b, "t1")  # a valid legacy handoff in B too: the old code launched there
+        alias = self.tmp / "alias"
+        os.symlink(a, alias)
+        real = wf._Fence.check
+
+        def check(fence, *args, **kw):
+            os.unlink(alias)
+            os.symlink(b, alias)  # retargeted on entry, after the repository was derived
+            return real(fence, *args, **kw)
+
+        with mock.patch.object(wf._Fence, "check", check):
+            self.ok("switch", "t1", "claude", "--worktree", f"path:{alias}")
+        self.assertEqual(self.selector_of_last_launch(), f"path:{os.path.realpath(a)}")
+        self.assertEqual(self.files(), [f"t1@{wf._repo_tag(wf._checkout(a).common)}.json"])
+        cur = self.record("t1")["current"]
+        self.assertEqual((cur["worktree"], cur["key"]), tuple(wf._checkout(a)[:2]))
 
 
 if __name__ == "__main__":
