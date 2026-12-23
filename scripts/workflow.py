@@ -3873,7 +3873,7 @@ def cmd_release(args, env: dict, home: Path) -> int:
         if cur and cur["key"] and cur["key"] != key:
             raise Refused(f"task {_visible(task)}'s lease is for worktree "
                           f"{_visible(cur['worktree'])}, not {_visible(top)}; pass "
-                          f"--worktree path:{_visible(cur['worktree'])}.")
+                          f"{_sh('--worktree', 'path:' + cur['worktree'])}.")
         inherited = cur and cur["status"] == "active" and cur["handoff"]
         want = args.handoff
         reuse = bool(not want and inherited and cur["launch"] != "started")
@@ -3948,21 +3948,30 @@ def _release_changed(old: dict, new: dict) -> bool:
 
 
 # ----- fencing the launchers: one active writer per task and per worktree
-def _owner_refusal_active(task: str, cur: dict, sel: str) -> Refused:
-    wt = _visible(cur["worktree"] or sel)
-    return Refused(
-        f"task {_visible(task)} already has an active writer: {_lease_line(cur)}. If it is "
-        f"still working, let it finish: it writes its handoff and runs aw release "
-        f"{_visible(task)} --handoff <URL or path> --apply. If it stopped without releasing: "
-        f"check git -C {wt} status, write or check the handoff, then run aw release "
-        f"{_visible(task)} --worktree path:{wt} --handoff <URL or path> --apply yourself. "
-        "A person who knows its process is gone can rerun with --force at a terminal. Agents: "
-        "do not release or force another agent's lease; report this message.")
-
-
 def _sh(*parts: str) -> str:
     """A command line to paste: every argument quoted for a shell, then made printable."""
     return _visible(" ".join(shlex.quote(p) for p in parts))
+
+
+def _target_arg(path: str | None, selector: str | None = None) -> str:
+    """The --worktree value for a printed command: the checkout's path, else the selector exactly
+    as it was given (never `path:` in front of a name: or id: selector)."""
+    return f"path:{path}" if path else (selector or "path:<its path>")
+
+
+def _owner_refusal_active(task: str, cur: dict, sel: str) -> Refused:
+    wt = cur["worktree"]
+    check = _sh("git", "-C", wt, "status") if wt else "git status in its worktree"
+    own = _sh("aw", "release", task, "--handoff", "<URL or path>", "--apply")
+    rel = _sh("aw", "release", task, "--worktree", _target_arg(wt, sel), "--handoff",
+              "<URL or path>", "--apply")
+    return Refused(
+        f"task {_visible(task)} already has an active writer: {_lease_line(cur)}. If it is "
+        f"still working, let it finish: it writes its handoff and runs {own}. If it stopped "
+        f"without releasing: check {check}, write or check the handoff, then run {rel} "
+        "yourself. "
+        "A person who knows its process is gone can rerun with --force at a terminal. Agents: "
+        "do not release or force another agent's lease; report this message.")
 
 
 def _cross_task(home: Path, env: dict, key: str | None, own: Path | None,
@@ -4141,7 +4150,7 @@ class _Fence:
             if cur["key"] and cur["key"] != key:
                 raise Refused(f"task {_visible(task)}'s lease is for worktree "
                               f"{_visible(cur['worktree'])}, not {_visible(top)}; pass "
-                              f"--worktree path:{_visible(cur['worktree'])}.")
+                              f"{_sh('--worktree', 'path:' + cur['worktree'])}.")
             handoff = cur["handoff"]
             if not handoff:
                 raise self._r3()
@@ -4177,8 +4186,8 @@ class _Fence:
         d = _handoff_default(self.task)
         ref = f"<comment URL or {d}>" if d else "<comment URL>"
         return Refused(f"no verified handoff for task {t}. Write the handoff (task-handoff "
-                       f"skill), then run aw release {t} --handoff {ref} "
-                       "--apply in its worktree, and rerun this command.")
+                       f"skill), then run {_sh('aw', 'release', self.task, '--handoff', ref, '--apply')} "
+                       "in its worktree, and rerun this command.")
 
     # -- the locked step, right before orca runs
     def wrap(self, budget_reserve):
@@ -4284,14 +4293,13 @@ class _Fence:
                 doc = wfowner.bind(doc, self.lease_id, *bound)
             _write_owner(self.path, doc)
         if rc != 0:
-            t, sel = _visible(self.task), _visible(self.selector)
-            if self.inherited:
-                again = (f"aw release {t} --worktree {sel} --handoff "
-                         f"{_visible(self.inherited['ref'])} --apply")
-            else:
-                again = f"aw release {t} --worktree path:{_visible(self.repo)} --apply"
+            top = self.top or (bound[0] if bound else None) or str(self.repo)
+            again = _sh("aw", "release", self.task, "--worktree", "path:" + top,
+                        *(("--handoff", self.inherited["ref"]) if self.inherited else ()),
+                        "--apply")
+            listing = _sh("orca", "agent", "list", "--worktree", self.selector)
             print(f"ownership kept: orca exited with status {rc} after the launch began, so an "
-                  f"agent may be running. If none started (orca agent list --worktree {sel}), "
+                  f"agent may be running. If none started ({listing}), "
                   f"run {again} and then rerun the command that failed.")
         if self.top is None and not bound:
             t = self.task
@@ -5545,7 +5553,7 @@ def _ask_completion(tid: str, ref: str | None, unsure: bool = False,
     if not ref:
         where = ""
     elif session:
-        where = f" (reference {ref}; chats: `orca agent show {ref}`)"
+        where = f" (reference {ref}; chats: `orca agent show {shlex.quote(ref)}`)"
     else:  # a terminal handle is not an Orca session id, so `agent show` cannot find it
         where = f" (terminal handle {ref})"
     what = "may have started" if unsure else "launched"
@@ -5640,7 +5648,7 @@ def _ask_review(tid: str, selector: str, agent: str, head: str | None,
         scope = f" --base <base> --scope {shlex.quote(text)}"
     while True:
         where = f"from that worktree: aw review {tid} <agent>{_visible(scope)}" if scope else \
-            f"aw review {tid} <agent> --worktree {_visible(selector)}"  # a gated review refuses --worktree
+            f"aw review {tid} <agent> --worktree {_visible(shlex.quote(selector))}"  # a gated review refuses --worktree
         print(f"{tid} is high risk: run an independent review ({where}), then type 'approved <reviewer> <commit>' or "
               "'rejected':", flush=True)
         line = _read_line()

@@ -50,7 +50,7 @@ case "$2" in
     [ -n "$SHOW_FAIL" ] && exit 1
     if [ -n "$SHOW_PATH" ]; then p="$SHOW_PATH"; else p="$WTS/${4#*:}"; fi
     printf '{"result": {"worktree": {"path": "%s"}}}' "$p"; exit 0 ;;
-  *) echo "==LAUNCH==" >> "$ORCA_LOG"; exit 0 ;;
+  *) echo "==LAUNCH==" >> "$ORCA_LOG"; exit "${LAUNCH_EXIT:-0}" ;;
 esac
 """
 

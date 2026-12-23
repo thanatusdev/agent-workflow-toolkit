@@ -696,5 +696,108 @@ class GitHubHandoffOriginTests(tf.FenceBase):
         self.assertNotIn("aw checked the handoff", prompt)
 
 
+def printed_command(out, prefix, nth=0):
+    """The argv of the nth command in `out` that starts with `prefix`, read the way a shell reads
+    it, up to and including its --apply."""
+    start = -1
+    for _ in range(nth + 1):
+        start = out.index(prefix, start + 1)
+    lex = shlex.shlex(out[start:], posix=True)
+    lex.whitespace_split = True
+    argv = []
+    for tok in lex:
+        argv.append(tok)
+        if tok == "--apply":
+            return argv
+    raise AssertionError(f"no --apply after {prefix!r} in {out!r}")
+
+
+class RecoveryCommandTests(tf.FenceBase):
+    """Finding 13: every printed recovery command quotes its arguments, keeps a selector as it
+    was given and names the checkout the launch was really about."""
+
+    person = tf.ForceTests.person
+
+    def setUp(self):
+        super().setUp()
+        self.weird = self.tmp / "we ird $(touch pwned) ;&'x"
+        self.weird.mkdir()
+        tw.git(self.weird, "init", "-q", "-b", "main")
+        os.chdir(self.weird)
+        self.root = self.weird
+        self.commit("init")
+
+    def real_orca(self):  # the linked worktrees live in a directory with spaces and a `$(`
+        super().real_orca()
+        self.wts = self.tmp / "w ts $(touch pwned)"
+        self.wts.mkdir()
+        self.env["WTS"] = str(self.wts)
+
+    def run_printed(self, argv):
+        self.assertEqual(argv[0], "aw")
+        code, out = self.cli(*argv[1:])
+        self.assertEqual(code, wf.OK, out)
+        self.assertFalse((self.weird / "pwned").exists() or Path("pwned").exists())
+
+    def test_a_failed_takeover_recovers_with_a_handoff_path_that_has_spaces(self):
+        self.started()
+        hf = self.weird / "space here.md"
+        hf.write_text("branch: main\nHEAD: " + wf.git(self.weird, "rev-parse", "HEAD")[:9] + "\n")
+        self.ok("release", "t1", "--worktree", f"path:{self.weird}", "--handoff", str(hf),
+                "--apply")
+        code, out = self.cli("switch", "t1", "claude", "--worktree", f"path:{self.weird}",
+                             env=dict(self.env, ORCA_EXIT="1"))
+        self.assertEqual(code, wf.REFUSED, out)
+        argv = printed_command(out, "aw release")
+        self.assertIn(os.path.realpath(hf), argv)
+        self.assertIn("path:" + os.path.realpath(self.weird), argv)
+        self.run_printed(argv)
+        self.assertEqual(self.record()["current"]["status"], "released")
+
+    def test_a_failed_forced_switch_into_a_linked_worktree_names_that_worktree(self):
+        wt = self.started_new("t1")
+        self.person("t1")
+        code, out = self.cli("switch", "t1", "claude", "--worktree", f"path:{wt}", "--force",
+                             env=dict(self.env, LAUNCH_EXIT="1"))
+        self.assertEqual(code, wf.REFUSED, out)
+        argv = printed_command(out, "aw release")
+        self.assertIn("path:" + os.path.realpath(wt), argv)
+        self.run_printed(argv)
+        self.assertEqual(self.record()["current"]["status"], "released")
+
+    def test_an_unresolved_start_keeps_its_selector_in_the_hint(self):
+        self.real_orca()
+        self.env["SHOW_FAIL"] = "1"
+        self.ok("start", "t1", "codex", "do", "it")
+        code, out = self.cli("start", "t1", "codex", "again")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertNotIn("path:name:", out)
+        argv = printed_command(out, "aw release")
+        self.assertEqual(argv[argv.index("--worktree") + 1], "name:t1")
+
+    def test_an_active_writers_hints_quote_the_path(self):
+        top = os.path.realpath(self.started_new("t1"))
+        code, out = self.cli("start", "t1", "codex", "again")
+        self.assertEqual(code, wf.REFUSED, out)
+        argv = printed_command(out, "aw release t1 --worktree")
+        self.assertEqual(argv[argv.index("--worktree") + 1], "path:" + top)
+        self.assertIn(shlex.quote(top), out)
+        self.assertNotIn(f"git -C {top} ", out)
+
+    def test_the_unbound_start_hints_quote_their_paths(self):
+        self.real_orca()
+        self.env["SHOW_FAIL"] = "1"
+        self.ok("start", "t1", "codex", "do", "it")
+        new = self.wts / "t1"
+        self.handed_off_in(new, "t2")
+        out = self.refused("switch", "t2", "claude", "--worktree", f"path:{new}")
+        first = printed_command(out, "aw release t1")
+        second = printed_command(out, "aw release t1", 1)
+        self.assertEqual(first[first.index("--worktree") + 1], "path:" + os.path.realpath(new))
+        self.assertEqual(second[second.index("--worktree") + 1],
+                         "path:" + os.path.realpath(self.weird))
+        self.run_printed(second)
+
+
 if __name__ == "__main__":
     unittest.main()
