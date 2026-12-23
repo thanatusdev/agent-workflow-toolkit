@@ -352,9 +352,22 @@ def block_message(tokens: int, root: str = "") -> str:
         "reply. " + tail)
 
 
+def git_env() -> dict:
+    """Same rule as workflow.py `_local_git_env` (inlined: the hook cannot import it): no caller
+    GIT_* variable, no lazy fetch or transport, and no program a repo's config names."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update({"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_TERMINAL_PROMPT": "0",
+                "GIT_OPTIONAL_LOCKS": "0", "GIT_CONFIG_COUNT": "3",
+                "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
+                "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": os.devnull,
+                "GIT_CONFIG_KEY_2": "submodule.recurse", "GIT_CONFIG_VALUE_2": "false"})
+    return env
+
+
 def git_out(cwd: str, *args: str) -> str:
     try:
-        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, timeout=1)
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, timeout=1,
+                           env=git_env())
     except (OSError, subprocess.SubprocessError):
         return ""
     out = r.stdout if r.returncode == 0 else b""  # bytes: no newline translation

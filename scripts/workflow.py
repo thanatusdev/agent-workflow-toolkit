@@ -999,7 +999,7 @@ def _no_git_env() -> dict:
 def git(cwd: Path, *argv: str) -> str | None:
     try:
         r = subprocess.run(["git", "-C", str(cwd), *argv], capture_output=True, text=True,
-                           timeout=30, env=_no_git_env())
+                           timeout=30, env=_local_git_env())
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout.strip() if r.returncode == 0 else None
@@ -1009,7 +1009,7 @@ def git_toplevel(cwd: Path) -> str | None:
     """The repository root, keeping spaces a directory name may end with."""
     try:
         r = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
-                           capture_output=True, timeout=30, env=_no_git_env())
+                           capture_output=True, timeout=30, env=_local_git_env())
     except (OSError, subprocess.TimeoutExpired):
         return None
     out = os.fsdecode(r.stdout[:-1] if r.stdout.endswith(b"\n") else r.stdout)  # no \r translation
@@ -2155,7 +2155,7 @@ GIT_LOCAL_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_TERMIN
 def _git_signal(cwd: Path, *argv: str) -> subprocess.CompletedProcess | None:
     try:
         return subprocess.run(["git", "-C", str(cwd), *argv], capture_output=True,
-                              timeout=GIT_SIGNAL_TIMEOUT, env={**_no_git_env(), **GIT_LOCAL_ENV})
+                              timeout=GIT_SIGNAL_TIMEOUT, env=_local_git_env())
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -2593,7 +2593,7 @@ def _git_common_dir(here: Path) -> str | None:
     """git's absolute common directory, minus only the final newline (a name may end in a space)."""
     try:
         r = subprocess.run(["git", "-C", str(here), "rev-parse", "--path-format=absolute",
-                            "--git-common-dir"], capture_output=True, timeout=30, env=_no_git_env())
+                            "--git-common-dir"], capture_output=True, timeout=30, env=_local_git_env())
     except (OSError, subprocess.TimeoutExpired):
         return None
     out = os.fsdecode(r.stdout[:-1] if r.stdout.endswith(b"\n") else r.stdout)
@@ -2631,7 +2631,7 @@ def _repo_checkout(repo: Path | None = None) -> Path | None:
     def run(*argv):
         try:
             return subprocess.run(["git", "-C", str(here), "rev-parse", *argv],
-                                  capture_output=True, timeout=30, env=_no_git_env())
+                                  capture_output=True, timeout=30, env=_local_git_env())
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise Refused(f"cannot find the checkout of {_visible(str(here))} "
                           f"({type(exc).__name__}), so its budget is unknown; try again")
@@ -3705,6 +3705,12 @@ def _git_env(pairs: tuple) -> dict:
     for i, (k, v) in enumerate(pairs):
         env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = k, v
     return env
+
+
+def _local_git_env() -> dict:
+    """The environment of every git call of aw: _git_env with the base config, so no program a
+    repo's config names runs and no missing object is fetched. Called at run time only."""
+    return _git_env(_GIT_BASE_CONFIG)
 
 
 def _run_git(cwd, argv: tuple, env: dict) -> subprocess.CompletedProcess | None:
@@ -5299,7 +5305,8 @@ def _review_state(args, home: Path, env: dict, top: Path):
         sha = git(top, "rev-parse", "--verify", f"{base}^{{commit}}")
         head = git(top, "rev-parse", "HEAD")
         if not sha or not head:
-            raise Refused(f"cannot resolve {base!r} or HEAD in {top}")
+            raise Refused(f"cannot resolve {base!r} or HEAD in {top} (aw never fetches a missing commit: "
+                          "run `git fetch` first)")
         scope = args.scope if args.scope is not None else (existing.scope if existing else "")
         cfg = {"overrides": {}, "stagnation": None, "sources": []}
         if not existing:  # a stored review keeps the limits it started with
@@ -5411,7 +5418,8 @@ def cmd_review_record(args, env: dict, home: Path) -> int:
     if args.sha:
         sha = git(top, "rev-parse", "--verify", f"{args.sha}^{{commit}}")
         if not sha:
-            raise Refused(f"cannot resolve --sha {args.sha!r}")
+            raise Refused(f"cannot resolve --sha {args.sha!r} (aw never fetches a missing commit: "
+                          "run `git fetch` first)")
     for n in notes:
         print(f"Note: {n}")
     data = _read_findings(args.findings) if args.findings else None
@@ -7238,7 +7246,7 @@ def _commit_in(commit: str, cwd: Path) -> bool:
     counts as no, because a checkpoint nobody can verify proves nothing."""
     try:
         done = subprocess.run(["git", "-C", str(cwd), "merge-base", "--is-ancestor", commit,
-                               "HEAD"], capture_output=True, timeout=30, env=_no_git_env())
+                               "HEAD"], capture_output=True, timeout=30, env=_local_git_env())
     except (OSError, subprocess.SubprocessError):
         return False
     return done.returncode == 0
