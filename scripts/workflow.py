@@ -3502,12 +3502,60 @@ def _unlink_owner(path: Path) -> None:
         pass
 
 
+# Git run on a checkout the ownership code does not trust: never a program its repo-local config
+# names. fsmonitor and hooks are off, and every filter driver defined in the repository's own
+# (local or worktree) config, or in a file that config includes, is emptied. Filters from the
+# user's global and system config are theirs and stay.
+FILTER_KEY = re.compile(r"filter\.(.+)\.(clean|smudge|process|required)", re.I | re.S)
+
+
+def _own_git_argv(cwd, *argv: str, conf: tuple = ()) -> list[str]:
+    return ["git", "-C", str(cwd), "--no-optional-locks", "-c", "core.fsmonitor=false",
+            "-c", f"core.hooksPath={os.devnull}",
+            *[a for c in conf for a in ("-c", c)], *argv]
+
+
+def _own_git(cwd, *argv: str, conf: tuple = ()) -> subprocess.CompletedProcess | None:
+    try:
+        return subprocess.run(_own_git_argv(cwd, *argv, conf=conf), capture_output=True,
+                              timeout=GIT_STAMP_TIMEOUT, env={**os.environ, **GIT_LOCAL_ENV})
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _own_git_text(cwd, *argv: str) -> str | None:
+    r = _own_git(cwd, *argv)
+    if r is None or r.returncode != 0:
+        return None
+    try:
+        return r.stdout.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return None
+
+
+def _neutral_conf(top) -> tuple:
+    """`-c key=` overrides that empty every filter driver the checkout's own config defines
+    (scopes local and worktree, includes followed). Refuses when the config cannot be listed."""
+    r = _own_git(top, "config", "--list", "--show-scope", "--name-only")
+    if r is None or r.returncode != 0:
+        raise Refused(f"cannot read the git config of {_visible(top)}; nothing was recorded or "
+                      "launched.")
+    out = set()
+    for line in r.stdout.decode("utf-8", "replace").splitlines():
+        scope, _, key = line.partition("\t")
+        m = FILTER_KEY.fullmatch(key)
+        if scope in ("local", "worktree") and m:
+            out.add(f"filter.{m.group(1)}.{m.group(2).lower()}" + ("=false" if m.group(2).lower()
+                                                                     == "required" else "="))
+    return tuple(sorted(out))
+
+
 def _worktree_identity(path) -> tuple[str, str]:
     """(top, key) of the checkout containing `path`: top is git's toplevel, key the device and
     inode of top, so symlinks, subdirectories and case variants of one checkout meet. Nested
     repos and submodules have their own toplevel, so they are separate. Device numbers can
     change when a volume is remounted."""
-    top = _git_text(Path(path), "rev-parse", "--show-toplevel")
+    top = _own_git_text(Path(path), "rev-parse", "--show-toplevel")
     if not top:
         raise Refused(f"cannot read the worktree state of {_visible(path)} (not a git "
                       "checkout); nothing was recorded or launched.")
@@ -3519,15 +3567,13 @@ def _worktree_identity(path) -> tuple[str, str]:
     return top, f"{st.st_dev}:{st.st_ino}"
 
 
-def _stamp_git(top: str, *argv: str) -> bytes:
+def _stamp_git(top: str, *argv: str, conf: tuple = ()) -> bytes:
     def fail(why):
         return Refused(f"cannot read the worktree state of {_visible(top)} ({why}); nothing was "
                        "recorded or launched.")
-    try:
-        r = subprocess.run(["git", "-C", top, "--no-optional-locks", *argv], capture_output=True,
-                           timeout=GIT_STAMP_TIMEOUT, env={**os.environ, **GIT_LOCAL_ENV})
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise fail(type(exc).__name__) from None
+    r = _own_git(top, *argv, conf=conf)
+    if r is None:
+        raise fail("git could not run")
     if r.returncode != 0:
         raise fail(f"git {argv[0]} exited {r.returncode}")
     if len(r.stdout) > FINGERPRINT_CAP:
@@ -3540,18 +3586,20 @@ def _worktree_stamp(top: str, exclude: str | None = None) -> dict:
     lock). `exclude` is a path (relative to top) left out, so writing the handoff file does not
     change the state it describes. Any failure refuses (fail closed)."""
     spec = ["--", ".", *([f":(exclude,literal){exclude}"] if exclude else [])]
+    conf = _neutral_conf(top)
     branch = _bounded(_stamp_git(top, "branch", "--show-current").decode("utf-8", "replace").strip())
     head = _stamp_git(top, "rev-parse", "--verify", "-q", "HEAD").decode("ascii", "replace").strip()
     if not re.fullmatch(HEAD_PATTERN, head):
         raise Refused(f"cannot read the worktree state of {_visible(top)} (no commit yet); "
                       "nothing was recorded or launched.")
-    status = _stamp_git(top, "status", "--porcelain=v1", "-z", "--untracked-files=all", *spec)
+    status = _stamp_git(top, "status", "--porcelain=v1", "-z", "--untracked-files=all",
+                        "--ignore-submodules=dirty", *spec, conf=conf)
     if not status:
         return {"branch": branch, "head": head, "dirty": False, "fingerprint": None}
     h = hashlib.sha256(status)
     h.update(b"\0diff\0")
     h.update(_stamp_git(top, "diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color",
-                        "HEAD", *spec))
+                        "--ignore-submodules=dirty", "HEAD", *spec, conf=conf))
     seen, entries = 0, status.split(b"\0")
     i = 0
     while i < len(entries):
@@ -3645,12 +3693,12 @@ def _accepted_heads(top: str, text: str, head: str, rel: str | None) -> list[str
     for tok in wfowner.hex_tokens(text):
         if head.startswith(tok) or tried >= 8:
             continue
-        full = _git_text(Path(top), "rev-parse", "--verify", "-q", f"{tok}^{{commit}}")
+        full = _own_git_text(Path(top), "rev-parse", "--verify", "-q", f"{tok}^{{commit}}")
         if not full or not re.fullmatch(HEAD_PATTERN, full) or full in heads:
             continue
         tried += 1
-        anc = _git_signal(Path(top), "merge-base", "--is-ancestor", full, head)
-        diff = _git_signal(Path(top), "diff", "--name-only", "-z", full, head)
+        anc = _own_git(Path(top), "merge-base", "--is-ancestor", full, head)
+        diff = _own_git(Path(top), "diff", "--name-only", "-z", full, head)
         if anc is not None and anc.returncode == 0 and diff is not None and diff.returncode == 0 \
                 and diff.stdout.decode("utf-8", "replace").split("\0")[:-1] == [rel]:
             heads.append(full)
@@ -4082,7 +4130,7 @@ class _Fence:
             top, key = _worktree_identity(target)
         except Refused:
             return None
-        return top, key, _bounded(_git_text(Path(top), "branch", "--show-current"))
+        return top, key, _bounded(_own_git_text(Path(top), "branch", "--show-current"))
 
 
 # ----- `aw sessions` and `aw status`: read-only views of the ownership records
@@ -4212,7 +4260,7 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
     top, key = _worktree_identity(target)
     task = args.task_id
     if task is None:
-        task = _task_from_branch(_bounded(_git_text(Path(top), "branch", "--show-current")))
+        task = _task_from_branch(_bounded(_own_git_text(Path(top), "branch", "--show-current")))
         if task is None:
             raise Refused("no task: give an ID or run it on an issue/<n> or task/<id> branch")
     task = issue_number(task) or task
