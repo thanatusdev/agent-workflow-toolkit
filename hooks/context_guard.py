@@ -9,7 +9,10 @@ AW_CONTEXT_STEP tokens (default 50000) after that. On Stop, past AW_CONTEXT_BLOC
 ending its turn once per step, so it writes the handoff first, then (a task's writer only) runs
 `workflow.py release` and `workflow.py switch` (path from AW_WORKFLOW_SCRIPT). The hook only
 changes that instruction (advisory): it reads no ownership state and runs nothing new; the
-fencing is enforced by release and switch, which refuse an unverified takeover. A stop already
+fencing is enforced by release and switch, which refuse a takeover whose handoff does not name
+the worktree's HEAD and branch or that changed after the release (a GitHub comment is attested,
+not read). aw cannot prove this session stopped, so the agent is told to edit nothing after
+writing the handoff. A stop already
 forced by a hook always passes, so the handoff isn't verified, and a turn that compacts before
 it ends is missed. Otherwise it prints nothing.
 
@@ -329,7 +332,7 @@ def block_message(tokens: int, root: str = "") -> str:
             "a GitHub issue, not a local task, so then there is no ID. Any other branch or "
             "spelling (`issue/abc`, `task/#42`) has no ID. Only if you are this task's writer "
             "(you were launched to implement or take over, not to review or plan): after writing "
-            "the handoff, run with your Bash tool "
+            "the handoff (no edits after it: the worktree must still match it), run with your Bash tool "
             f"`cd {top} && python3 {shlex.quote(script)} release <ID> --worktree {sel} "
             "--handoff <the comment URL gh printed, or the HANDOFF.md path> --apply && "
             f"python3 {shlex.quote(script)} switch <ID> claude --worktree {sel}`. "
