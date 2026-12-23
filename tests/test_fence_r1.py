@@ -48,6 +48,11 @@ class GitProgramTests(tf.FenceBase):
 
     def setUp(self):
         super().setUp()
+        # git reads the global config from HOME: a fake one, so no real user config is involved
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home),
+                                               "XDG_CONFIG_HOME": str(self.tmp / "xdg")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.marker = self.tmp / "ran"
         self.tool = self.tmp / "tool.sh"  # `tool.sh <ignored>`: marks, then behaves like cat
         self.tool.write_text(f'#!/bin/sh\ntouch "{self.marker}"\n[ "$1" = x ] && exit 1\ncat\n')
@@ -56,6 +61,7 @@ class GitProgramTests(tf.FenceBase):
         self.attributes("mk")
         tw.git(self.root, "add", "-A")
         self.commit("a")
+        self.pristine = (self.root / ".git" / "config").read_bytes()
 
     def attributes(self, driver):
         (self.root / ".gitattributes").write_text(f"a.txt filter={driver}\n")
@@ -83,11 +89,7 @@ class GitProgramTests(tf.FenceBase):
     def reset(self):
         shutil.rmtree(self.tmp / "state", ignore_errors=True)  # owners and the budget ledger
         shutil.rmtree(self.root / "docs", ignore_errors=True)
-        subprocess.run(["git", "-C", str(self.root), "config", "--remove-section", "filter.mk"],
-                       capture_output=True)
-        for sec in ("core.fsmonitor", "include.path", "extensions.worktreeConfig"):
-            subprocess.run(["git", "-C", str(self.root), "config", "--unset-all", sec],
-                           capture_output=True)
+        (self.root / ".git" / "config").write_bytes(self.pristine)  # no section of any test
         wt = self.root / ".git" / "config.worktree"
         if wt.exists():
             wt.unlink()
@@ -109,27 +111,6 @@ class GitProgramTests(tf.FenceBase):
         self.assertFalse(self.marker.exists(), ("release", label))
         self.ok("switch", "t1", "claude", "--worktree", at)
         self.assertFalse(self.marker.exists(), ("switch", label))
-
-    def test_a_driver_name_with_an_equals_sign_does_not_run(self):
-        # git parses `-c filter.a=b.clean=` at its first `=`, so that override missed this key
-        self.attributes("a=b")
-        tw.git(self.root, "config", "filter.a=b.clean", str(self.tool))
-        self.flow("a=b")
-
-    def test_a_driver_name_with_a_quote_does_not_run(self):
-        self.attributes('we"ird')
-        with open(self.root / ".git" / "config", "a") as fh:
-            fh.write(f'[filter "we\\"ird"]\n\tclean = {self.tool}\n\tprocess = {self.tool} x\n')
-        self.assertIn('filter.we"ird.clean', wf.git(self.root, "config", "--list", "--name-only"))
-        self.flow('we"ird')
-
-    def test_every_filter_variable_in_every_scope_runs_nothing_and_leaves_a_usable_stamp(self):
-        for kind in self.KINDS:
-            for where in ("local", "include", "worktree"):
-                with self.subTest(kind=kind, where=where):
-                    self.reset()
-                    self.configure(kind, where)
-                    self.flow((kind, where))
 
     def test_fsmonitor_in_every_scope_runs_nothing(self):
         for where in ("local", "include", "worktree"):
@@ -165,26 +146,149 @@ class GitProgramTests(tf.FenceBase):
             wf._worktree_stamp(str(self.root))
             self.assertFalse(self.marker.exists())
 
-    def test_an_unlistable_config_refuses(self):
-        for out in (b"local\0filter.mk.clean", b"local\0filter.mk.clean\0local\0",
-                    b"local\0filter.m\nk.clean\0"):
-            with self.subTest(out=out), mock.patch.object(
-                    wf, "_run_git", return_value=subprocess.CompletedProcess([], 0, out, b"")):
-                with self.assertRaises(wf.Refused) as cm:
-                    wf._neutral_keys(self.root)
-                self.assertIn("cannot read the git config", str(cm.exception))
-        with mock.patch.object(wf, "_run_git", return_value=None):
-            with self.assertRaises(wf.Refused):
-                wf._neutral_keys(self.root)
+    # ----- review round 3, finding 1: a filter in the checkout's own config refuses
+    def write_config(self, where, text):
+        path = {"local": self.root / ".git" / "config",
+                "worktree": self.root / ".git" / "config.worktree"}[where]
+        with open(path, "a") as fh:
+            fh.write(text)
+
+    def ready(self):
+        """A started task and a dirty checkout, before any filter is configured."""
+        self.started()
+        self.dirty()
+        self.owner_path = self.path("t1")
+
+    def every_command(self, label, expect_file):
+        """Each ownership command refuses (exit 2, names the file and the way out), runs no
+        program and changes nothing."""
+        at = f"path:{self.root}"
+        launched = self.launches()
+        before = (self.owner_path.read_bytes(), wf.git(self.root, "rev-parse", "HEAD"))
+        for argv in (("status", "t1", "--worktree", at, "--json"),
+                     ("release", "t1", "--worktree", at),
+                     ("release", "t1", "--worktree", at, "--apply"),
+                     ("switch", "t1", "claude", "--worktree", at),
+                     ("switch", "t1", "claude", "--worktree", at, "--dry-run"),
+                     ("start", "t2", "codex", "do", "it"),
+                     ("start", "t2", "codex", "do", "it", "--dry-run"),
+                     ("sessions",)):
+            with self.subTest(label=label, argv=argv[0]):
+                code, out = self.cli(*argv)
+                self.assertEqual(code, wf.REFUSED, (label, argv, out))
+                self.assertIn(expect_file, out)
+                self.assertIn("filter", out)
+                self.assertIn("global git config", out)
+                self.assertFalse(self.marker.exists(), (label, argv))
+        self.assertEqual((self.owner_path.read_bytes(), wf.git(self.root, "rev-parse", "HEAD")),
+                         before)
+        self.assertEqual(self.launches(), launched)
+
+    def test_every_filter_variable_in_every_scope_refuses_every_command(self):
+        for kind in self.KINDS:
+            for where, name in (("local", ".git/config"), ("include", "inc.cfg"),
+                                ("worktree", "config.worktree")):
+                with self.subTest(kind=kind, where=where):
+                    self.reset()
+                    self.ready()
+                    self.configure(kind, where)
+                    self.every_command((kind, where), name)
+
+    def test_the_other_driver_names_and_variables_refuse_too(self):
+        cases = {
+            "empty subsection": ('[filter ""]\n\tclean = {t}\n', "local"),  # git accepts it
+            "equals sign": ('[filter "a=b"]\n\tclean = {t}\n', "local"),
+            "quote": ('[filter "we\\"ird"]\n\tclean = {t}\n', "local"),
+            "space": ('[filter "a b"]\n\tsmudge = {t}\n', "local"),
+            "an unknown variable": ('[filter "mk"]\n\tfoo = bar\n', "local"),
+            "no subsection": ('[filter]\n\tclean = {t}\n', "local"),
+            "capitals": ('[FILTER "MK"]\n\tClean = {t}\n', "local"),
+            "worktree, empty subsection": ('[filter ""]\n\tclean = {t}\n', "worktree"),
+        }
+        for label, (text, where) in cases.items():
+            with self.subTest(label):
+                self.reset()
+                self.ready()
+                if where == "worktree":
+                    tw.git(self.root, "config", "extensions.worktreeConfig", "true")
+                self.write_config(where, text.format(t=self.tool))
+                self.attributes("")
+                self.every_command(label, "config.worktree" if where == "worktree" else ".git/config")
+
+    def test_an_included_file_under_includeif_refuses(self):
+        inc = self.tmp / "cond.cfg"
+        inc.write_text(f'[filter "mk"]\n\tclean = {self.tool}\n')
+        self.ready()
+        self.write_config("local", f'[includeIf "gitdir:{self.root}/"]\n\tpath = {inc}\n')
+        self.every_command("includeIf", "cond.cfg")
+
+    def test_a_redirected_config_listing_does_not_hide_a_local_filter(self):
+        # GIT_CONFIG=/dev/null redirects `git config --list` alone; the ordinary local driver
+        # then ran. The shell's GIT_* variables are ignored, so the listing sees the file.
+        self.started()
+        self.dirty()
+        self.configure("clean", "local")
+        for var, value in (("GIT_CONFIG", os.devnull), ("GIT_CONFIG_GLOBAL", os.devnull),
+                           ("GIT_CONFIG_SYSTEM", os.devnull), ("GIT_CONFIG_NOSYSTEM", "1"),
+                           ("GIT_DIR", str(self.tmp / "nowhere")),
+                           ("GIT_CONFIG_COUNT", "0")):
+            with self.subTest(var=var), mock.patch.dict(os.environ, {var: value}):
+                code, out = self.cli("status", "t1", "--worktree", f"path:{self.root}", "--json")
+                self.assertEqual(code, wf.REFUSED, out)
+                self.assertFalse(self.marker.exists())
+
+    def test_the_environment_of_an_own_git_call_holds_no_variable_of_the_caller(self):
+        env = {"GIT_CONFIG": "x", "GIT_AUTHOR_NAME": "x", "GIT_EXEC_PATH": "/x", "GIT_SSH": "x",
+               "GIT_PAGER": "x", "GIT_TRACE": "1", "GIT_CONFIG_GLOBAL": "x", "GIT_DIR": "/x",
+               "GIT_CONFIG_KEY_0": "filter.mk.clean", "GIT_CONFIG_VALUE_0": "x",
+               "GIT_CONFIG_COUNT": "7"}
+        with mock.patch.dict(os.environ, env):
+            got = wf._own_git_env(self.root)
+        self.assertEqual(sorted(k for k in got if k.startswith("GIT_") and k not in wf.GIT_LOCAL_ENV
+                                and not k.startswith("GIT_CONFIG_")), [])
+        self.assertEqual(got["GIT_CONFIG_COUNT"], str(len(wf._GIT_BASE_CONFIG)))
+        self.assertEqual({got[f"GIT_CONFIG_KEY_{i}"] for i in range(len(wf._GIT_BASE_CONFIG))},
+                         {k for k, _ in wf._GIT_BASE_CONFIG})
+        self.assertEqual(got["GIT_NO_LAZY_FETCH"], "1")
 
     def test_a_filter_in_global_config_is_the_users_own_and_still_runs(self):
+        # a globally installed Git LFS keeps working: only the checkout's own config refuses
+        (self.home / ".gitconfig").write_text(f'[filter "mk"]\n\tclean = {self.tool}\n')
+        self.dirty()
+        code, out = self.cli("status", "t1", "--worktree", f"path:{self.root}", "--json")
+        self.assertEqual(code, wf.OK, out)
+        self.assertTrue(self.marker.exists())
+
+    def test_a_filter_set_through_the_callers_environment_is_ignored(self):
         cfg = self.tmp / "globalcfg"
         subprocess.run(["git", "config", "--file", str(cfg), "filter.mk.clean", str(self.tool)],
                        check=True)
         self.dirty()
         with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(cfg)}):
-            self.cli("status", "t1", "--worktree", f"path:{self.root}", "--json")
-        self.assertTrue(self.marker.exists())
+            code, out = self.cli("status", "t1", "--worktree", f"path:{self.root}", "--json")
+        self.assertEqual(code, wf.OK, out)
+        self.assertFalse(self.marker.exists())
+
+    def test_an_unlistable_config_refuses_without_naming_a_filter(self):
+        for out in (b"local\0file:x\0filter.mk.clean", b"local\0filter.mk.clean\0",
+                    b"local\0file:x\0filter.mk.clean\0local\0", b"junk"):
+            with self.subTest(out=out), mock.patch.object(
+                    wf, "_run_git", return_value=subprocess.CompletedProcess([], 0, out, b"")):
+                with self.assertRaises(wf.Refused) as cm:
+                    wf._refuse_local_filters(self.root)
+                self.assertNotIsInstance(cm.exception, wf.ConfigRefused)
+                self.assertIn("cannot read the git config", str(cm.exception))
+        for bad in (None, subprocess.CompletedProcess([], 1, b"", b"")):
+            with mock.patch.object(wf, "_run_git", return_value=bad):
+                with self.assertRaises(wf.Refused):
+                    wf._refuse_local_filters(self.root)
+
+    def test_a_checkout_without_a_filter_is_not_refused(self):
+        self.started()
+        self.dirty()
+        self.assertEqual(self.cli("status", "t1", "--worktree", f"path:{self.root}", "--json")[0],
+                         wf.OK)
+
 
     def test_a_submodule_s_own_config_does_not_run(self):
         sub = self.tmp / "subsrc"

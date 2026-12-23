@@ -3539,28 +3539,26 @@ def _unlink_owner(path: Path) -> None:
 
 
 # Git run on a checkout the ownership code does not trust: never a program its repo-local config
-# names, never a repository or config the caller's environment redirects it to. Everything is
-# passed through the environment, not `-c`: git parses `-c a.b=c` at the first `=`, so a driver
-# whose name contains one could not be addressed. fsmonitor, hooks and submodule recursion are
-# off, and every filter driver defined in the repository's own (local or worktree) config, or in
-# a file that config includes, is emptied. Filters from the user's global and system config are
-# theirs and stay.
-FILTER_KEY = re.compile(r"filter\..+\.(clean|smudge|process|required)", re.I | re.S)
-_GIT_SCRUB = frozenset((
-    "GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY "
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_CEILING_DIRECTORIES "
-    "GIT_DISCOVERY_ACROSS_FILESYSTEM GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT "
-    "GIT_EXTERNAL_DIFF GIT_ATTR_SOURCE").split())
-_GIT_CONFIG_ENV = re.compile(r"GIT_CONFIG_(KEY|VALUE)_[0-9]+")
+# names, never a repository or config the caller's environment redirects it to. Every GIT_*
+# variable of the shell is dropped (aw sets its own: GIT_LOCAL_ENV and the config pairs below), so
+# nothing can redirect the repository or the config, or inject one. fsmonitor, hooks and submodule
+# recursion are off through the highest-precedence config scope. A filter driver is a program git
+# runs on status and diff, and one defined in the checkout's own config (local or worktree scope,
+# includes followed) is refused before any git call that could run it: see _refuse_local_filters.
+# Filters from the user's global and system config are theirs and stay.
 _GIT_BASE_CONFIG = (("core.fsmonitor", "false"), ("core.hooksPath", os.devnull),
                     ("submodule.recurse", "false"))
 
 
+class ConfigRefused(Refused):
+    """The checkout's git config is one aw will not run git under (not the same as an unreadable
+    checkout: `_own_git` reports that as no result, and passes this one on)."""
+
+
 def _git_env(pairs: tuple) -> dict:
-    """The caller's environment without what redirects git or injects config, plus the local-only
+    """The environment without any GIT_* variable of the caller, plus aw's own local-only
     settings and `pairs` of config as GIT_CONFIG_* (the highest-precedence scope)."""
-    env = {k: v for k, v in os.environ.items()
-           if k not in _GIT_SCRUB and not _GIT_CONFIG_ENV.fullmatch(k)}
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_LOCAL_ENV)
     env["GIT_CONFIG_COUNT"] = str(len(pairs))
     for i, (k, v) in enumerate(pairs):
@@ -3576,43 +3574,50 @@ def _run_git(cwd, argv: tuple, env: dict) -> subprocess.CompletedProcess | None:
         return None
 
 
-def _neutral_keys(top) -> tuple:
-    """(key, value) config that empties every filter driver the checkout's own config defines
-    (scopes local and worktree, includes followed). The listing is NUL-separated `scope key`
-    pairs, decoded losslessly, so any driver name is addressed exactly. Refuses when the config
-    cannot be listed or a key cannot be represented."""
+def _refuse_local_filters(top) -> None:
+    """Refuse (ConfigRefused) a checkout whose own git config defines any `filter.*` key, of any
+    driver name (the empty one too) and any variable: .git/config, config.worktree and the files
+    they include (include and includeIf, as git evaluates them). The listing is NUL-separated
+    `scope origin key` triples under the sanitized environment, so a redirected or injected
+    config cannot hide a key. Also refuses when the config cannot be listed."""
     def fail():
         return Refused(f"cannot read the git config of {_visible(top)}; nothing was recorded or "
                        "launched.")
-    r = _run_git(top, ("config", "--list", "-z", "--show-scope", "--name-only"),
+    r = _run_git(top, ("config", "--list", "-z", "--show-scope", "--show-origin", "--name-only"),
                  _git_env(_GIT_BASE_CONFIG))
     if r is None or r.returncode != 0:
         raise fail()
     parts = r.stdout.split(b"\0")
-    if parts.pop() != b"" or len(parts) % 2:
+    if parts.pop() != b"" or len(parts) % 3:
         raise fail()
-    out = set()
-    for scope, key in zip(parts[0::2], parts[1::2]):
+    for scope, origin, key in zip(parts[0::3], parts[1::3], parts[2::3]):
         key = os.fsdecode(key)
-        if "\n" in key:
-            raise fail()
-        m = FILTER_KEY.fullmatch(key)
-        if scope in (b"local", b"worktree") and m:
-            out.add((key, "false" if m.group(1).lower() == "required" else ""))
-    return tuple(sorted(out))
+        if scope in (b"local", b"worktree") and key.lower().startswith("filter."):
+            where = _visible(os.fsdecode(origin).removeprefix("file:"))
+            raise ConfigRefused(
+                f"the git config of {_visible(top)} defines `{_visible(key)}` "
+                f"({os.fsdecode(scope)} scope, in {where}). A filter is a program git runs when "
+                "aw reads the checkout's state, and aw never runs one a checkout's own config "
+                f"names. Remove that section from {where}, or define the filter in your global "
+                "git config instead (a Git LFS set up with `git lfs install --local` is the "
+                "common case: `git lfs install` globally and `git lfs uninstall --local` here). "
+                "Nothing was recorded or launched.")
 
 
 def _own_git_env(top) -> dict:
-    return _git_env(_GIT_BASE_CONFIG + _neutral_keys(top))
+    _refuse_local_filters(top)
+    return _git_env(_GIT_BASE_CONFIG)
 
 
 def _own_git(cwd, *argv: str, env: dict | None = None) -> subprocess.CompletedProcess | None:
     """Run git in `cwd` under the sanitized environment (`env`, from _own_git_env, when the
     caller makes several calls on one checkout). None when git cannot run or `cwd` is no
-    readable repository."""
+    readable repository; a config aw refuses (a filter) raises ConfigRefused."""
     if env is None:
         try:
             env = _own_git_env(cwd)
+        except ConfigRefused:
+            raise
         except Refused:
             return None
     return _run_git(cwd, argv, env)
@@ -4695,6 +4700,8 @@ def cmd_sessions(args, env: dict, home: Path) -> int:
     if not args.all:
         try:
             repo = _checkout(Path.cwd()).common
+        except ConfigRefused:
+            raise
         except Refused:
             raise Refused("not in a git checkout; run it inside one or pass --all") from None
     now = time.time()
@@ -5913,6 +5920,8 @@ def _checkout_ident(selector: str, env: dict, cache: dict | None = None):
     if repo:
         try:
             ident = _checkout(repo)
+        except ConfigRefused:
+            raise
         except Refused:
             ident = None
     if cache is not None:

@@ -908,6 +908,21 @@ class WorkflowRunTests(FenceBase):
         code, out = self.run_apply("--worktree", f"path:{self.tmp / 'missing'}")
         self.assertNotIn("active writer", out)  # the fence adds no refusal of its own
 
+    def test_a_filter_in_the_checkouts_own_config_refuses_the_run(self):
+        # review round 3, finding 1: the same refusal as start, switch, release and status
+        marker = self.tmp / "ran"
+        tool = self.tmp / "tool.sh"
+        tool.write_text(f'#!/bin/sh\ntouch "{marker}"\ncat\n')
+        tool.chmod(0o755)
+        (self.root / ".gitattributes").write_text("a.txt filter=mk\n")
+        tw.git(self.root, "config", "filter.mk.clean", str(tool))
+        code, out = self.run_apply()
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("filter.mk.clean", out)
+        self.assertIn(".git/config", out)
+        self.assertEqual(self.runs(), 0)
+        self.assertFalse(marker.exists())
+
     def test_a_dry_run_launches_and_writes_nothing(self):
         self.put("t1")
         before = self.path("t1").read_bytes()
