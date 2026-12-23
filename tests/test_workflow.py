@@ -39,7 +39,12 @@ def snapshot(root: Path) -> dict:
 
 
 # a fake orca's answer to `worktree show`: the worktree is the current directory
-SHOW_OK = ('[ "$2" = show ] && { d="$PWD/.wt/${4#*:}"; /bin/mkdir -p "$d"; '
+_GIT_EXE = shutil.which("git") or "git"
+# a test that ran in_tmp gets a linked worktree per name (distinct checkouts of one repository,
+# which tasks that may run together need); otherwise a plain directory
+SHOW_OK = ('[ "$2" = show ] && { d="$PWD/.wt/${4#*:}"; '
+           'if [ -n "$AW_TEST_LINKED" ]; then [ -e "$d" ] || "' + _GIT_EXE + '" worktree add -q --detach "$d" >/dev/null 2>&1; '
+           'else /bin/mkdir -p "$d"; fi; '
            'printf \'{"result": {"worktree": {"path": "%s"}}}\' "$d"; exit 0; }')  # one empty directory per name, inside the repo
 # the same, for a test that needs every selector to name one checkout (relative docs, aliases)
 SHOW_SAME = ('[ "$2" = show ] && { printf \'{"result": {"worktree": {"path": "%s"}}}\' "$PWD"; '
@@ -4845,6 +4850,9 @@ class ProviderAdapterTests(Base):
 
     def in_tmp(self):
         subprocess.run(["git", "init", "-q", str(self.tmp)], check=True)  # the budget needs a repo
+        subprocess.run(["git", "-C", str(self.tmp), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                        "commit", "-q", "--allow-empty", "-m", "i"], check=True, capture_output=True)
+        self.env["AW_TEST_LINKED"] = "1"
         old = os.getcwd()
         os.chdir(self.tmp)
         self.addCleanup(os.chdir, old)
@@ -5564,6 +5572,7 @@ class ProviderAdapterTests(Base):
         self.assertIn("a launched", out)
 
     def test_apply_refuses_before_launching_when_a_cli_or_orca_is_missing(self):
+        self.in_tmp()
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="gemini")))
         code, out = self.run_apply(path, "done\n")
         self.assertEqual(code, 2)
@@ -5902,6 +5911,7 @@ class ProviderAdapterTests(Base):
         self.assertEqual(len(self.launches()), 1, out)
 
     def test_other_worktrees_still_launch_after_a_held_one(self):
+        self.in_tmp()
         self.reply.write_text("not json")
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
         self.run_apply(path, "failed\n", None, "--concurrency", "2")
@@ -5911,6 +5921,7 @@ class ProviderAdapterTests(Base):
         self._slot_kept("printf '{\"ok\": true, \"result\": {\"outcome\": {\"kind\": \"bogus\"}}}'")
 
     def test_summary_counts_dependents_blocked_at_end_of_input(self):
+        self.in_tmp()
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("c", provider="codex"),
                                   wf_task("b", ["a"], provider="codex")))
         out = self.run_apply(path, "failed\n")[1]
@@ -6156,6 +6167,15 @@ class BudgetPolicyTests(unittest.TestCase):
 
 
 class BudgetCommandTests(Base):
+    def in_tmp(self):  # one repository with linked worktrees for tasks that may run together
+        subprocess.run(["git", "init", "-q", str(self.tmp)], check=True)
+        subprocess.run(["git", "-C", str(self.tmp), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                        "commit", "-q", "--allow-empty", "-m", "i"], check=True, capture_output=True)
+        self.env["AW_TEST_LINKED"] = "1"
+        old = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, old)
+
     def setUp(self):
         super().setUp()
         self.log = self.tmp / "orca.log"
@@ -6517,6 +6537,7 @@ class BudgetCommandTests(Base):
         self.assertEqual(self.launches(), 1)
 
     def test_a_lowered_concurrency_limit_applies_to_the_next_batch(self):
+        self.in_tmp()
         self.env["AW_PROFILE"] = "balanced"
         path = self.wf_file(wf_task("a"), wf_task("b", ["a"]), wf_task("c", ["a"]))
         cfg = self.tmp / "conc.json"
@@ -6675,6 +6696,7 @@ class BudgetCommandTests(Base):
         self.assertEqual(wf._read_budget_json(path, "l")["profile"], "balanced")
 
     def test_a_launch_that_lowers_the_concurrency_holds_back_the_next_task(self):
+        self.in_tmp()
         self.env["AW_PROFILE"] = "balanced"
         path = self.wf_file(wf_task("a"), wf_task("b"))
         cfg = self.tmp / "conc2.json"
