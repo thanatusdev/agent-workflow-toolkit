@@ -24,7 +24,8 @@ INSPECT_MAX_BYTES = 64 * 1024
 INSPECT_LINE = 2000
 READ_CHUNK = 65536  # exec reads the child's output in pieces of this size
 
-_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]?")
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|(?=\x1b)|\Z)|\x1b[@-Z\\-_]?")
+_OSC_END = re.compile(rb"[\x07\x1b\n]")
 _CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _BARE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -133,10 +134,19 @@ class Sanitizer:
 
     def __init__(self):
         self._buf = bytearray()
+        self._skip = False  # inside an OSC payload too long to hold: dropped up to its end
 
     def feed(self, chunk: bytes) -> bytes:
         out, start = [], 0
         while start < len(chunk):
+            if self._skip:
+                m = _OSC_END.search(chunk, start)
+                self._skip = False
+                if m is None:
+                    self._skip, start = True, len(chunk)
+                else:  # a BEL ends the sequence; an ESC or newline is handled as usual
+                    start = m.end() if m.group() == b"\x07" else m.start()
+                continue
             end = min(len(chunk), start + LINE_HOLD - len(self._buf))
             i = chunk.find(b"\n", start, end)
             if i >= 0:
@@ -155,6 +165,17 @@ class Sanitizer:
                     if self._buf[k] & 0xC0 != 0x80:
                         break
                     k -= 1
+                p = self._buf.rfind(b"\x1b]", 0, k)
+                if p >= 0 and _OSC_END.search(self._buf, p + 2, k) is None:
+                    # the cut would fall inside an OSC sequence: cut before it, or when it
+                    # starts the held text, drop it up to its end (nothing of it is kept)
+                    if p == 0:
+                        rest = bytes(self._buf[2:])
+                        self._buf.clear()
+                        self._skip = True
+                        chunk, start = rest + chunk[start:], 0
+                        continue
+                    k = p
                 out.append(sanitize(bytes(self._buf[:k]))[:-1])
                 del self._buf[:k]
         return "".join(out).encode("utf-8")
@@ -418,6 +439,17 @@ def parse_span(spec: str) -> tuple[int, int | None]:
     return start, end
 
 
+def _inspect_row(line: str, rx) -> str:
+    """A line cut to INSPECT_LINE; for --grep, around the match when it lies past the cut."""
+    line = line.rstrip("\n")
+    m = rx.search(line) if rx is not None and len(line) > INSPECT_LINE else None
+    if m is None or m.start() < INSPECT_LINE - 20:
+        return cut(line, INSPECT_LINE)
+    lo = m.start() - 20
+    hi = lo + INSPECT_LINE
+    return f"…{line[lo:hi]}" + (f"…[+{len(line) - hi} chars]" if hi < len(line) else "")
+
+
 def inspect_lines(lines, span: tuple[int, int | None] | None, grep: str | None,
                   max_matches: int, ignore_case: bool) -> tuple[list[str], str]:
     """Selected numbered lines from an iterable of lines, bounded in count and size.
@@ -447,7 +479,7 @@ def inspect_lines(lines, span: tuple[int, int | None] | None, grep: str | None,
         matches += 1
         if truncated or (rx is not None and matches > max_matches):
             continue
-        row = f"{n}: {cut(line, INSPECT_LINE)}"
+        row = f"{n}: {_inspect_row(line, rx)}"
         rb = len(row.encode("utf-8")) + 1
         if size + rb > INSPECT_MAX_BYTES - 256:  # leaves room for the notices
             truncated = True
