@@ -6422,12 +6422,21 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                    if i in launches and j.get("state") == "launched" and j.get("inputs")
                    and j["inputs"] != now_fp[i]["inputs"]}
     key_cache: dict = {}
-    ident_cache: dict = {}
+    ident_cache: dict = {}  # selector -> the Checkout it named when first resolved: one identity per run
     pinned: dict = {}  # tid -> the Checkout the preflight checked: the launch goes there
+    candidates = launchable | _may_retry(recover, resumed, data, launches, env, changed)
+    if args.apply:  # one identity per task, resolved once: the pair check, the holds and the launch use it
+        for tid in sorted(candidates):
+            ident = _checkout_ident(selector[tid], env, ident_cache)
+            if ident:
+                pinned[tid] = ident
+
+    def same_spot(tid: str) -> str:  # a dry run only compares names
+        if not args.apply:
+            return selector[tid]
+        return pinned[tid].key if tid in pinned else _checkout_key(selector[tid], env, key_cache)
     shared = [_visible(f"{a} and {b} ({selector[a]})")
-              for a, b in (_concurrent_pairs(data, launchable | _may_retry(recover, resumed, data, launches, env, changed),
-                                 {i: (_checkout_key(sel, env, key_cache) if args.apply else sel)  # a dry run only compares names
-                                  for i, sel in selector.items()})
+              for a, b in (_concurrent_pairs(data, candidates, {i: same_spot(i) for i in selector})
                            if args.concurrency > 1 else [])]
     if shared:
         raise Refused("tasks that can run at the same time would share one worktree: "
@@ -6435,11 +6444,10 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                       "IDs (21 and issue-21 both map to name:issue-21), drop --worktree, or "
                       "use --concurrency 1.")
     if args.apply:  # one writer per worktree: aw start/switch leases are honoured, one way only
-        for tid in sorted(launchable | _may_retry(recover, resumed, data, launches, env, changed)):
-            ident = _checkout_ident(selector[tid], env, ident_cache)
+        for tid in sorted(candidates):
+            ident = pinned.get(tid)
             try:
                 if ident:
-                    pinned[tid] = ident
                     _cross_task(home, env, ident.key, None, ident.common, ident.top)
                 else:  # the checkout cannot be identified: any writer or unreadable record counts
                     _cross_task(home, env, None, None, unresolved=True)
@@ -6481,8 +6489,14 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     spots: dict = {}
 
     def spot(sel: str) -> str:  # the checkout a selector names: aliases (name:, id:) meet
-        if sel not in spots:
-            spots[sel] = _checkout_key(sel, env)  # aliases, symlinks and case variants meet
+        if sel not in spots:  # the identity the preflight pinned for this selector, when it has one
+            ident = None
+            if args.apply:
+                try:
+                    ident = _checkout_ident(sel, env, ident_cache)
+                except ConfigRefused:  # refused for a launch already; here only a hold's key
+                    ident = None
+            spots[sel] = ident.key if ident else _checkout_key(sel, env, key_cache)
         return spots[sel]
     sched = wfgraph.Scheduler(data, args.concurrency)
     tasks = {t["id"]: t for t in data["tasks"]}

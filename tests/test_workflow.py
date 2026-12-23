@@ -4470,6 +4470,19 @@ class ProviderAdapterTests(Base):
                           f'if [ -n "$FAIL_TASK" ]; then echo "boom" >&2; exit 3; fi\n'
                           f'/bin/cat "{self.reply}"')
 
+    def linked_checkouts(self):
+        """Every worktree name is a linked worktree of the runner's repository: distinct
+        checkouts of one repository, as tasks of a run that may run together need."""
+        git_exe = shutil.which("git")
+        git(self.tmp, "commit", "-q", "--allow-empty", "-m", "i")
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'if [ "$2" = show ]; then d="$PWD/.wt/${{4#*:}}"\n'
+                          f'  [ -e "$d" ] || "{git_exe}" worktree add -q --detach "$d" >/dev/null 2>&1\n'
+                          f'  printf \'{{"result": {{"worktree": {{"path": "%s"}}}}}}\' "$d"; exit 0; fi\n'
+                          f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'if [ -n "$FAIL_TASK" ]; then echo "boom" >&2; exit 3; fi\n'
+                          f'/bin/cat "{self.reply}"')
+
     def write(self, data):
         p = self.tmp / "wf.json"
         p.write_text(json.dumps(data), encoding="utf-8")
@@ -7121,6 +7134,8 @@ class RunControlTests(ProviderAdapterTests):
         self.assertIn("not found", res["reasons"][0])
 
     def test_a_timed_out_task_stops_the_run_and_a_late_reply_settles_no_other_task(self):
+        self.in_tmp()
+        self.linked_checkouts()
         path = self.write(wf_data(wf_task("a", provider="codex", budget={"max_minutes": 1}),
                                   wf_task("b", provider="codex")))
         self.env["AW_PROFILE"] = "deep"
@@ -7173,6 +7188,8 @@ class RunControlTests(ProviderAdapterTests):
         self.assertEqual(sel, f"path:{Path.cwd() / 'rel'}")
 
     def test_invalid_replies_stop_the_run_like_a_timeout(self):
+        self.in_tmp()
+        self.linked_checkouts()
         path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
         self.env["AW_PROFILE"] = "deep"
         code, out = self.run_apply(path, "maybe\n" * 5 + "done\n", None, "--concurrency", "2")
@@ -7357,6 +7374,51 @@ class RunControlTests(ProviderAdapterTests):
         self.assertEqual(code, wf.REFUSED, out)
         self.assertIn("would share one worktree", out)
         self.assertEqual(len(self.launches()), 0)
+
+    def test_a_root_and_its_subdirectory_are_one_checkout_at_concurrency_two(self):
+        self.in_tmp()
+        real, _ = self.git_repo("root7")
+        sub = real / "sub"
+        sub.mkdir()
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'if [ "$2" = show ]; then\n'
+                          f'  case "$4" in name:a) p="{real}";; *) p="{sub}";; esac\n'
+                          f'  printf \'{{"result": {{"worktree": {{"path": "%s"}}}}}}\' "$p"; exit 0\n'
+                          f'fi\n'
+                          f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n/bin/cat "{self.reply}"')
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        code, out = self.run_apply(path, "done\ndone\n", None, "--concurrency", "2")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("would share one worktree", out)
+        self.assertEqual(len(self.launches()), 0)
+
+    def test_an_alias_moved_after_the_pair_check_cannot_reach_the_other_checkout(self):
+        self.in_tmp()
+        ra, _ = self.git_repo("pairA")
+        rb = self.tmp / "pairB"  # a linked worktree: the same repository, a distinct checkout
+        git(ra, "worktree", "add", "-q", "-b", "pair-b", str(rb))
+        moved = self.tmp / "alias-moved"  # once present, b's selector names a's checkout
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'if [ "$2" = show ]; then\n'
+                          f'  p="{ra}"\n'
+                          f'  if [ "$4" = name:b ] && [ ! -e "{moved}" ]; then p="{rb}"; fi\n'
+                          f'  printf \'{{"result": {{"worktree": {{"path": "%s"}}}}}}\' "$p"; exit 0\n'
+                          f'fi\n'
+                          f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n/bin/cat "{self.reply}"')
+        path = self.write(wf_data(wf_task("a", provider="codex"), wf_task("b", provider="codex")))
+        real = wf._concurrent_pairs
+
+        def pairs(*args):
+            out = real(*args)
+            moved.write_text("")  # the alias moves right after the pair check
+            return out
+
+        with mock.patch.object(wf, "_concurrent_pairs", pairs):
+            code, out = self.run_apply(path, "done\ndone\n", None, "--concurrency", "2")
+        targets = [x.split("--worktree ")[1].split()[0] for x in self.launches()]
+        self.assertEqual(len(set(targets)), len(targets), (targets, out))  # never two into one checkout
+        self.assertEqual(sorted(targets), sorted([f"path:{os.path.realpath(ra)}", f"path:{os.path.realpath(rb)}"]),
+                         (targets, out))
 
     def test_a_case_variant_of_a_held_checkout_meets_the_hold(self):
         self.in_tmp()
