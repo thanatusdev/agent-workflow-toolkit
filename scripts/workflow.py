@@ -4460,11 +4460,18 @@ def _cross_task(home: Path, env: dict, key: str | None, own: Path | None,
         if unbound and cur["key"] is None and doc["repo"] == repo_s and (
                 cur["existing"] is None or key not in cur["existing"]):
             t = _visible(doc["task"])
+            if cur["existing"] is None:  # the listing at the start was incomplete: not "new"
+                why = ("has no worktree yet, and aw could not list the worktrees when the start "
+                       "began, so it cannot tell whether this one existed then (a stale entry "
+                       "git lists as prunable does this: run `git worktree prune` before a "
+                       "future start)")
+            else:
+                why = "has no worktree yet and this one did not exist when it began"
             raise Refused(
                 f"this worktree may be the one task {t} is creating: its aw start lease "
-                f"({line}) has no worktree yet and this one did not exist when it "
-                f"began. Wait for that launch to finish and rerun. Once it has, task {t}'s "
-                "agent releases the lease from the worktree it made (aw release, run there). "
+                f"({line}) {why}. Wait for that launch to finish and rerun. Once it has, task "
+                f"{t}'s agent releases the lease from the worktree it made "
+                f"(run {_sh('aw', 'release', doc['task'], '--apply')} there). "
                 f"If this is not task {t}'s worktree, and it made one, release from that one; "
                 f"if task {t} made none, a start that failed, run "
                 f"{_sh('aw', 'release', doc['task'], '--unbound', '--worktree', 'path:' + main, '--apply')}"

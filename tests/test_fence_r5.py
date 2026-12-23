@@ -241,6 +241,40 @@ class IncompleteListingTests(tf.FenceBase):
         self.ok("release", "t1", "--unbound", "--apply")
         self.assertEqual(self.record("t1")["current"]["status"], "released")
 
+    def test_the_refusal_for_a_stale_entry_at_start_says_so_and_its_release_works_as_printed(self):
+        gone = self.new_worktree("gone")
+        shutil.rmtree(gone)  # git lists it, prunable: aw cannot list the worktrees at the start
+        self.ok("start", "t1", "codex", "do", "it")  # made wts/t1, still unbound
+        self.assertIsNone(self.record("t1")["current"]["existing"])
+        made = self.wts / "t1"
+        for argv in (("switch", "t2", "claude", "--worktree", f"path:{self.root}"),
+                     ("switch", "t2", "claude", "--worktree", f"path:{made}")):
+            out = self.refused(*argv)
+            self.assertIn("could not list the worktrees when the start began", out)
+            self.assertNotIn("did not exist when it began", out)
+            self.assertIn("git worktree prune", out)
+        # the release it prints, run as printed in the worktree the start made
+        argv = trf.printed_command(out, "aw release t1 --apply")
+        self.assertEqual(argv, ["aw", "release", "t1", "--apply"])
+        cwd = os.getcwd()
+        os.chdir(made)
+        try:
+            self.ok(*argv[1:])
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(self.record("t1")["current"]["status"], "released")
+        out = self.refused("switch", "t2", "claude", "--worktree", f"path:{self.root}")
+        self.assertNotIn("is creating", out)  # the lease no longer blocks it; t2 has no handoff
+        self.assertIn("no verified handoff for task t2", out)
+
+    def test_the_refusal_for_a_known_listing_still_says_the_worktree_did_not_exist(self):
+        self.ok("start", "t1", "codex", "do", "it")
+        self.assertIsNotNone(self.record("t1")["current"]["existing"])
+        out = self.refused("switch", "t2", "claude", "--worktree", f"path:{self.wts / 't1'}")
+        self.assertIn("did not exist when it began", out)
+        self.assertNotIn("could not list", out)
+        self.assertIn("aw release t1 --apply", out)
+
     def test_an_entry_git_lists_but_aw_cannot_stat_is_an_unknown_listing(self):
         real = os.stat
 
