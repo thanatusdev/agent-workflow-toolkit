@@ -4701,12 +4701,14 @@ class ProviderAdapterTests(Base):
 
     def test_a_git_status_error_is_not_a_clean_checkout(self):
         d, head = self.git_repo("g1", self.FILES)
-        real = wf.git
+        real = wf._run_git
 
-        def fake_git(cwd, *argv):
-            return None if argv[:1] == ("status",) else real(cwd, *argv)
+        def fake_git(cwd, argv, env):  # the status of a task checkout goes through _own_git
+            if "status" in argv:
+                return subprocess.CompletedProcess(argv, 128, b"", b"fatal")
+            return real(cwd, argv, env)
         path = self.write(wf_data(wf_task("a", provider="codex", validation=[["python3", "pass.py"]])))
-        with mock.patch.object(wf, "git", side_effect=fake_git):
+        with mock.patch.object(wf, "_run_git", side_effect=fake_git):
             code, out = self.run_apply(path, "done\n", None, "--worktree", f"path:{d}")
         self.assertEqual(code, wf.CHANGES, out)
         self.assertIn("git status", out)

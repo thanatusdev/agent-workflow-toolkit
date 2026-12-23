@@ -989,10 +989,16 @@ LOCKFILES = {"pnpm-lock.yaml": "pnpm", "yarn.lock": "yarn", "bun.lockb": "bun",
 CLAUDE_IMPORT = {"CLAUDE.md": "@AGENTS.md", ".claude/CLAUDE.md": "@../AGENTS.md"}
 
 
+def _no_git_env() -> dict:
+    """The shell's environment without any GIT_* variable: aw ignores them all, so a redirected
+    GIT_DIR or an injected GIT_CONFIG_* never changes what a git call of aw reads or runs."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 def git(cwd: Path, *argv: str) -> str | None:
     try:
         r = subprocess.run(["git", "-C", str(cwd), *argv], capture_output=True, text=True,
-                           timeout=30)
+                           timeout=30, env=_no_git_env())
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout.strip() if r.returncode == 0 else None
@@ -1002,7 +1008,7 @@ def git_toplevel(cwd: Path) -> str | None:
     """The repository root, keeping spaces a directory name may end with."""
     try:
         r = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
-                           capture_output=True, timeout=30)
+                           capture_output=True, timeout=30, env=_no_git_env())
     except (OSError, subprocess.TimeoutExpired):
         return None
     out = os.fsdecode(r.stdout[:-1] if r.stdout.endswith(b"\n") else r.stdout)  # no \r translation
@@ -2067,7 +2073,7 @@ GIT_LOCAL_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_TERMIN
 def _git_signal(cwd: Path, *argv: str) -> subprocess.CompletedProcess | None:
     try:
         return subprocess.run(["git", "-C", str(cwd), *argv], capture_output=True,
-                              timeout=GIT_SIGNAL_TIMEOUT, env={**os.environ, **GIT_LOCAL_ENV})
+                              timeout=GIT_SIGNAL_TIMEOUT, env={**_no_git_env(), **GIT_LOCAL_ENV})
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -3558,7 +3564,7 @@ class ConfigRefused(Refused):
 def _git_env(pairs: tuple) -> dict:
     """The environment without any GIT_* variable of the caller, plus aw's own local-only
     settings and `pairs` of config as GIT_CONFIG_* (the highest-precedence scope)."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env = _no_git_env()
     env.update(GIT_LOCAL_ENV)
     env["GIT_CONFIG_COUNT"] = str(len(pairs))
     for i, (k, v) in enumerate(pairs):
@@ -6067,7 +6073,17 @@ def _verify_done(task: dict, commit: str | None, selector: str, env: dict,
     head = git(cwd, "rev-parse", "HEAD") if cwd else None
     if cwd is None or not head:
         return fail(f"cannot verify: worktree {selector} not found")
-    dirty = git(cwd, "status", "--porcelain", "--untracked-files=all")
+    def status(genv):
+        r = _own_git(cwd, "status", "--porcelain", "--untracked-files=all", env=genv)
+        if r is None or r.returncode != 0:
+            return None
+        return os.fsdecode(r.stdout).strip()
+
+    try:  # a checkout whose own config defines a filter is refused: status would run it
+        genv = _own_git_env(cwd)
+    except Refused as exc:
+        return fail(str(exc), head)
+    dirty = status(genv)
     if dirty is None:  # a failed status is not a clean tree
         return fail("cannot read the worktree's git status", head)
     if dirty:
@@ -6083,9 +6099,13 @@ def _verify_done(task: dict, commit: str | None, selector: str, env: dict,
     if not reasons and task.get("role") == "auditor":
         reasons += _audit_problems(task, cwd, peers)
     if not reasons:
-        after = git(cwd, "status", "--porcelain", "--untracked-files=all")
-        if git(cwd, "rev-parse", "HEAD") != head or after is None or after:
-            reasons.append("the worktree changed while the checks ran")
+        try:  # the checks ran code in the checkout: its config may have gained a filter
+            after = status(_own_git_env(cwd))
+        except Refused as exc:
+            reasons.append(str(exc))
+        else:
+            if git(cwd, "rev-parse", "HEAD") != head or after is None or after:
+                reasons.append("the worktree changed while the checks ran")
     for why in reasons:
         print(f"{tid}: not verified: {_visible(why)}")
     return {"ok": not reasons, "commit": head, "checks": checks, "reasons": reasons}
@@ -6828,7 +6848,7 @@ def _commit_in(commit: str, cwd: Path) -> bool:
     counts as no, because a checkpoint nobody can verify proves nothing."""
     try:
         done = subprocess.run(["git", "-C", str(cwd), "merge-base", "--is-ancestor", commit,
-                               "HEAD"], capture_output=True, timeout=30)
+                               "HEAD"], capture_output=True, timeout=30, env=_no_git_env())
     except (OSError, subprocess.SubprocessError):
         return False
     return done.returncode == 0

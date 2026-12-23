@@ -269,6 +269,62 @@ class GitProgramTests(tf.FenceBase):
         self.assertEqual(code, wf.OK, out)
         self.assertFalse(self.marker.exists())
 
+    # ----- review round 3, finding 1 completed: every git call of aw ignores the shell's GIT_*
+    def test_the_other_git_helpers_ignore_the_shells_git_variables(self):
+        other = self.tmp / "other"
+        other.mkdir()
+        tw.git(other, "init", "-q", "-b", "elsewhere")
+        tw.git(other, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-q",
+               "--allow-empty", "-m", "o")
+        head = wf.git(self.root, "rev-parse", "HEAD")
+        env = {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(wf.git(self.root, "branch", "--show-current"), "main")
+            self.assertEqual(wf.git_toplevel(self.root), os.path.realpath(self.root))
+            self.assertEqual(wf._git_text(self.root, "branch", "--show-current"), "main")
+            self.assertEqual(wf._git_text(self.root, "rev-parse", "HEAD"), head)
+            self.assertTrue(wf._commit_in(head, self.root))
+        cfg = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.abbrev",
+               "GIT_CONFIG_VALUE_0": "12"}
+        with mock.patch.dict(os.environ, cfg):
+            self.assertEqual(len(wf.git(self.root, "rev-parse", "--short", "HEAD")), 7)
+            self.assertEqual(len(wf._git_text(self.root, "rev-parse", "--short", "HEAD")), 7)
+
+    def verify(self, **kw):
+        return wf._verify_done({"id": "a"}, wf.git(self.root, "rev-parse", "HEAD"),
+                               f"path:{self.root}", self.env, **kw)
+
+    def test_a_task_checkout_with_a_local_filter_fails_its_verification(self):
+        self.dirty()
+        self.configure("clean", "local")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            res = self.verify()
+        self.assertFalse(res["ok"], out.getvalue())
+        self.assertIn("filter", " ".join(res["reasons"]))
+        self.assertFalse(self.marker.exists())
+
+    def test_a_task_checkout_that_gains_a_filter_during_its_checks_fails(self):
+        def checks(*a, **k):
+            self.configure("clean", "local")
+            return {"results": [], "reasons": []}
+        with mock.patch.object(wf.wfgraph.verify, "complete", side_effect=checks), \
+                contextlib.redirect_stdout(io.StringIO()):
+            res = self.verify()
+        self.assertFalse(res["ok"])
+        self.assertIn("filter", " ".join(res["reasons"]))
+        self.assertFalse(self.marker.exists())
+
+    def test_a_task_checkout_without_a_filter_still_verifies_under_a_hostile_environment(self):
+        other = self.tmp / "other"
+        other.mkdir()
+        tw.git(other, "init", "-q", "-b", "elsewhere")
+        (other / "dirty").write_text("x\n")
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git"),
+                                          "GIT_WORK_TREE": str(other)}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            res = self.verify()
+        self.assertTrue(res["ok"], res)
+
     def test_an_unlistable_config_refuses_without_naming_a_filter(self):
         for out in (b"local\0file:x\0filter.mk.clean", b"local\0filter.mk.clean\0",
                     b"local\0file:x\0filter.mk.clean\0local\0", b"junk"):
