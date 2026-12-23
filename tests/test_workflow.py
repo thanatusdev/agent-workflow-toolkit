@@ -5069,7 +5069,7 @@ class ProviderAdapterTests(Base):
         self.assertEqual(code, 0, out)
         launch_b = [l for l in self.log.read_text().split("LAUNCH ") if "Workflow task b" in l]
         self.assertEqual(len(launch_b), 1)
-        self.assertIn("--worktree name:wb", launch_b[0])
+        self.assertIn(f"--worktree path:{b.resolve()} ", launch_b[0])  # pinned by the preflight
         self.assertIn(f"a (out.txt; in path:{a.resolve()})", launch_b[0])
 
     def two_checkouts(self):

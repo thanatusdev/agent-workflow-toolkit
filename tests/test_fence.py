@@ -915,6 +915,59 @@ class WorkflowRunTests(FenceBase):
         self.assertEqual(self.runs(), 0)
         self.assertEqual(self.path("t1").read_bytes(), before)
 
+    # review round 2, finding 6: the checkout the preflight checked is the one launched into
+    def retarget_after_the_preflight(self, action):
+        """Run `action` at the first _budget_header after the lease preflight (_cross_task)."""
+        seen = []
+        real_cross, real_header = wf._cross_task, wf._budget_header
+
+        def cross(*a, **k):
+            seen.append(1)
+            return real_cross(*a, **k)
+
+        def header(*a, **k):
+            if seen:
+                seen.clear()
+                action()
+            return real_header(*a, **k)
+        return mock.patch.multiple(wf, _cross_task=cross, _budget_header=header)
+
+    def free_checkout_behind_an_alias(self):
+        free = self.tmp / "free"
+        tw.git(self.root, "worktree", "add", "-q", "-b", "free", str(free))
+        alias = self.tmp / "alias"
+        os.symlink(free, alias)
+        return free, alias
+
+    def test_an_alias_moved_onto_the_leased_checkout_after_the_preflight_launches_where_checked(self):
+        self.put("t1")  # the root is leased
+        free, alias = self.free_checkout_behind_an_alias()
+
+        def retarget():
+            os.unlink(alias)
+            os.symlink(self.root, alias)
+        with self.retarget_after_the_preflight(retarget):
+            code, out = self.run_apply("--worktree", f"path:{alias}")
+        self.assertEqual(self.runs(), 1, out)
+        launched = self.log.read_text()
+        self.assertIn(f"--worktree path:{os.path.realpath(free)} ", launched)
+        self.assertNotIn(str(alias), launched)
+        self.assertNotIn(f"path:{os.path.realpath(self.root)}", launched)
+
+    def test_a_checkout_replaced_after_the_preflight_fails_the_task_unlaunched(self):
+        self.put("t1")
+        free, _alias = self.free_checkout_behind_an_alias()
+        free = Path(os.path.realpath(free))
+
+        def swap():
+            os.rename(free, f"{free}.moved")
+            os.symlink(self.root, free)  # the checked path now names the leased root
+        with self.retarget_after_the_preflight(swap):
+            code, out = self.run_apply("--worktree", f"path:{free}")
+        self.assertIn("worktree changed since the preflight; not launched", out)
+        self.assertEqual(self.runs(), 0)
+        self.assertNotEqual(code, wf.OK, out)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -5740,7 +5740,7 @@ def _absolute_selector(selector: str) -> str:
 
 
 def _checkout_ident(selector: str, env: dict, cache: dict | None = None):
-    """(top, key, repository root) of the checkout a selector names, by the same strict
+    """The Checkout (top, key, common git directory) a selector names, by the same strict
     identity an ownership lease records (git's toplevel, so a subdirectory selector meets its
     checkout); None when the selector cannot be resolved to a git checkout."""
     if cache is not None and selector in cache:
@@ -6066,6 +6066,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                    and j["inputs"] != now_fp[i]["inputs"]}
     key_cache: dict = {}
     ident_cache: dict = {}
+    pinned: dict = {}  # tid -> the Checkout the preflight checked: the launch goes there
     shared = [_visible(f"{a} and {b} ({selector[a]})")
               for a, b in (_concurrent_pairs(data, launchable | _may_retry(recover, resumed, data, launches, env, changed),
                                  {i: (_checkout_key(sel, env, key_cache) if args.apply else sel)  # a dry run only compares names
@@ -6081,6 +6082,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             ident = _checkout_ident(selector[tid], env, ident_cache)
             try:
                 if ident:
+                    pinned[tid] = ident
                     _cross_task(home, env, ident.key, None, ident.common, ident.top)
                 else:  # the checkout cannot be identified: any writer or unreadable record counts
                     _cross_task(home, env, None, None, unresolved=True)
@@ -6425,7 +6427,29 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             # this attempt's checkout. If the lookup fails now but the preflight resolved one, the
             # agent is launched into that checkout, named by path, never by a name that may map
             # elsewhere. With none resolved at all the selector name is all there is.
-            where = _selector_repo(selector[tid], env)
+            pin = pinned.get(tid)
+            if pin:  # the checkout the preflight checked, by path: the selector may map elsewhere now
+                changed_since = None
+                try:
+                    if _checkout(pin.top) != pin:
+                        changed_since = "worktree changed since the preflight; not launched"
+                    else:
+                        _cross_task(home, env, pin.key, None, pin.common, pin.top)
+                except Refused as exc:
+                    changed_since = (f"worktree changed since the preflight; not launched "
+                                     f"({_visible(exc)})")
+                if changed_since:
+                    print(f"{tid}: {changed_since}")
+                    ledger = _release_slot(ctx, scope, ledger)  # the slot was reserved above
+                    why[tid] = changed_since
+                    print(f"{tid}: {finish_task(tid, False, retry=False)}")
+                    continue
+                i = ln["cmd"].index("--worktree") + 1
+                ln = launches[tid] = dict(ln, cmd=[*ln["cmd"][:i], f"path:{pin.top}",
+                                                   *ln["cmd"][i + 1:]])
+                where = pin.top
+            else:
+                where = _selector_repo(selector[tid], env)
             if not where and bases.get(tid):
                 where = bases[tid]
                 i = ln["cmd"].index("--worktree") + 1
