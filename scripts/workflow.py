@@ -3721,15 +3721,23 @@ def _ts(t) -> str:
     return dt.datetime.fromtimestamp(int(t), dt.timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
 
 
+def _launch_text(cur: dict) -> str:
+    """What a lease says about its launch. A lease made by `release` never launched anything, so
+    it has no launch to have been interrupted; a start or switch still pending was."""
+    if cur["via"] == "release":
+        return "launch none"
+    return f"launch {cur['launch']}" + (
+        " (launch outcome not recorded: aw stopped during the launch)"
+        if cur["launch"] == "pending" else "")
+
+
 def _lease_line(cur: dict) -> str:
     """The one summary of a lease that every message, `sessions` and `status` print."""
     return _visible(
         f"{cur['status']} {cur['agent'] or 'unknown agent'} {cur['model'] or 'default'} effort "
         f"{cur['effort'] or 'default'}, lease {cur['lease'][:8]} since {_ts(cur['acquired_at'])} "
-        f"(aw {cur['via']}), launch {cur['launch']}"
-        + (" (launch outcome not recorded: aw stopped during the launch)"
-           if cur["launch"] == "pending" else "")
-        + f", worktree {cur['worktree'] or 'unresolved'}, session reference: not recorded")
+        f"(aw {cur['via']}), {_launch_text(cur)}"
+        f", worktree {cur['worktree'] or 'unresolved'}, session reference: not recorded")
 
 
 def _handoff_default(task: str) -> str | None:
@@ -3885,6 +3893,7 @@ def cmd_release(args, env: dict, home: Path) -> int:
                 handoff, inherited):
             raise Refused(f"{_visible(handoff['ref'])} is the handoff this lease took over from; "
                           "write a new one.")
+        _cross_task(home, env, key, path, repo, top, unbound=False)  # as switch would
         now = int(time.time())
         if doc is None:  # no record at all: a legacy task enters the flow released
             new = wfowner.lease(_lease_id(), "release", "legacy", None, None, None,
@@ -3905,6 +3914,7 @@ def cmd_release(args, env: dict, home: Path) -> int:
                 raise Refused(f"task {_visible(task)}'s ownership changed while this command "
                               f"ran (now: {_lease_line(again['current']) if again else 'none'}); "
                               "nothing was recorded. Rerun it.")
+            _cross_task(home, env, key, path, repo, top, unbound=False)
             _write_owner(path, new)
     cur = new["current"]
     out = {"version": 1, "task": task, "lease": cur["lease"], "worktree": top,
@@ -3944,8 +3954,13 @@ def _same_handoff(a: dict, b: dict) -> bool:
 
 
 def _release_changed(old: dict, new: dict) -> bool:
+    """Whether releasing again records anything new: the handoff's `at` is only the clock."""
     a, b = old["current"], new["current"]
-    return any(a[k] != b[k] for k in ("status", "stamp", "handoff", "worktree", "key"))
+    if any(a[k] != b[k] for k in ("status", "stamp", "worktree", "key", "branch")):
+        return True
+    ha, hb = a["handoff"], b["handoff"]
+    return (ha and {k: v for k, v in ha.items() if k != "at"}) != (
+        hb and {k: v for k, v in hb.items() if k != "at"})
 
 
 # ----- fencing the launchers: one active writer per task and per worktree
@@ -4366,7 +4381,7 @@ def _session_text(task: str, scope: str, v: dict) -> str:
     return _visible(
         f"{task} {scope.rsplit('@', 1)[-1]}: {v['status']} {v['agent'] or 'unknown agent'} "
         f"{v['model'] or 'default'} effort {v['effort'] or 'default'}, lease {v['lease'][:8]} "
-        f"since {_ts(v['acquired_at'])} (aw {v['via']}), launch {v['launch']}, worktree "
+        f"since {_ts(v['acquired_at'])} (aw {v['via']}), {_launch_text(v)}, worktree "
         f"{v['worktree'] or 'unresolved'}, handoff "
         f"{v['handoff']['kind'] if v['handoff'] else 'none'}; stale: "
         f"{', '.join(v['stale']) or 'no'}")
@@ -4418,14 +4433,23 @@ def _task_from_branch(branch: str | None) -> str | None:
     return None
 
 
-def _handoff_match(cur: dict, top: str) -> tuple[str, str | None]:
-    """(verdict, reason): does the worktree still match what the release recorded? The verdict
-    is yes, no or unknown."""
+def _handoff_match(cur: dict, top: str, key: str | None = None, held=None
+                   ) -> tuple[str, str | None]:
+    """(verdict, reason): would a switch into this worktree accept the release? The verdict is
+    yes, no or unknown. `key` is the worktree's identity; `held` runs the check that no other
+    task holds the checkout and raises Refused when one does."""
     if cur["status"] != "released" or not cur["stamp"]:
         return "unknown", "the lease is still active, nothing was released"
     h = cur["handoff"]
     if not h:
         return "unknown", "released without a handoff"
+    if key and cur["key"] and cur["key"] != key:
+        return "no", (f"the lease is for worktree {cur['worktree']}, not {top}")
+    if held:
+        try:
+            held()
+        except Refused as exc:
+            return "no", str(exc).split(";")[0]
     exclude = None
     if h["kind"] == "local":
         realtop = os.path.realpath(top)
@@ -4479,7 +4503,9 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
                     {"state": "none"} if cur is None else
                     {"state": cur["status"], **_lease_view(cur, time.time())})
     match, why = ("unknown", "no ownership record") if cur is None else (
-        ("unknown", "the ownership record is unreadable") if reason else _handoff_match(cur, top))
+        ("unknown", "the ownership record is unreadable") if reason else _handoff_match(
+            cur, top, key, lambda: _cross_task(home, env, key, _owner_file(home, env, scope),
+                                               repo, top, unbound=False)))
     if match == "no":
         code = CHANGES
     h = cur["handoff"] if cur else None

@@ -2,6 +2,7 @@
 a fake orca only: no real agent is ever launched."""
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -96,13 +97,17 @@ class FenceBase(tw.Base):
         self.ok("start", task, agent, "do", "it")
         return self.wts / task
 
-    def handed_off_in(self, d, task):
+    def handed_off_in(self, d, task, held=False):
+        """Release `task` in `d`. `held`: while another task still holds `d`, which release now
+        refuses; this builds that state anyway, as a race or a hand-edited record would."""
         d = Path(d)
         p = d / "docs/agent/tasks" / task / "HANDOFF.md"
         p.parent.mkdir(parents=True, exist_ok=True)
         branch = wf.git(d, "branch", "--show-current")
         p.write_text(f"branch: {branch}\nHEAD: {wf.git(d, 'rev-parse', 'HEAD')[:9]}\n")
-        self.ok("release", task, "--worktree", f"path:{d}", "--handoff", str(p), "--apply")
+        with (mock.patch.object(wf, "_cross_task", lambda *a, **k: None) if held
+              else contextlib.nullcontext()):
+            self.ok("release", task, "--worktree", f"path:{d}", "--handoff", str(p), "--apply")
 
     def launches(self):
         return self.log.read_text().count("==LAUNCH==") if self.log.exists() else 0
@@ -166,7 +171,7 @@ class DuplicateWriterTests(FenceBase):
         cur = self.record("t1")["current"]
         top, key = wf._worktree_identity(wt)
         self.assertEqual((cur["worktree"], cur["key"], cur["launch"]), (top, key, "started"))
-        self.handed_off_in(wt, "t2")
+        self.handed_off_in(wt, "t2", held=True)
         out = self.refused("switch", "t2", "claude", "--worktree", f"path:{wt}")
         self.assertIn("worktree", out)
         self.assertIn("held by task t1", out)
@@ -189,7 +194,7 @@ class DuplicateWriterTests(FenceBase):
         alias = self.tmp / "alias"
         alias.symlink_to(wt)
         for sel in (f"path:{alias}", f"path:{wt / 'sub'}", f"path:{alias / 'sub'}"):
-            self.handed_off_in(wt, "t2")
+            self.handed_off_in(wt, "t2", held=True)
             out = self.refused("switch", "t2", "claude", "--worktree", sel)
             self.assertIn("held by task t1", out, sel)
         self.assertEqual(self.launches(), 1)

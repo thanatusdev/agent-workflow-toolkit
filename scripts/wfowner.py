@@ -200,7 +200,7 @@ def release(doc: dict, lease_id: str, stamp: dict, handoff: dict | None, now: in
     """Yield the lease: record the worktree state and the handoff. Releasing again updates both."""
     cur = _own(doc, lease_id)
     return dict(doc, current=dict(cur, status="released", stamp=stamp, handoff=handoff,
-                                  released_at=int(now) if cur["released_at"] is None
+                                  branch=stamp["branch"], released_at=int(now) if cur["released_at"] is None
                                   else cur["released_at"]))
 
 

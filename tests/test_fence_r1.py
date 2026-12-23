@@ -254,7 +254,7 @@ class FailClosedTests(tf.FenceBase):
     def setUp(self):
         super().setUp()
         self.wt = self.started_new("t1")
-        self.handed_off_in(self.wt, "t2")
+        self.handed_off_in(self.wt, "t2", held=True)
 
     def switch_t2(self):
         return self.refused("switch", "t2", "claude", "--worktree", f"path:{self.wt}")
@@ -889,6 +889,7 @@ class RecordInvariantTests(tf.FenceBase):
         self.ok("release", "42", "--worktree", f"path:{self.wts / 'issue-42'}", "--handoff", url,
                 "--apply")
         read_all()                                           # a github handoff
+        self.ok("release", "t1", "--worktree", f"path:{self.wt}", "--handoff", str(h), "--apply")
         self.ok("release", "t9", "--worktree", f"path:{self.wt}", "--apply")
         read_all()                                           # a legacy task entering released, no handoff
         self.assertGreaterEqual(len(seen), 8)
@@ -915,6 +916,90 @@ class PreviewEscapeTests(tf.FenceBase):
         with open(self.log, newline="") as fh:  # raw: a CR must not be read back as a newline
             sent = fh.read()
         self.assertIn("H\x1b[31m\x07\rred.md", sent)
+
+
+class StatusAndReleaseViewTests(tf.FenceBase):
+    """Finding 16: status and release give the verdict switch would; a launch that never
+    happened is not described as an interrupted one; a re-release that changes nothing but the
+    clock is a no-op; the lease's branch follows the stamp."""
+
+    def status(self, *extra, wt=None):
+        code, out = self.cli("status", "t1", "--worktree", f"path:{wt or self.root}", "--json",
+                             *extra)
+        return code, json.loads(out)["handoff"]
+
+    def test_status_from_another_worktree_does_not_match(self):
+        # a GitHub handoff, so only the worktree identity can tell the checkouts apart
+        tw.git(self.root, "remote", "add", "origin", "https://github.com/o/r.git")
+        self.ok("start", "42", "codex")
+        url = "https://github.com/o/r/issues/42#issuecomment-123"
+        self.ok("release", "42", "--worktree", f"path:{self.root}", "--handoff", url, "--apply")
+        other = self.tmp / "other"
+        tw.git(self.root, "worktree", "add", "-q", "-f", str(other),
+               wf.git(self.root, "branch", "--show-current"))
+        code, out = self.cli("status", "42", "--worktree", f"path:{self.root}", "--json")
+        self.assertEqual(json.loads(out)["handoff"]["matches"], "yes", out)
+        code, out = self.cli("status", "42", "--worktree", f"path:{other}", "--json")
+        h = json.loads(out)["handoff"]
+        self.assertEqual((code, h["matches"]), (wf.CHANGES, "no"), out)
+        self.assertIn("worktree", h["reason"])
+        code, text = self.cli("status", "42", "--worktree", f"path:{other}")
+        self.assertIn("matches the worktree: no", text)
+        # and switch refuses the same state
+        self.refused("switch", "42", "claude", "--worktree", f"path:{other}")
+
+    def test_status_and_release_see_another_task_holding_the_checkout(self):
+        self.started()
+        self.handed_off_in(self.root, "t1")
+        self.put("t2")
+        code, h = self.status()
+        self.assertEqual((code, h["matches"]), (wf.CHANGES, "no"), h)
+        self.assertIn("t2", h["reason"])
+        out = self.refused("release", "t1", "--worktree", f"path:{self.root}", "--apply")
+        self.assertIn("held by task t2", out)
+
+    def test_a_legacy_release_is_not_an_interrupted_launch(self):
+        self.ok("release", "t9", "--worktree", f"path:{self.root}", "--apply")
+        code, out = self.cli("status", "t9", "--worktree", f"path:{self.root}")
+        self.assertIn("released", out)
+        for text in (out, self.ok("sessions")):
+            self.assertNotIn("stopped during the launch", text)
+            self.assertNotIn("launch pending", text)
+            self.assertIn("launch none", text)
+
+    def test_an_interrupted_start_or_switch_still_says_so(self):
+        for via in ("start", "switch"):
+            with self.subTest(via=via):
+                self.put("t1", launch="pending", via=via)
+                self.assertIn("stopped during the launch", self.ok("sessions"))
+                self.assertIn("stopped during the launch", self.ok("status", "t1"))
+                self.assertIn("launch pending", self.ok("sessions"))
+                self.path("t1").unlink()
+
+    def test_a_re_release_a_second_later_changes_nothing(self):
+        self.started()
+        self.handed_off_in(self.root, "t1")
+        h = self.root / "docs/agent/tasks/t1/HANDOFF.md"
+        before = self.path("t1").read_bytes()
+        with mock.patch.object(wf.time, "time", lambda: 4_000_000_000):
+            for extra in ((), ("--apply",)):
+                code, out = self.cli("release", "t1", "--worktree", f"path:{self.root}",
+                                     "--handoff", str(h), *extra)
+                self.assertEqual(code, wf.OK, out)
+                self.assertIn("already released", out)
+        self.assertEqual(self.path("t1").read_bytes(), before)
+
+    def test_releasing_after_a_branch_change_updates_the_lease_branch(self):
+        self.put("t1")
+        self.assertEqual(self.record("t1")["current"]["branch"], "main")
+        tw.git(self.root, "switch", "-q", "-c", "topic")
+        h = self.root / "docs/agent/tasks/t1/HANDOFF.md"
+        h.parent.mkdir(parents=True)
+        h.write_text(f"branch: topic\nHEAD: {wf.git(self.root, 'rev-parse', 'HEAD')[:9]}\n")
+        self.ok("release", "t1", "--worktree", f"path:{self.root}", "--handoff", str(h),
+                "--apply")
+        cur = self.record("t1")["current"]
+        self.assertEqual((cur["stamp"]["branch"], cur["branch"]), ("topic", "topic"))
 
 
 if __name__ == "__main__":
