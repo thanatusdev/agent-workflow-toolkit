@@ -6443,6 +6443,139 @@ class BudgetCommandTests(Base):
         self.assertEqual(code, wf.REFUSED, out)
         self.assertIn("max_launches: 1 (enforced)", out)
 
+    def git_in(self, d, *argv):
+        subprocess.run(["git", "-C", str(d), "-c", "user.email=t@t", "-c", "user.name=t",
+                        "-c", "protocol.file.allow=always", *argv], check=True, capture_output=True)
+
+    def cap_config(self, d, cap):
+        (d / "docs" / "agent").mkdir(parents=True, exist_ok=True)
+        (d / "docs" / "agent" / "budget.json").write_text(
+            '{"profiles": {"eco": {"max_launches": %d}}}' % cap)
+        self.git_in(d, "add", "-A")
+        self.git_in(d, "commit", "-qm", "cfg")
+
+    def assert_each_counts_alone(self, x, y, own_cap_for=None):
+        sx, sy = f"path:{x}", f"path:{y}"
+        self.assertNotEqual(wf._task_scope("22", x), wf._task_scope("22", y))
+        env = dict(self.env, AW_BUDGET_CONFIG=str(self.tmp / "cap1.json"))
+        (self.tmp / "cap1.json").write_text('{"profiles": {"eco": {"max_launches": 1}}}')
+        self.assertEqual(self.cli("review", "22", "codex", "--worktree", sx, env=env)[0], 0)
+        self.assertEqual(self.cli("review", "22", "codex", "--worktree", sy, env=env)[0], 0)
+        code, out = self.cli("review", "22", "codex", "--worktree", sx, env=env)
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("max_launches: 1 (enforced)", out)
+
+    def super_with_submodules(self):
+        sup = self.tmp / "sup"
+        sup.mkdir()
+        self.git_in(sup, "init", "-q", "-b", "main")
+        for n in ("a", "b"):
+            src = self.tmp / f"src-{n}"
+            src.mkdir()
+            self.git_in(src, "init", "-q", "-b", "main")
+            self.git_in(src, "commit", "-q", "--allow-empty", "-m", "s")
+            self.git_in(sup, "submodule", "add", "-q", str(src), n)
+        self.git_in(sup, "commit", "-qm", "mods")
+        return sup, sup / "a", sup / "b"
+
+    def test_submodules_have_separate_ledgers_and_configs(self):
+        sup, a, b = self.super_with_submodules()
+        self.assertEqual(len({wf._task_scope("22", d) for d in (sup, a, b)}), 3)
+        self.assert_each_counts_alone(a, b)
+        linked = self.tmp / "a-linked"
+        self.git_in(a, "worktree", "add", "-q", "-b", "x", str(linked))
+        self.assertEqual(wf._task_scope("22", linked), wf._task_scope("22", a))
+        self.cap_config(sup, 5)
+        self.cap_config(a, 1)
+        for sel, want in ((a, "max_launches: 1 (enforced)"), (b, "max_launches: 6 (enforced)")):
+            out = self.cli("review", "22", "codex", "--worktree", f"path:{sel}", "--dry-run")[1]
+            self.assertIn(want, out)
+        linked2 = self.tmp / "a-linked2"  # made after the config was committed
+        self.git_in(a, "worktree", "add", "-q", "-b", "y", str(linked2))
+        self.assertEqual(self.cli("review", "23", "codex", "--worktree", f"path:{a}")[0], 0)
+        self.assertEqual(self.ledger_repos("23"), [str(a.resolve())])  # a checkout, never a git dir
+        code, out = self.cli("review", "23", "codex", "--worktree", f"path:{linked2}")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("max_launches: 1 (enforced)", out)
+        self.assertEqual(self.ledger_repos("23"), [str(a.resolve())])
+
+    def ledger_repos(self, task="22"):
+        d = self.tmp / "state" / "budget" / "ledgers"
+        return [json.loads(f.read_text()).get("repo")
+                for f in sorted(d.glob(wf.worktree_name(task) + "@*.json"))]
+
+    def test_an_unreadable_checkout_is_a_refusal_not_the_git_directorys_config(self):
+        gd = self.tmp / "gd"
+        gd.mkdir()
+        r = self.tmp / "r"
+        r.mkdir()
+        self.git_in(r, "init", "-q", "-b", "main", f"--separate-git-dir={gd / 's.git'}")
+        self.git_in(r, "commit", "-q", "--allow-empty", "-m", "i")
+        self.cap_config(r, 1)
+        self.assertEqual(self.cli("review", "22", "codex", "--worktree", f"path:{r}")[0], 0)
+        real = wf.subprocess.run
+
+        def flaky(argv, *a, **kw):
+            if "--show-toplevel" in argv:
+                raise subprocess.TimeoutExpired(argv, 30)
+            return real(argv, *a, **kw)
+        with mock.patch.object(wf.subprocess, "run", flaky):
+            code, out = self.cli("review", "22", "codex", "--worktree", f"path:{r}")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertEqual(self.launches(), 1)
+        self.assertEqual(self.ledger_repos(), [str(r.resolve())])
+
+    def test_a_bare_repository_uses_its_git_directory_as_the_checkout(self):
+        bare = self.tmp / "bare.git"
+        self.git_in(self.tmp, "init", "-q", "--bare", str(bare))
+        self.assertEqual(wf._repo_checkout(bare), bare.resolve())
+
+    def test_a_carriage_return_in_an_ordinary_path_keeps_its_old_ledger_name(self):
+        import hashlib
+        d = self.tmp / "plain\rcr"
+        d.mkdir()
+        self.git_in(d, "init", "-q", "-b", "main")
+        old = str(d.resolve()).replace("\r", "\n")  # what git() normalized it to
+        want = f"{wf.worktree_name('22')}@" + hashlib.sha256(old.encode()).hexdigest()[:8]
+        self.assertEqual(wf._task_scope("22", d), want)
+        self.assertEqual(wf._repo_checkout(d), d.resolve())  # the config and ctx use the true path
+
+    def test_separate_git_dirs_have_separate_ledgers_and_configs(self):
+        gd = self.tmp / "gd"
+        gd.mkdir()
+        r1, r2 = self.tmp / "r1", self.tmp / "r2"
+        for n, r in (("r1", r1), ("r2", r2)):
+            r.mkdir()
+            self.git_in(r, "init", "-q", "-b", "main", f"--separate-git-dir={gd / (n + '.git')}")
+            self.git_in(r, "commit", "-q", "--allow-empty", "-m", "i")
+        self.assert_each_counts_alone(r1, r2)
+        self.cap_config(r1, 1)
+        out = self.cli("review", "22", "codex", "--worktree", f"path:{r1}", "--dry-run")[1]
+        self.assertIn("max_launches: 1 (enforced)", out)
+        out = self.cli("review", "22", "codex", "--worktree", f"path:{r2}", "--dry-run")[1]
+        self.assertIn("max_launches: 6 (enforced)", out)
+
+    def test_an_ordinary_repositorys_ledger_name_is_unchanged(self):
+        import hashlib
+        r = self.repo_with_cap("plain", 1)
+        want = f"{wf.worktree_name('22')}@" + hashlib.sha256(str(r.resolve()).encode()).hexdigest()[:8]
+        self.assertEqual(wf._task_scope("22", r), want)
+        linked = self.tmp / "plain-linked"
+        self.git_in(r, "worktree", "add", "-q", "-b", "x", str(linked))
+        self.assertEqual(wf._task_scope("22", linked), want)
+        ledger = self.tmp / "state" / "budget" / "ledgers" / (want + ".json")
+        ledger.parent.mkdir(parents=True)
+        ledger.write_text(json.dumps({"version": 1, "profile": "eco", "started": time.time(), "launches": [
+            {"role": "reviewer", "agent": "codex", "task": "22", "at": time.time(), "profile": "eco"}]}))
+        code, out = self.cli("review", "22", "codex", "--worktree", f"path:{r}")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("max_launches: 1 (enforced)", out)
+
+    def test_outside_git_the_scope_tag_is_norepo(self):
+        d = self.tmp / "nogit"
+        d.mkdir()
+        self.assertTrue(wf._task_scope("22", d).endswith("@norepo"))
+
     def test_a_workflow_aimed_at_another_repo_uses_that_repos_budget(self):
         other = self.repo_with_cap("other", 1)
         path = self.wf_file(wf_task("a", provider="codex"), wf_task("b", provider="codex"))
