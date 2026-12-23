@@ -3876,12 +3876,12 @@ def _sh(*parts: str) -> str:
 
 def _cross_task(home: Path, env: dict, key: str | None, own: Path | None,
                 repo: Path | None = None, top: str | None = None,
-                unbound: bool = True) -> None:
+                unbound: bool = True, unresolved: bool = False) -> None:
     """R2: another task's active lease on the same checkout, and an unbound `start` lease of
     this repository that may be creating it (the checkout did not exist when that start began).
     An unreadable record, or a listing that fails, refuses when the record is this repository's
     (the file name carries the repository tag), because ownership cannot be verified."""
-    if not key:
+    if not key and not unresolved:
         return
     d = _owners_dir(home, env)
     try:
@@ -3901,13 +3901,18 @@ def _cross_task(home: Path, env: dict, key: str | None, own: Path | None,
         try:
             doc = _read_owner(p)
         except Refused as exc:
-            if name[:-5].rsplit("@", 1)[-1] == tag:
-                raise Refused(f"{exc} It is this repository's, so aw cannot rule out a writer "
+            if unresolved or name[:-5].rsplit("@", 1)[-1] == tag:
+                raise Refused(f"{exc} It {'may be' if unresolved else 'is'} this repository's, so aw cannot rule out a writer "
                               "in this worktree; nothing was launched.") from None
             continue
         cur = doc["current"] if doc else None
         if not cur or cur["status"] != "active":
             continue
+        if unresolved:
+            raise Refused(f"the worktree cannot be resolved to a git checkout, and task "
+                          f"{_visible(doc['task'])} has an active writer ({_lease_line(cur)}), "
+                          "so aw cannot rule out a second writer in it. Use path:<dir> of an "
+                          "existing checkout, or release that task first.")
         if cur["key"] == key:
             raise Refused(f"worktree {_visible(cur['worktree'])} is held by task "
                           f"{_visible(doc['task'])} ({_lease_line(cur)}); one writer per "
@@ -5476,10 +5481,29 @@ def _absolute_selector(selector: str) -> str:
     return selector
 
 
+def _checkout_ident(selector: str, env: dict, cache: dict | None = None):
+    """(top, key, repository root) of the checkout a selector names, by the same strict
+    identity an ownership lease records (git's toplevel, so a subdirectory selector meets its
+    checkout); None when the selector cannot be resolved to a git checkout."""
+    if cache is not None and selector in cache:
+        return cache[selector]
+    ident = None
+    repo = _selector_repo(selector, env)
+    if repo:
+        try:
+            top, key = _worktree_identity(repo)
+            ident = (top, key, _repo_root(Path(top)))
+        except Refused:
+            ident = None
+    if cache is not None:
+        cache[selector] = ident
+    return ident
+
+
 def _checkout_key(selector: str, env: dict, cache: dict | None = None) -> str:
-    """Identity of the checkout a selector names: device and inode, so symlink aliases and
-    case variants on a case-insensitive volume meet; the selector itself when it cannot be
-    resolved."""
+    """Identity of the directory a selector names, for comparing tasks of one run: device and
+    inode, so symlink aliases and case variants meet; the selector itself when it cannot be
+    resolved. (A lease uses _checkout_ident: the git toplevel.)"""
     if cache is not None and selector in cache:
         return cache[selector]
     repo = _selector_repo(selector, env)
@@ -5784,6 +5808,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                    if i in launches and j.get("state") == "launched" and j.get("inputs")
                    and j["inputs"] != now_fp[i]["inputs"]}
     key_cache: dict = {}
+    ident_cache: dict = {}
     shared = [_visible(f"{a} and {b} ({selector[a]})")
               for a, b in (_concurrent_pairs(data, launchable | _may_retry(recover, resumed, data, launches, env, changed),
                                  {i: (_checkout_key(sel, env, key_cache) if args.apply else sel)  # a dry run only compares names
@@ -5796,9 +5821,12 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                       "use --concurrency 1.")
     if args.apply:  # one writer per worktree: aw start/switch leases are honoured, one way only
         for tid in sorted(launchable | _may_retry(recover, resumed, data, launches, env, changed)):
-            key = _checkout_key(selector[tid], env, key_cache)
+            ident = _checkout_ident(selector[tid], env, ident_cache)
             try:
-                _cross_task(home, env, key, None)
+                if ident:
+                    _cross_task(home, env, ident[1], None, ident[2], ident[0])
+                else:  # the checkout cannot be identified: any writer or unreadable record counts
+                    _cross_task(home, env, None, None, unresolved=True)
             except Refused as exc:
                 raise Refused(f"workflow task {_plain(tid)} would launch into a worktree that "
                               f"has an active writer: {exc}; nothing was launched") from None

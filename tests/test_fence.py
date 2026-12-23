@@ -854,6 +854,54 @@ class WorkflowRunTests(FenceBase):
         self.assertNotEqual(self.run_apply()[0], wf.REFUSED)
         self.assertEqual(self.runs(), 1)
 
+    # finding 3 (preflight) and 4: same-repo unverifiable records, and one checkout identity
+    def test_an_unreadable_record_of_this_repository_refuses_the_run(self):
+        self.put("t1")
+        self.free("t1")
+        tag = wf._repo_tag(wf._repo_root(self.root))
+        (self.owners() / f"t7@{tag}.json").write_text("{")
+        code, out = self.run_apply()
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("is unreadable", out)
+        self.assertEqual(self.runs(), 0)
+
+    def test_an_unreadable_record_of_another_repository_does_not_block_the_run(self):
+        self.owners().mkdir(parents=True, exist_ok=True)
+        (self.owners() / "t7@0badc0de.json").write_text("{")
+        code, out = self.run_apply()
+        self.assertNotEqual(code, wf.REFUSED, out)
+        self.assertEqual(self.runs(), 1)
+
+    def test_an_unbound_start_lease_refuses_the_run_into_a_new_worktree(self):
+        top, key = wf._worktree_identity(self.root)
+        cur = wfowner.lease("0123456789abcdef", "start", "implementer", "claude", None, None,
+                            "name:t1", None, None, "main", "a" * 40, 1, None, existing=[])
+        wf._write_owner(self.path("t1"), wfowner.acquire(
+            None, cur, "t1", wf._task_scope("t1", self.root), str(self.root)))
+        code, out = self.run_apply()
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("may be the one task t1 is creating", out)
+        self.assertEqual(self.runs(), 0)
+
+    def test_a_subdirectory_selector_meets_a_lease_on_the_checkout(self):
+        self.put("t1")
+        sub = self.root / "sub"
+        sub.mkdir()
+        code, out = self.run_apply("--worktree", f"path:{sub}")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("held by task t1", out)
+        self.assertEqual(self.runs(), 0)
+
+    def test_an_unresolved_selector_refuses_while_a_lease_is_active(self):
+        self.put("t1")
+        code, out = self.run_apply("--worktree", f"path:{self.tmp / 'missing'}")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertEqual(self.runs(), 0)
+
+    def test_an_unresolved_selector_is_fine_with_no_lease(self):
+        code, out = self.run_apply("--worktree", f"path:{self.tmp / 'missing'}")
+        self.assertNotIn("active writer", out)  # the fence adds no refusal of its own
+
     def test_a_dry_run_launches_and_writes_nothing(self):
         self.put("t1")
         before = self.path("t1").read_bytes()
