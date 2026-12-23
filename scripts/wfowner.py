@@ -282,7 +282,7 @@ def stamp_diff(a: dict, b: dict) -> str | None:
 # The handoff grammar a local HANDOFF.md must follow (docs: README "Ownership and handoffs").
 # A field is a whole line that starts with its label (after an optional list marker):
 #   HEAD: <sha>            or   HEAD: <sha> dirty: <files not committed>
-#   Worktree / branch: <path> / <branch>     (or `branch: <branch>`)
+#   Worktree / branch: <path> / <branch>     (or `Branch: <branch>`, only a name)
 # The label may be bold, italic or in backticks, and so may the SHA and the branch name, each
 # wrapped in a balanced pair. Exactly one line of each; nothing else on the line. A line that
 # does not start with a label (a checks row quoting `git show HEAD:a.txt`) is not a field.
@@ -290,13 +290,16 @@ _W = r"(?P<w>\*\*|__|\*|_|`)?"
 _CLOSE = r"(?(w)(?:(?P=w)[ \t]*:|:(?P=w))|[ \t]*:)"
 _LEAD = r"^[ \t]*(?:[-*+][ \t]+)?"
 HEAD_LINE = re.compile(_LEAD + _W + r"head" + _CLOSE + r"(?P<rest>.*)$", re.I)
-BRANCH_LINE = re.compile(_LEAD + _W + r"(?:worktree[ \t]*/[ \t]*)?branch" + _CLOSE
+BRANCH_LINE = re.compile(_LEAD + _W + r"(?P<wt>worktree[ \t]*/[ \t]*)?branch" + _CLOSE
                          + r"(?P<rest>.*)$", re.I)
 SHA_VALUE = re.compile(r"[ \t]+(?P<q>\*\*|__|\*|_|`)?(?P<sha>[0-9a-f]{7,64})(?(q)(?P=q))"
                        r"(?P<tail>.*)$")
 DIRTY_TAIL = re.compile(r"[ \t]+(?P<w>\*\*|__|\*|_|`)?dirty(?(w)(?:(?P=w)[ \t]*:|:(?P=w))"
                         r"|[ \t]*:)[ \t]+(?P<files>\S.*?)[ \t]*$", re.I)
 OTHER_FIELD = re.compile(r"(?i)(?<![\w-])[*_`]*(?:head|branch|dirty)[*_`]*[ \t]*:")
+# A second field label inside a branch line's value: after whitespace or at its start.
+SECOND_FIELD = re.compile(r"(?i)(?:^|[ \t])[*_`]*(?:head|dirty|(?:worktree[ \t]*/[ \t]*)?branch)"
+                          r"[*_`]*[ \t]*:")
 NO_FILES = {"no", "none", "false", "n/a", "na", "nothing", "clean", "-", "null", "nil"}
 LINES = re.compile(r"\r\n|\n|\r")
 
@@ -334,10 +337,17 @@ def head_sha(text: str) -> str | None:
     return None if problem else sha
 
 
-def _branch_value(rest: str) -> str:
-    """The text after the last " / " of a branch line's value (the whole value without one)."""
-    value = rest.strip()
-    return value.rsplit(" / ", 1)[-1].strip() if " / " in value else value
+def _branch_value(m) -> tuple[str, str | None]:
+    """(branch value, problem) of one branch line. `Worktree / branch: <path> / <branch>` takes
+    the text after the last " / " (the path may hold slashes and spaces); `Branch: <branch>`
+    takes the whole value, which is only a branch name. A second field on the line is a
+    problem in both forms."""
+    value = m["rest"].strip()
+    if SECOND_FIELD.search(value):
+        return value, "the branch field holds a second field on its line"
+    if m["wt"] and " / " in value:
+        value = value.rsplit(" / ", 1)[-1].strip()
+    return value, None
 
 
 def _unwrap(token: str) -> str:
@@ -377,10 +387,12 @@ def names_state(text: str, branch: str | None, heads: list[str], dirty: bool) ->
         elif len(named) > 1:
             problems.append(f"{len(named)} branch fields")
         else:
-            raw = _branch_value(named[0]["rest"])
-            if re.search(r"\s", raw) or branch not in (raw, _unwrap(raw)):
+            raw, problem = _branch_value(named[0])
+            if problem:
+                problems.append(problem)
+            elif re.search(r"\s", raw) or branch not in (raw, _unwrap(raw)):
                 problems.append(f"branch field names {raw or 'nothing'}, not {branch}"
                                 if not re.search(r"\s", raw) else
-                                "the branch field has more than the branch name after the last "
-                                '" / "')
+                                "the branch field has more than the branch name"
+                                + (' after the last " / "' if named[0]["wt"] else ""))
     return problems

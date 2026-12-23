@@ -21,6 +21,7 @@ import test_fence_r1 as trf  # noqa: E402
 import test_workflow as tw  # noqa: E402
 
 wf = tw.wf
+wfowner = tf.wfowner
 
 
 class SubmoduleVerifyTests(tf.FenceBase):
@@ -253,6 +254,51 @@ class IncompleteListingTests(tf.FenceBase):
                 [], 0, listing, b"")), mock.patch.object(os, "stat", stat):
             self.assertIsNone(wf._repo_worktrees(self.root))
         self.assertEqual([p for p, _ in wf._repo_worktrees(self.root)], [str(self.root)])
+
+
+class BranchFieldTests(tf.FenceBase):
+    """Finding 5 (P1): the `Branch:` form holds only a branch name; the `Worktree / branch:` form
+    holds a path and a branch; a second field on either line is refused."""
+
+    def handoff(self, line):
+        p = self.root / "docs/agent/tasks/t1/HANDOFF.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        head = wf.git(self.root, "rev-parse", "HEAD")[:9]
+        p.write_text(f"{line}\nHEAD: {head}\n")
+        return p
+
+    def release(self, line):
+        self.ok("start", "t1", "codex", "do", "it")
+        p = self.handoff(line)
+        return self.cli("release", "t1", "--worktree", f"path:{self.root}", "--handoff", str(p),
+                        "--apply")
+
+    def test_the_review_reproductions_are_refused_and_the_controls_pass(self):
+        for line in ("Branch: develop  Worktree / branch: wt / main",
+                     "Branch: develop / main", "Worktree / branch: wt / main_",
+                     "Worktree / branch: wt  Branch: develop / main",
+                     "Worktree / branch: wt / main  Branch: main", "Branch: main  HEAD: x"):
+            with self.subTest(line=line):
+                self.assertTrue(wfowner.names_state(f"{line}\nHEAD: {H}\n", "main", [H], False))
+        for line in ("Branch: main", "**Branch:** `main`", "- branch: main",
+                     "Worktree / branch: wt / main", "Worktree / branch: /a b/c / d / main",
+                     "**Worktree / branch:** wt / `main`"):
+            with self.subTest(line=line):
+                self.assertEqual(wfowner.names_state(f"{line}\nHEAD: {H}\n", "main", [H],
+                                                     False), [])
+
+    def test_release_refuses_a_contradictory_branch_line(self):
+        code, out = self.release("Branch: develop  Worktree / branch: wt / main")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("second field", out)
+        self.assertNotEqual(self.record("t1")["current"]["status"], "released")
+
+    def test_release_accepts_the_two_label_forms(self):
+        code, out = self.release("Worktree / branch: wt / main")
+        self.assertEqual(code, wf.OK, out)
+
+
+H = "a" * 40
 
 
 if __name__ == "__main__":
