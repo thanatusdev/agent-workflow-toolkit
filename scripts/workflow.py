@@ -3963,21 +3963,28 @@ def _read_github_handoff(env: dict, ref: str, released_at: int) -> str:
 
     def no(why: str) -> Refused:
         return Refused(f"cannot verify the handoff comment {_visible(ref)}: {why}")
-    r = _gh(env, "api", "--hostname", "github.com", "-H", "Accept: application/vnd.github+json",
-            f"repos/{owner}/{repo}/issues/comments/{cid}", timeout=GITHUB_HANDOFF_TIMEOUT,
-            need="--check-github needs it to read the handoff comment")
+    try:
+        r = _gh(env, "api", "--hostname", "github.com", "-H", "Accept: application/vnd.github+json",
+                f"repos/{owner}/{repo}/issues/comments/{cid}", timeout=GITHUB_HANDOFF_TIMEOUT,
+                need="--check-github needs it to read the handoff comment")
+    except OSError as exc:  # gh cannot be run (a shebang naming a missing interpreter, say)
+        raise no(f"'gh' could not be run ({_visible(exc.strerror or 'error')})") from None
+    except ValueError:  # its output is not UTF-8
+        raise no("the reply from GitHub is not UTF-8 text") from None
     if r.returncode != 0:
         raise no(_visible((r.stderr or "").strip()[:200]) or "gh failed")
     if len(r.stdout) > GITHUB_REPLY_MAX:
         raise no("the reply from GitHub is too large")
+    def constant(name):  # NaN and Infinity are not JSON
+        raise ValueError(name)
     try:
-        info = json.loads(r.stdout)
-    except ValueError:
+        info = json.loads(r.stdout, parse_constant=constant)
+    except (ValueError, RecursionError):  # a malformed or absurdly nested reply
         info = None
     if not isinstance(info, dict):
         raise no("the reply from GitHub is not a JSON object")
     got = info.get("id")
-    for key in ("issue_url", "body", "author_association", "updated_at"):
+    for key in ("issue_url", "html_url", "body", "author_association", "updated_at"):
         if not isinstance(info.get(key), str):
             raise no(f"the reply from GitHub has no valid {key}")
     if not isinstance(got, int) or isinstance(got, bool):
@@ -3986,6 +3993,11 @@ def _read_github_handoff(env: dict, ref: str, released_at: int) -> str:
         raise no("GitHub returned another comment")
     if info["issue_url"].lower() != f"https://api.github.com/repos/{owner}/{repo}/issues/{issue}".lower():
         raise no(f"it is not a comment on issue #{issue} of {owner}/{repo}")
+    # a pull request's comments share the issue endpoint; only its html_url tells them apart
+    if info["html_url"].lower() != \
+            f"https://github.com/{owner}/{repo}/issues/{issue}#issuecomment-{cid}".lower():
+        raise no(f"it is not a comment on issue #{issue} of {owner}/{repo} (a pull request "
+                 "comment does not count)")
     if info["author_association"] not in GITHUB_WRITERS:
         user = info.get("user")
         login = user.get("login") if isinstance(user, dict) else None
@@ -4000,7 +4012,11 @@ def _read_github_handoff(env: dict, ref: str, released_at: int) -> str:
         raise no(f"it was edited at {_visible(info['updated_at'])}, after the release at "
                  f"{_ts(released_at)}; post a new ## Handoff comment and release again")
     body = info["body"]
-    if len(body.encode("utf-8", "replace")) > HANDOFF_MAX:
+    try:
+        size = len(body.encode("utf-8"))
+    except UnicodeEncodeError:  # a lone surrogate: not text a file could hold
+        raise no("its text is not valid Unicode") from None
+    if size > HANDOFF_MAX:
         raise no(f"it is over {HANDOFF_MAX // 1024} KiB")
     if not GITHUB_HANDOFF_HEADING.match(body.lstrip("\ufeff \t\r\n")):
         raise no("it does not start with a ## Handoff heading")
@@ -4192,7 +4208,8 @@ def _handoff_ref(arg: str | None, top: str, task: str, stamp_fn) -> tuple[dict |
         text, stamp["branch"], _accepted_heads(top, wfowner.head_sha(text), stamp["head"], rel),
         stamp["dirty"])
     if problems:
-        raise Refused(f"{_visible(arg)} does not follow the handoff format: {'; '.join(problems)}. "
+        raise Refused(f"{_visible(arg)} does not follow the handoff format: "
+                      f"{_visible('; '.join(problems))}. "
                       'Each field is one whole line, once: "HEAD: <sha of HEAD>" or "HEAD: <sha> '
                       'dirty: <files not committed>", and "Worktree / branch: <path> / <branch>". '
                       'Update the handoff, then rerun.')
@@ -4200,11 +4217,14 @@ def _handoff_ref(arg: str | None, top: str, task: str, stamp_fn) -> tuple[dict |
              "checked": True, "at": int(time.time())}, stamp)
 
 
-def _handoff_label(h: dict | None, read: bool = False) -> str:
+def _handoff_label(h: dict | None, read: bool = False, tried: bool = False) -> str:
+    """`read`: aw read and verified the comment; `tried`: it was asked to, and could not."""
     if not h:
         return "none"
     if h["kind"] == "github" and read:
         return f"github {_visible(h['ref'])} (read on GitHub)"
+    if h["kind"] == "github" and tried:
+        return f"github {_visible(h['ref'])} (attested by the releasing agent)"
     if h["kind"] == "github":
         return f"github {_visible(h['ref'])} (attested by the releasing agent, comment not read)"
     return f"local {_visible(h['ref'])} (sha256 {h['sha256'][:12]})"
@@ -4651,7 +4671,7 @@ def _takeover_verdict(home: Path, env: dict, task: str, ck, doc: dict | None, ow
     problems = wfowner.names_state(body, stamp["branch"], [stamp["head"]], stamp["dirty"])
     if problems:
         return "no", (f"the handoff comment {_visible(handoff['ref'])} does not follow the handoff "
-                      f"format for this worktree: {'; '.join(problems)}. Post a new ## Handoff "
+                      f"format for this worktree: {_visible('; '.join(problems))}. Post a new ## Handoff "
                       "comment with one HEAD line and one Worktree / branch line, then run "
                       f"{_sh('aw', 'release', task, '--handoff', '<its URL>', '--apply')}."), \
             None, None, ""
@@ -4712,7 +4732,8 @@ class _Fence:
         self.snap = _owner_sig(doc)
         if self.ck is not None:  # pinned by the caller: never resolved again here
             self.top, self.key = self.ck.top, self.ck.key
-        elif self.via == "switch" and not dry_run:
+        elif self.via == "switch" and (not dry_run or self.check_github):
+            # a dry run with --check-github must not report success for a handoff it did not check
             raise Refused(f"cannot resolve the worktree {_visible(self.selector)} to a git "
                           "checkout, so ownership cannot be fenced; nothing was recorded or "
                           "launched. Check the selector or use path:<dir>.")
@@ -4764,7 +4785,10 @@ class _Fence:
             self.note = (f"\naw {'read' if github else 'checked'} the handoff " + handoff["ref"]
                          + (" on GitHub" if github else "") + f": it matches {where}. "
                          "Skip the state comparison in Taking over step 2, continue from its "
-                         "Pending actions, and don't redo work or checks it reports as done.")
+                         "Pending actions, and don't redo work or checks it reports as done."
+                         + (f" Take over from exactly that comment ({handoff['ref']}), not from a "
+                            "later ## Handoff comment: aw checked only that one, whatever 'latest "
+                            "handoff' says above." if github else ""))
 
     def _verdict(self, doc, read=True):
         # `read` False: the check under the owner lock, which makes no network call
@@ -5144,7 +5168,7 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
     print("owner: " + (f"unreadable ({_visible(reason)})" if reason else
                        "none" if cur is None else _lease_line(cur, _doc_busy(home, env, doc))))
     if h:
-        label = _handoff_label(h, verified)
+        label = _handoff_label(h, verified, args.check_github)
         note = ("" if h["kind"] == "local" else
                 "; GitHub comment not read" if not args.check_github else
                 "; GitHub comment read and matches" if verified else
