@@ -3334,7 +3334,8 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
         fence = _Fence(env, home, issue_number(args.task_id) or args.task_id,
                        _owner_scope(args.task_id, common), common, "switch", "takeover", args.agent,
                        args.model, args.effort, selector,
-                       force=_confirm_force if getattr(args, "force", False) else None, ck=ck)
+                       force=_confirm_force if getattr(args, "force", False) else None, ck=ck,
+                       check_github=getattr(args, "check_github", False))
         fence.check(args.dry_run)
         reserve = fence.wrap(reserve)
         prompt += fence.note
@@ -4685,8 +4686,9 @@ class _Fence:
     before orca runs), after (record the outcome). A dry run only checks."""
 
     def __init__(self, env, home, task, scope, repo, via, role, agent, model, effort,
-                 selector, branch=None, force=None, ck=None):
+                 selector, branch=None, force=None, ck=None, check_github=False):
         self.env, self.home, self.task, self.scope = env, home, task, scope
+        self.check_github = check_github  # read a GitHub handoff comment (switch --check-github)
         self.repo, self.via, self.role = repo, via, role
         self.agent, self.model, self.effort = agent, model, effort
         self.selector, self.branch, self.force = selector, branch, force
@@ -4749,21 +4751,25 @@ class _Fence:
                        else f"uncommitted changes, fingerprint {stamp['fingerprint']}")
         self.verified = True
         print(f"ownership: {_lease_line(cur) if cur else 'no record'} -> new lease")
-        print(f"handoff: {_handoff_label(handoff)} ({label})")
+        github = handoff["kind"] == "github"
+        read = self.check_github and github
+        print(f"handoff: {_handoff_label(handoff, read)} ({label})")
         where = (f"branch {self.branch or 'detached'} at HEAD {self.base[:9]} ({self._state})")
-        if handoff["kind"] == "github":
+        if github and not read:
             self.note = (f"\naw did not read the handoff {handoff['ref']}: the releasing agent "
                          "attested it. aw checked only that the worktree is as it was released "
                          f"({where}). Read the handoff, compare it with the worktree in Taking "
                          "over step 2, then continue from its Pending actions.")
         else:
-            self.note = ("\naw checked the handoff " + handoff["ref"] + f": it matches {where}. "
+            self.note = (f"\naw {'read' if github else 'checked'} the handoff " + handoff["ref"]
+                         + (" on GitHub" if github else "") + f": it matches {where}. "
                          "Skip the state comparison in Taking over step 2, continue from its "
                          "Pending actions, and don't redo work or checks it reports as done.")
 
-    def _verdict(self, doc):
+    def _verdict(self, doc, read=True):
+        # `read` False: the check under the owner lock, which makes no network call
         return _takeover_verdict(self.home, self.env, self.task, self.ck, doc, self.path,
-                                 self.repo)
+                                 self.repo, self.check_github and read)
 
     # -- the locked step, right before orca runs
     def wrap(self, budget_reserve):
@@ -4850,7 +4856,7 @@ class _Fence:
                               "ran (it no longer names the checkout that was checked); "
                               "nothing was launched. Rerun it.")
             if self.verified:  # the checkout and the handoff may have changed since check
-                verdict, why, again, stamp, _label = self._verdict(doc)
+                verdict, why, again, stamp, _label = self._verdict(doc, read=False)
                 if verdict != "yes":
                     raise Refused(why)
                 if {k: v for k, v in again.items() if k != "at"} != {
@@ -5080,7 +5086,8 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
     else:
         try:
             match, why, *_rest = _takeover_verdict(home, env, task, ck, doc,
-                                                   _owner_file(home, env, scope), repo)
+                                                   _owner_file(home, env, scope), repo,
+                                                   args.check_github)
         except Refused as exc:
             match, why = "unknown", str(exc).split(" (", 1)[-1].split(");")[0]
         if match == "active":
@@ -5093,9 +5100,10 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
     if match == "no":
         code = CHANGES
     h = cur["handoff"] if cur else None
+    verified = bool(h and h["kind"] == "github" and args.check_github and match == "yes")
     out["handoff"] = ({"kind": h["kind"], "ref": h["ref"], "checked": h["checked"],
-                       "matches": match, "reason": why} if h else
-                      {"kind": None, "matches": match, "reason": why})
+                       "matches": match, "reason": why, "github_verified": verified} if h else
+                      {"kind": None, "matches": match, "reason": why, "github_verified": False})
     ctx = "not recorded (pass --session K)"
     out["context"] = None
     if session:
@@ -5136,10 +5144,13 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
     print("owner: " + (f"unreadable ({_visible(reason)})" if reason else
                        "none" if cur is None else _lease_line(cur, _doc_busy(home, env, doc))))
     if h:
-        label = _handoff_label(h)
+        label = _handoff_label(h, verified)
+        note = ("" if h["kind"] == "local" else
+                "; GitHub comment not read" if not args.check_github else
+                "; GitHub comment read and matches" if verified else
+                "; GitHub comment not verified")
         print(f"handoff: {label}; matches the worktree: {match}"
-              + (f" ({_visible(why)})" if why else "")
-              + ("" if h["kind"] == "local" else "; GitHub comment not read"))
+              + (f" ({_visible(why)})" if why else "") + note)
     else:
         print(f"handoff: none; matches the worktree: {match}"
               + (f" ({_visible(why)})" if why else ""))
@@ -7474,6 +7485,9 @@ def build_parser() -> argparse.ArgumentParser:
                                           "name:issue-<n>)")
         if name == "switch":
             p.add_argument("--force", action="store_true", help=FORCE_HELP)
+            p.add_argument("--check-github", action="store_true",
+                           help="read the GitHub ## Handoff comment through gh and check it like "
+                                "a HANDOFF.md (network; default: the URL is only attested)")
         if name == "review":
             p.add_argument("--after-ci", action="store_true",
                            help="wait for the pull request's CI (polls gh, no agent running) and "
@@ -7522,6 +7536,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--worktree", help="orca worktree selector (default: the current directory)")
     p.add_argument("--session", metavar="K", help="session key of a recorded context observation")
     p.add_argument("--profile", help="budget profile to show (default: the configured one)")
+    p.add_argument("--check-github", action="store_true",
+                   help="read a GitHub handoff comment through gh and check it like a HANDOFF.md "
+                        "(network; default: not read)")
     p.add_argument("--json", action="store_true", help="print one JSON object")
     p = common(sub.add_parser("exec", help="run a command; print small output verbatim, else an "
                                            "excerpt and the path of the full output (put the "
