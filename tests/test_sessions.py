@@ -122,7 +122,7 @@ class SessionsTests(FenceBase):
         tw.git(self.root, "worktree", "add", "-q", "-b", "side", str(wt))
         self.put("t1", worktree=False)
         doc = self.record("t1")
-        top, key = wf._worktree_identity(wt)
+        top, key = wf._checkout(wt)[:2]
         doc["current"]["worktree"], doc["current"]["key"] = top, key
         wf._write_owner(self.path("t1"), doc)
         shutil.rmtree(wt)

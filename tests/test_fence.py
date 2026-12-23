@@ -118,7 +118,7 @@ class FenceBase(tw.Base):
         return args[args.index("--prompt") + 1]
 
     def path(self, task="t1", repo=None):
-        return wf._owner_file(self.home, self.env, wf._task_scope(task, repo or self.root))
+        return wf._owner_file(self.home, self.env, wf._owner_scope(task, wf._checkout(repo or self.root).common))
 
     def record(self, task="t1"):
         return wf._read_owner(self.path(task))
@@ -141,12 +141,12 @@ class FenceBase(tw.Base):
 
     def put(self, task="t1", launch="started", status="active", via="start", worktree=True,
             handoff=None):
-        top, key = wf._worktree_identity(self.root)
+        top, key = wf._checkout(self.root)[:2]
         cur = wfowner.lease("0123456789abcdef", via, "implementer", "claude", None, None,
                             f"name:{task}", top if worktree else None, key if worktree else None,
                             "main", wf.git(self.root, "rev-parse", "HEAD"), 1, handoff)
         cur["launch"] = launch
-        doc = wfowner.acquire(None, cur, task, wf._task_scope(task, self.root), str(self.root))
+        doc = wfowner.acquire(None, cur, task, wf._owner_scope(task, wf._checkout(self.root).common), wf._checkout(self.root).common)
         wf._write_owner(self.path(task), doc)
 
 
@@ -169,7 +169,7 @@ class DuplicateWriterTests(FenceBase):
         # amendment A: start made the worktree inside orca; its lease must name it at once
         wt = self.started_new("t1")
         cur = self.record("t1")["current"]
-        top, key = wf._worktree_identity(wt)
+        top, key = wf._checkout(wt)[:2]
         self.assertEqual((cur["worktree"], cur["key"], cur["launch"]), (top, key, "started"))
         self.handed_off_in(wt, "t2", held=True)
         out = self.refused("switch", "t2", "claude", "--worktree", f"path:{wt}")
@@ -549,7 +549,7 @@ class StaleStateTests(FenceBase):
         good = wfowner.acquire(None, wfowner.lease("0123456789abcdef", "start", "implementer",
                                                    "claude", None, None, "name:t1", None, None,
                                                    None, None, 1), "t1",
-                               wf._task_scope("t1", self.root), str(self.root))
+                               wf._owner_scope("t1", wf._checkout(self.root).common), wf._checkout(self.root).common)
         text = json.dumps(good)
         dup = text.replace('"version": 1', '"version": 1, "version": 1', 1)
         v2 = text.replace('"version": 1', '"version": 2', 1)
@@ -851,11 +851,11 @@ class WorkflowRunTests(FenceBase):
         tw.git(other, "init", "-q", "-b", "main")
         tw.git(other, "-c", "user.email=t@e.invalid", "-c", "user.name=t", "commit", "-q",
                "--allow-empty", "-m", "i")
-        top, key = wf._worktree_identity(other)
+        top, key = wf._checkout(other)[:2]
         cur = wfowner.lease("0123456789abcdef", "start", "implementer", "claude", None, None,
                             f"path:{other}", top, key, "main", "a" * 40, 1)
         wf._write_owner(self.path("t9", other), wfowner.acquire(
-            None, cur, "t9", wf._task_scope("t9", other), str(other)))
+            None, cur, "t9", wf._owner_scope("t9", wf._checkout(other).common), wf._checkout(other).common))
         self.assertNotEqual(self.run_apply()[0], wf.REFUSED)
         self.assertEqual(self.runs(), 1)
 
@@ -863,7 +863,7 @@ class WorkflowRunTests(FenceBase):
     def test_an_unreadable_record_of_this_repository_refuses_the_run(self):
         self.put("t1")
         self.free("t1")
-        tag = wf._repo_tag(wf._repo_root(self.root))
+        tag = wf._repo_tag(wf._checkout(self.root).common)
         (self.owners() / f"t7@{tag}.json").write_text("{")
         code, out = self.run_apply()
         self.assertEqual(code, wf.REFUSED, out)
@@ -878,11 +878,11 @@ class WorkflowRunTests(FenceBase):
         self.assertEqual(self.runs(), 1)
 
     def test_an_unbound_start_lease_refuses_the_run_into_a_new_worktree(self):
-        top, key = wf._worktree_identity(self.root)
+        top, key = wf._checkout(self.root)[:2]
         cur = wfowner.lease("0123456789abcdef", "start", "implementer", "claude", None, None,
                             "name:t1", None, None, "main", "a" * 40, 1, None, existing=[])
         wf._write_owner(self.path("t1"), wfowner.acquire(
-            None, cur, "t1", wf._task_scope("t1", self.root), str(self.root)))
+            None, cur, "t1", wf._owner_scope("t1", wf._checkout(self.root).common), wf._checkout(self.root).common))
         code, out = self.run_apply()
         self.assertEqual(code, wf.REFUSED, out)
         self.assertIn("may be the one task t1 is creating", out)

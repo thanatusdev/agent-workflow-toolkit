@@ -153,7 +153,7 @@ class GitProgramTests(tf.FenceBase):
                 st = wf._worktree_stamp(str(self.root))
                 self.assertEqual((st["branch"], st["head"]), (want["branch"], want["head"]))
                 self.assertEqual(st, clean_run)
-                self.assertEqual(wf._worktree_identity(self.root)[0],
+                self.assertEqual(wf._checkout(self.root)[0],
                                  os.path.realpath(self.root))
         env = {"GIT_CONFIG_PARAMETERS": f"'filter.mk.clean={self.tool}'"}
         with self.subTest(var="GIT_CONFIG_PARAMETERS"), mock.patch.dict(os.environ, env):
@@ -329,7 +329,7 @@ echo "switch exit $?"
         self.assertIn("may be the one task t1 is creating", nested)
         self.assertEqual(self.launches(), 1, nested)  # the start; the switch never launched
         self.assertEqual(self.record("t1")["current"]["key"],
-                         wf._worktree_identity(self.wts / "t1")[1])
+                         wf._checkout(self.wts / "t1")[1])
 
     def test_an_unresolved_start_keeps_blocking_new_worktrees_with_a_working_recovery(self):
         self.env["SHOW_FAIL"] = "1"
@@ -352,7 +352,7 @@ echo "switch exit $?"
         code, out = self.cli("start", "t1", "codex", "do", "it")
         self.assertEqual(code, wf.REFUSED, out)
         cur = self.record("t1")["current"]
-        self.assertEqual(cur["key"], wf._worktree_identity(self.wts / "t1")[1])
+        self.assertEqual(cur["key"], wf._checkout(self.wts / "t1")[1])
 
     def test_worktrees_that_existed_stay_usable_and_other_starts_proceed(self):
         old = self.new_worktree("old")
@@ -377,16 +377,17 @@ echo "switch exit $?"
     def test_binding_checks_cross_task_conflicts(self):
         # t2 ends up active on the new worktree (as a forced lease would); t1's bind must not
         # take it silently
-        fence = wf._Fence(self.env, self.home, "t1", wf._task_scope("t1", self.root), self.root,
+        fence = wf._Fence(self.env, self.home, "t1", wf._owner_scope("t1", wf._checkout(self.root).common),
+                          wf._checkout(self.root).common,
                           "start", "implementer", "codex", None, None, "name:t1", "br")
         fence.check(None, False)
         reserve = fence.wrap(None)
         reserve()
         d = self.new_worktree("t1")
         other = wfowner.lease("1123456789abcdef", "start", "implementer", "claude", None, None,
-                              "name:t2", *wf._worktree_identity(d), "br-t1", "a" * 40, 1)
+                              "name:t2", *wf._checkout(d)[:2], "br-t1", "a" * 40, 1)
         wf._write_owner(self.path("t2"), wfowner.acquire(
-            None, other, "t2", wf._task_scope("t2", self.root), str(self.root)))
+            None, other, "t2", wf._owner_scope("t2", wf._checkout(self.root).common), wf._checkout(self.root).common))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             fence.after(0)
@@ -501,7 +502,7 @@ class PinnedTargetTests(Race, tf.FenceBase):
         d = self.tmp / "repo "
         d.mkdir()
         tw.git(d, "init", "-q", "-b", "main")
-        self.assertEqual(wf._worktree_identity(d)[0], os.path.realpath(d))
+        self.assertEqual(wf._checkout(d)[0], os.path.realpath(d))
 
 
 class RecordIdentityTests(tf.FenceBase):

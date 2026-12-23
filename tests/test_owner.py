@@ -132,9 +132,9 @@ class IdentityAndStamp(OwnerBase):
         (self.root / "sub").mkdir()
         link = self.tmp / "alias"
         link.symlink_to(self.root)
-        a = wf._worktree_identity(self.root)
-        self.assertEqual(wf._worktree_identity(self.root / "sub"), a)
-        self.assertEqual(wf._worktree_identity(link), a)
+        a = wf._checkout(self.root)[:2]
+        self.assertEqual(wf._checkout(self.root / "sub")[:2], a)
+        self.assertEqual(wf._checkout(link)[:2], a)
 
     def test_identity_separates_linked_worktrees_and_nested_repos(self):
         wt = self.tmp / "wt"
@@ -142,12 +142,12 @@ class IdentityAndStamp(OwnerBase):
         nested = self.root / "inner"
         nested.mkdir()
         tw.git(nested, "init", "-q")
-        keys = {wf._worktree_identity(p)[1] for p in (self.root, wt, nested)}
+        keys = {wf._checkout(p)[1] for p in (self.root, wt, nested)}
         self.assertEqual(len(keys), 3)
 
     def test_identity_refuses_a_non_repo(self):
         with self.assertRaises(wf.Refused):
-            wf._worktree_identity(self.tmp)
+            wf._checkout(self.tmp)[:2]
 
     def test_clean_and_dirty_stamps(self):
         top = str(self.root)
@@ -235,7 +235,7 @@ class ReleaseTests(OwnerBase):
         self.cwd = os.getcwd()
         os.chdir(self.root)
         self.addCleanup(os.chdir, self.cwd)
-        self.scope = wf._task_scope("t1", self.root)
+        self.scope = wf._owner_scope("t1", wf._checkout(self.root).common)
         self.path = wf._owner_file(self.home, self.env, self.scope)
         self.head = wf.git(self.root, "rev-parse", "HEAD")
         self.hf = self.root / "docs/agent/tasks/t1/HANDOFF.md"
@@ -247,12 +247,13 @@ class ReleaseTests(OwnerBase):
         return p
 
     def put(self, launch="started", handoff=None, status="active", worktree=True):
-        top, key = wf._worktree_identity(self.root)
+        top, key = wf._checkout(self.root)[:2]
         cur = wfowner.lease("0123456789abcdef", "start", "implementer", "claude", None, None,
                             "name:t1", top if worktree else None, key if worktree else None,
                             "main", self.head, 1, handoff)
         cur["launch"] = launch
-        wf._write_owner(self.path, wfowner.acquire(None, cur, "t1", self.scope, str(self.root)))
+        wf._write_owner(self.path, wfowner.acquire(None, cur, "t1", self.scope,
+                                                         wf._checkout(self.root).common))
 
     def rel(self, *extra):
         return self.cli("release", "t1", *extra)
@@ -347,7 +348,7 @@ class ReleaseTests(OwnerBase):
         code, out = self.cli("release", "59", "--handoff", url, "--apply")
         self.assertEqual(code, wf.OK, out)
         self.assertIn("attested", out)
-        path = wf._owner_file(self.home, self.env, wf._task_scope("59", self.root))
+        path = wf._owner_file(self.home, self.env, wf._owner_scope("59", wf._checkout(self.root).common))
         h = wf._read_owner(path)["current"]["handoff"]
         self.assertEqual((h["kind"], h["ref"], h["checked"]), ("github", url, False))
 
@@ -371,7 +372,7 @@ class ReleaseTests(OwnerBase):
         self.assertEqual(self.rel("--apply")[0], wf.OK)
         cur = wf._read_owner(self.path)["current"]
         self.assertEqual((cur["worktree"], cur["status"], cur["agent"]),
-                         (wf._worktree_identity(self.root)[0], "released", "claude"))
+                         (wf._checkout(self.root)[0], "released", "claude"))
 
     def test_re_release_updates_stamp_and_keeps_the_lease(self):
         self.put()
@@ -433,12 +434,13 @@ class ReleaseTests(OwnerBase):
         code, out = self.rel("--apply")
         self.assertEqual(code, wf.REFUSED)
         self.assertIn("unreadable", out)
-        self.assertNotEqual(wf._task_scope("t1", self.root), wf._task_scope("t1", self.tmp))
+        self.assertNotEqual(wf._owner_scope("t1", wf._checkout(self.root).common),
+                            wf._owner_scope("t1", "/elsewhere/.git"))
 
     def test_escaping(self):
         self.put()
         self.handoff()
-        top = wf._worktree_identity(self.root)[0]
+        top = wf._checkout(self.root)[0]
         d = wf._read_owner(self.path)
         d["current"]["worktree"] = top + "\x1b[31m\nforged"
         wf._write_owner(self.path, d)

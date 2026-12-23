@@ -28,6 +28,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # the wfgraph package sits next to this file
@@ -3079,10 +3080,12 @@ def cmd_start(args, env: dict, home: Path) -> int:
     n = issue_number(args.task_id)
     if not n:
         check_task_id(args.task_id)
-    common = git(here, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if not common:
-        raise Refused(f"{here} is not inside a git repository")
-    repo = Path(common).parent  # the main checkout, also when run from a linked worktree
+    ck_here = _checkout(here)
+    if Path(ck_here.common).name != ".git":
+        raise Refused(f"aw start needs a repository whose git directory is <main checkout>/.git; "
+                      f"{_visible(here)} is in a submodule, a separate-git-dir checkout or a "
+                      "bare repository. Use aw switch with --worktree path:<dir> instead.")
+    repo = Path(ck_here.common).parent  # the main checkout, also when run from a linked worktree
     branch = args.branch or (f"issue/{n}" if n else f"task/{args.task_id}")
     request = " ".join(args.request).strip()
     if not request and not n:
@@ -3135,12 +3138,13 @@ def cmd_start(args, env: dict, home: Path) -> int:
         prompt += GRILL_NOTE
         _note_missing_grilling(args.agent, home, env)
     cmd += ["--agent", args.agent, *_launch_opts(args), "--prompt", prompt]
-    reserve = _budget_gate(args, env, home, _task_scope(args.task_id, repo),
+    reserve = _budget_gate(args, env, home, _task_scope(args.task_id, Path(ck_here.top)),
                            (ROLE_BUDGET.get(args.role, "implementer") if args.role
                             else KIND_ROLES.get(args.kind, "implementer")),
                            args.agent, args.task_id, repo)
     task = n or args.task_id
-    fence = _Fence(env, home, task, _task_scope(args.task_id, repo), repo, "start",
+    fence = _Fence(env, home, task, _owner_scope(args.task_id, ck_here.common), ck_here.common,
+                   "start",
                    (ROLE_BUDGET.get(args.role, "implementer") if args.role
                     else KIND_ROLES.get(args.kind, "implementer")),
                    args.agent, args.model, args.effort, f"name:{name}", branch,
@@ -3231,9 +3235,9 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
                            args.task_id, target, ctx)
     fence = None
     if role == "takeover":  # a writer: fenced like `start`
-        repo = _repo_root(target) if target else None
+        common = _checkout(target).common if target else None
         fence = _Fence(env, home, issue_number(args.task_id) or args.task_id,
-                       _task_scope(args.task_id, target), repo, "switch", "takeover", args.agent,
+                       _owner_scope(args.task_id, common), common, "switch", "takeover", args.agent,
                        args.model, args.effort, selector,
                        force=_confirm_force if getattr(args, "force", False) else None)
         fence.check(target, args.dry_run)
@@ -3614,24 +3618,50 @@ def _own_git_text(cwd, *argv: str) -> str | None:
         return None
 
 
-def _worktree_identity(path) -> tuple[str, str]:
-    """(top, key) of the checkout containing `path`: top is git's toplevel, key the device and
-    inode of top, so symlinks, subdirectories and case variants of one checkout meet. Nested
-    repos and submodules have their own toplevel, so they are separate. Device numbers can
-    change when a volume is remounted."""
-    r = _own_git(Path(path), "rev-parse", "--show-toplevel")
-    top = None
-    if r is not None and r.returncode == 0:  # drop only the newline: a name may end in spaces
-        top = os.fsdecode(r.stdout[:-1] if r.stdout.endswith(b"\n") else r.stdout) or None
-    if not top:
-        raise Refused(f"cannot read the worktree state of {_visible(path)} (not a git "
-                      "checkout); nothing was recorded or launched.")
+class Checkout(NamedTuple):
+    """One checkout, resolved once per command: git's toplevel, its device:inode, and the real
+    path of the git directory it shares with its linked worktrees (the repository)."""
+    top: str
+    key: str
+    common: str
+
+
+def _checkout(path) -> Checkout:
+    """The checkout containing `path`, from one git call: top is git's toplevel, key the device
+    and inode of top (so symlinks, subdirectories and case variants of one checkout meet), common
+    the real path of the common git directory, which is the repository's identity: the same from
+    every linked worktree, and distinct for a submodule, a separate git directory or a bare
+    repository (whose directory is not <checkout>/.git). Refuses a path of another shape: both
+    must be absolute and printable. Device numbers can change when a volume is remounted."""
+    def fail(why):
+        return Refused(f"cannot read the worktree state of {_visible(path)} ({why}); nothing was "
+                       "recorded or launched.")
+    r = _own_git(Path(path), "rev-parse", "--show-toplevel", "--path-format=absolute",
+                 "--git-common-dir")
+    if r is None or r.returncode != 0:
+        raise fail("not a git checkout")
+    raw = os.fsdecode(r.stdout[:-1] if r.stdout.endswith(b"\n") else r.stdout)  # a name may end in spaces
+    lines = raw.split("\n")
+    if len(lines) != 2 or not all(ln and os.path.isabs(ln) and ln.isprintable() for ln in lines):
+        raise fail("its path is not a single printable absolute path")
+    top, common = lines
     try:
         st = os.stat(top)
     except OSError as exc:
-        raise Refused(f"cannot read the worktree state of {_visible(top)} ({exc.strerror}); "
-                      "nothing was recorded or launched.") from None
-    return top, f"{st.st_dev}:{st.st_ino}"
+        raise fail(exc.strerror) from None
+    return Checkout(top, f"{st.st_dev}:{st.st_ino}", os.path.realpath(common))
+
+
+def _owner_scope(task: str, common: str | Path | None) -> str:
+    """The ownership record's name: the task in this repository (its common git directory)."""
+    return f"{worktree_name(task)}@{_repo_tag(common)}"
+
+
+def _main_checkout(common: str | Path | None) -> str:
+    """The checkout to name in a printed command for repository `common`: the main checkout when
+    the git directory is <checkout>/.git, else the directory itself."""
+    c = Path(common) if common else Path(".")
+    return str(c.parent if c.name == ".git" else c)
 
 
 def _stamp_git(top: str, env: dict, *argv: str) -> bytes:
@@ -3951,10 +3981,9 @@ def cmd_release(args, env: dict, home: Path) -> int:
     task = issue_number(args.task_id) or args.task_id
     if not issue_number(args.task_id):
         check_task_id(args.task_id)
-    target = _resolve_target(args, env)
-    top, key = _worktree_identity(target)
-    repo = _repo_root(Path(top))
-    scope = _task_scope(task, repo)
+    ck = _checkout(_resolve_target(args, env))
+    top, key, repo = ck.top, ck.key, ck.common
+    scope = _owner_scope(task, repo)
     path = _owner_file(home, env, scope)
 
     def build(doc):
@@ -3979,7 +4008,7 @@ def cmd_release(args, env: dict, home: Path) -> int:
         if doc is None:  # no record at all: a legacy task enters the flow released
             new = wfowner.lease(_lease_id(), "release", "legacy", None, None, None,
                         f"path:{top}", top, key, stamp["branch"], stamp["head"], now)
-            doc = wfowner.acquire(None, new, task, scope, str(repo) if repo else None)
+            doc = wfowner.acquire(None, new, task, scope, repo)
             cur = doc["current"]
         elif not cur["key"]:
             doc = wfowner.bind(doc, cur["lease"], top, key, stamp["branch"])
@@ -4091,6 +4120,7 @@ def _cross_task(home: Path, env: dict, key: str | None, own: Path | None,
                       "nothing was launched.") from None
     tag = _repo_tag(repo)
     repo_s = str(repo) if repo else None
+    main = _main_checkout(repo)
     for name in names:
         p = d / name
         if p == own or not name.endswith(".json"):
@@ -4123,9 +4153,9 @@ def _cross_task(home: Path, env: dict, key: str | None, own: Path | None,
                 f"({_lease_line(cur)}) has no worktree yet and this one did not exist when it "
                 f"began. Wait for that launch to finish and rerun. If it already finished and "
                 f"this is task {t}'s worktree, run "
-                f"{_sh('aw', 'release', doc['task'], '--worktree', 'path:' + (top or str(repo or '.')), '--apply')}"
+                f"{_sh('aw', 'release', doc['task'], '--worktree', 'path:' + (top or main), '--apply')}"
                 f"; if task {t} never created a worktree, run "
-                f"{_sh('aw', 'release', doc['task'], '--worktree', 'path:' + str(repo or '.'), '--apply')}"
+                f"{_sh('aw', 'release', doc['task'], '--worktree', 'path:' + main, '--apply')}"
                 " to free it.")
 
 
@@ -4178,6 +4208,7 @@ class _Fence:
         self.selector, self.branch, self.force = selector, branch, force
         self.path = _owner_file(home, env, scope)
         self.top = self.key = self.snap = self.prev = self.inherited = self.base = None
+        self.ck = None
         self.existing = None
         self.verified = False
         self.note = ""
@@ -4192,7 +4223,8 @@ class _Fence:
         doc = _read_task_owner(self.path, self.task, self.repo)
         self.snap = _owner_sig(doc)
         if target is not None:
-            self.top, self.key = _worktree_identity(target)
+            self.ck = _checkout(target)
+            self.top, self.key = self.ck.top, self.ck.key
         elif self.via == "switch" and not dry_run:
             raise Refused(f"cannot resolve the worktree {_visible(self.selector)} to a git "
                           "checkout, so ownership cannot be fenced; nothing was recorded or "
@@ -4296,7 +4328,7 @@ class _Fence:
                                   f"command ran (now: "
                                   f"{_lease_line(doc['current']) if doc else 'none'}); nothing "
                                   "was launched. Rerun it.")
-                if self.top is not None and _worktree_identity(self.top) != (self.top, self.key):
+                if self.ck is not None and _checkout(self.top) != self.ck:
                     raise Refused(f"the worktree {_visible(self.top)} changed while this command "
                                   "ran (it no longer names the checkout that was checked); "
                                   "nothing was launched. Rerun it.")
@@ -4313,12 +4345,11 @@ class _Fence:
                                     self.effort, self.selector, self.top, self.key, self.branch,
                                     self.base, int(time.time()), self.inherited, self.existing)
                 self.prev = doc
-                scope_repo = str(self.repo) if self.repo else None
                 if self.forcing:
                     _write_owner(self.path, wfowner.force(doc, new))
                 else:
                     _write_owner(self.path, wfowner.acquire(doc, new, self.task, self.scope,
-                                                            scope_repo))
+                                                            self.repo))
             try:
                 undo_budget = budget_reserve() if budget_reserve else None
             except BaseException:
@@ -4338,7 +4369,7 @@ class _Fence:
         """The worktrees of the repository that exist now (device:inode), or None when they
         cannot be listed or there are more than EXISTING_MAX: then no new worktree is
         recognised as old, which fails closed."""
-        r = _own_git(self.repo, "worktree", "list", "--porcelain", "-z") if self.repo else None
+        r = _own_git(Path(self.repo), "worktree", "list", "--porcelain", "-z") if self.repo else None
         if r is None or r.returncode != 0:
             return None
         keys = []
@@ -4390,7 +4421,7 @@ class _Fence:
                 doc = wfowner.bind(doc, self.lease_id, *bound)
             _write_owner(self.path, doc)
         if rc != 0:
-            top = self.top or (bound[0] if bound else None) or str(self.repo)
+            top = self.top or (bound[0] if bound else None) or _main_checkout(self.repo)
             again = _sh("aw", "release", self.task, "--worktree", "path:" + top,
                         *(("--handoff", self.inherited["ref"]) if self.inherited else ()),
                         "--apply")
@@ -4405,7 +4436,7 @@ class _Fence:
                   f"began. If task {_visible(t)}'s worktree exists, run "
                   f"{_sh('aw', 'release', t, '--worktree', 'path:<its path>', '--apply')}; "
                   f"if none was created, run "
-                  f"{_sh('aw', 'release', t, '--worktree', 'path:' + str(self.repo), '--apply')}.")
+                  f"{_sh('aw', 'release', t, '--worktree', 'path:' + _main_checkout(self.repo), '--apply')}.")
 
     def _resolve_new(self):
         """((top, key, branch) of the checkout the start made, None) or (None, why not)."""
@@ -4413,10 +4444,11 @@ class _Fence:
         if target is None:
             return None, "orca did not say where it is"
         try:
-            top, key = _worktree_identity(target)
+            ck = _checkout(target)
         except Refused:
             return None, "its identity cannot be read"
-        if _repo_root(Path(top)) != self.repo:
+        top, key = ck.top, ck.key
+        if ck.common != self.repo:
             return None, "it belongs to another repository"
         if self.existing is None or key in self.existing:
             return None, "it existed before this start began, or the worktrees that existed " \
@@ -4471,16 +4503,17 @@ def _session_text(task: str, scope: str, v: dict) -> str:
 def cmd_sessions(args, env: dict, home: Path) -> int:
     repo = None
     if not args.all:
-        repo = _repo_root(Path.cwd())
-        if repo is None:
-            raise Refused("not in a git repository; run it inside one or pass --all")
+        try:
+            repo = _checkout(Path.cwd()).common
+        except Refused:
+            raise Refused("not in a git checkout; run it inside one or pass --all") from None
     now = time.time()
     sessions, bad = [], []
     for name, doc, reason in _owner_docs(home, env):
         if doc is None:
             bad.append({"file": name, "reason": reason})
             continue
-        if repo is not None and doc["repo"] != str(repo):
+        if repo is not None and doc["repo"] != repo:
             continue
         entry = {"task": doc["task"], "scope": doc["scope"], "repo": doc["repo"],
                  "retries": doc["retries"], **_lease_view(doc["current"], now)}
@@ -4554,8 +4587,8 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
     session = args.session
     if session is not None and not CONTEXT_SESSION.match(session):
         raise Refused("--session must be 1 to 64 letters, digits, `_` or `-`")
-    target = _resolve_target(args, env)
-    top, key = _worktree_identity(target)
+    ck = _checkout(_resolve_target(args, env))
+    top, key, repo = ck.top, ck.key, ck.common
     task = args.task_id
     if task is None:
         task = _task_from_branch(_bounded(_own_git_text(Path(top), "branch", "--show-current")))
@@ -4564,8 +4597,7 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
     task = issue_number(task) or task
     if not issue_number(args.task_id or ""):
         check_task_id(task)
-    repo = _repo_root(Path(top))
-    scope = _task_scope(task, repo)
+    scope = _owner_scope(task, repo)
     code = OK
     out: dict = {"version": 1, "task": task, "worktree": top}
     try:
@@ -4610,7 +4642,8 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
     out["context_text"] = ctx
     try:
         bctx = _budget_ctx(args, env, home, Path(top))
-        led = _read_budget_json(_scope_file(home, env, scope), "budget ledger")
+        led = _read_budget_json(_scope_file(home, env, _task_scope(task, Path(top))),
+                                "budget ledger")
         n = len(led.get("launches", [])) if isinstance(led.get("launches"), list) else 0
         out["budget"] = {"profile": bctx["profile"], "mode": bctx["mode"], "launches": n}
         btext = (f"profile {bctx['profile']}, mode {bctx['mode']}; this task: {n} launches "
@@ -5711,8 +5744,7 @@ def _checkout_ident(selector: str, env: dict, cache: dict | None = None):
     repo = _selector_repo(selector, env)
     if repo:
         try:
-            top, key = _worktree_identity(repo)
-            ident = (top, key, _repo_root(Path(top)))
+            ident = _checkout(repo)
         except Refused:
             ident = None
     if cache is not None:
@@ -6044,7 +6076,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             ident = _checkout_ident(selector[tid], env, ident_cache)
             try:
                 if ident:
-                    _cross_task(home, env, ident[1], None, ident[2], ident[0])
+                    _cross_task(home, env, ident.key, None, ident.common, ident.top)
                 else:  # the checkout cannot be identified: any writer or unreadable record counts
                     _cross_task(home, env, None, None, unresolved=True)
             except Refused as exc:
