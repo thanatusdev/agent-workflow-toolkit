@@ -199,6 +199,27 @@ class StatusTests(FenceBase):
         self.ok("status", "t1", "--json")
         self.assertFalse(self.owners().exists())
 
+    def test_no_record_and_a_valid_local_handoff_names_it(self):
+        path = self.root / "docs/agent/tasks/t9/HANDOFF.md"
+        path.parent.mkdir(parents=True)
+        path.write_text(f"branch: main\nHEAD: {wf.git(self.root, 'rev-parse', 'HEAD')[:9]}\n")
+        out = self.ok("status", "t9")
+        self.assertIn(f"handoff: local {os.path.realpath(path)} (sha256 ", out)
+        self.assertIn("verified by content, no release record; matches the worktree: yes", out)
+        self.assertNotIn("handoff: none", out)
+        self.assertIn("owner: none", out)
+        h = json.loads(self.ok("status", "t9", "--json"))["handoff"]
+        self.assertEqual((h["kind"], h["matches"], h["release_record"]), ("local", "yes", False))
+        self.assertEqual(h["ref"], os.path.realpath(path))
+        self.assertTrue(h["checked"])
+        self.assertFalse(self.owners().exists())
+
+    def test_no_record_and_no_valid_handoff_stays_none(self):
+        data = json.loads(self.ok("status", "t9", "--json"))["handoff"]
+        self.assertEqual(data["kind"], None)
+        self.assertNotIn("release_record", data)
+        self.assertIn("handoff: none; matches the worktree: unknown", self.ok("status", "t9"))
+
     def test_active_owner_shows_the_lease_and_the_levels(self):
         self.started("t1")
         out = self.ok("status", "t1")
