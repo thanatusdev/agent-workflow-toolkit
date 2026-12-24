@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import time
 import stat
 import sys
 import unittest
@@ -737,7 +738,38 @@ class ReviewFixTests(Base):
         first = datetime.date.fromisoformat(per["since"])
         self.assertEqual(first.weekday(), 0)
         monday = today - datetime.timedelta(days=today.weekday())
-        self.assertEqual((monday - first).days, 42)  # this week and seven before it
+        self.assertEqual((monday - first).days, 49)  # this week and the seven before it
+
+    def test_weekly_default_returns_eight_weeks(self):
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+        monday = today - datetime.timedelta(days=today.weekday())
+        evs = [good(task="1", at=datetime.datetime.combine(
+            monday - datetime.timedelta(weeks=w), datetime.time(12),
+            tzinfo=datetime.timezone.utc).timestamp(), raw_tokens=1) for w in range(9)]
+        wfmstore.append(self.state, [{k: v for k, v in e.items() if k != "source"} for e in evs],
+                        time.time() + 86400)
+        rows = json.loads(self.cli("report", "--weekly", "--json")[1])["rows"]
+        self.assertEqual(len(rows), 8)
+
+    def test_parse_errors_never_echo_a_typed_value(self):
+        import contextlib
+        import io
+        for cmd, argv in (("metrics", ("--prompt", "-----BEGIN FAKE KEY-----")),
+                          ("metrics", ("--apply=ghp_FAKEVALUE",)),
+                          ("report", ("--json=ghp_FAKEVALUE",)),
+                          ("report", ("--weekly=ghp_FAKEVALUE",)),
+                          ("metrics", ("--task",)), ("report", ("--by=ghp_FAKEVALUE", "--nope=x")),
+                          ("metrics", ("--task", "1", "ghp_FAKEVALUE")),
+                          ("report", ("--sinc", "ghp_FAKEVALUE"))):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    code = self.cli(cmd, *argv)[0]
+                except SystemExit as exc:
+                    code = exc.code
+            self.assertEqual(code, 2, argv)
+            for leak in ("ghp_FAKEVALUE", "BEGIN FAKE"):
+                self.assertNotIn(leak, err.getvalue(), argv)
 
 
 class PartialUsageTests(Base):
@@ -817,10 +849,32 @@ class UndatedCallTests(Base):
         self.assertEqual(by["B"]["requests"], 1)
         self.assertEqual(by["B"]["at"], ts("2026-12-07"))
 
-    def test_undated_call_joins_its_models_first_day(self):
+    def test_undated_call_goes_to_the_anchor_day_not_its_models_first_day(self):
         evs = self.events([self.call("A", ts("2026-12-08")), self.call("A", ts("2026-12-07")),
                            self.call("A", None)])
-        self.assertEqual([(e["input_tokens"], e["requests"]) for e in evs], [(10, 2), (5, 1)])
+        self.assertEqual([(e["input_tokens"], e["requests"]) for e in evs], [(5, 1), (10, 2)])
+
+    def test_appending_a_dated_call_keeps_the_undated_bucket_in_place(self):
+        state = self.tmp / "state"
+        tr = self.tmp / "t.jsonl"
+
+        def rec(mid, model, when, inp):
+            r = {"type": "assistant", "sessionId": "s", "message": {
+                "id": mid, "model": model, "usage": {
+                    "input_tokens": inp, "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0, "output_tokens": 1}}}
+            if when:
+                r["timestamp"] = when
+            return json.dumps(r)
+        tr.write_text(rec("a", "A", "2026-12-02T10:00:00Z", 5) + "\n" + rec("b", "B", None, 40) + "\n")
+        self.assertEqual(self.cli("metrics", "--task", "62", "--transcript", str(tr), "--apply")[0], 0)
+        with tr.open("a") as fh:
+            fh.write(rec("c", "B", "2026-12-03T10:00:00Z", 1) + "\n")
+        self.assertEqual(self.cli("metrics", "--task", "62", "--transcript", str(tr), "--apply")[0], 0)
+        out = self.cli("report", "--by", "model", "--since", "2026-12-01", "--json")[1]
+        rows = {r["key"]["model"]: r for r in json.loads(out)["rows"]}
+        self.assertEqual((rows["B"]["requests"]["value"], rows["B"]["input_tokens"]["value"]), (2, 41))
+        self.assertEqual(rows["A"]["input_tokens"]["value"], 5)
 
     def test_no_time_anywhere_is_refused(self):
         with self.assertRaises(m.MetricsError):

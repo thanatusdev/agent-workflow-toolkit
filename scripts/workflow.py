@@ -4073,7 +4073,7 @@ def _report_metrics(args, env: dict, home: Path, ledgers: list) -> int:
     if since is None and lead == "day":
         since = (today - dt.timedelta(days=13)).isoformat()  # 14 UTC days, today included
     elif since is None and lead == "week":
-        since = (today - dt.timedelta(days=today.weekday() + 42)).isoformat()  # 8 ISO weeks, this one included
+        since = (today - dt.timedelta(days=today.weekday() + 49)).isoformat()  # this ISO week and the 7 before it: 8 weeks
     if since and until and since > until:
         raise Refused("--since is after --until")
     try:
@@ -8585,6 +8585,13 @@ class _AwParser(argparse.ArgumentParser):
     """Options added after the first release are matched by their full name only, so an
     abbreviation that was unique before (`route --a`, `start --pr`) stays unique."""
     exact_only: frozenset = frozenset()
+    quiet = False  # metrics and report: a parse error never repeats anything the user typed
+
+    def error(self, message):
+        if not self.quiet:
+            super().error(message)
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}: error: invalid arguments (values are not shown; see --help)\n")
 
     def _get_option_tuples(self, option_string):
         return [t for t in super()._get_option_tuples(option_string)
@@ -8595,6 +8602,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = _AwParser(prog="workflow.py", description=__doc__.split("\n\n")[0])
     ap.add_argument("--version", action="version", version=TOOLKIT_VERSION)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    ap.subparser_for = lambda name: sub.choices[name]
 
     def common(p, targets=True):
         p.add_argument("--home", help="home directory to use (default: $HOME)")
@@ -8898,6 +8906,7 @@ def build_parser() -> argparse.ArgumentParser:
                               "profile from the local ledgers; tokens and cost print as not "
                               "measured. --daily, --weekly, --by or a filter: the metrics view"),
                targets=False)
+    p.quiet = True
     g = p.add_mutually_exclusive_group()
     g.add_argument("--daily", action="store_true", help="metrics per UTC day (last 14 days)")
     g.add_argument("--weekly", action="store_true", help="metrics per ISO week (last 8 weeks)")
@@ -8911,6 +8920,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = common(sub.add_parser("metrics", allow_abbrev=False, help="record one local metrics "
                               "event typed in by a person (dry run without --apply); no "
                               "--task shows the store"), targets=False)
+    p.quiet = True
     p.add_argument("--task", help="task id, e.g. 62 or #62")
     p.add_argument("--provider", help="claude, codex, antigravity or gemini")
     p.add_argument("--model")
@@ -9066,9 +9076,9 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         # after a "--" are literal request words (intermixed parsing would drop that marker).
         raw = list(sys.argv[1:] if argv is None else argv)
         if args.cmd not in ("start", "review", "switch") or raw[0] != args.cmd:
-            # names only: a value the user typed after an unknown option may be a secret
-            ap.error("unrecognized arguments: " + " ".join(
-                x.split("=", 1)[0] if x.startswith("-") else "<value>" for x in extra))
+            if args.cmd in ("metrics", "report"):  # nothing typed is repeated: it may be a secret
+                ap.subparser_for(args.cmd).error("unrecognized arguments")
+            ap.error("unrecognized arguments: " + " ".join(extra))
         if args.cmd != "start":  # review, switch: the optional agent word came after an option
             args = args.launch_parser.parse_intermixed_args(
                 raw[1:], namespace=argparse.Namespace(cmd=args.cmd))

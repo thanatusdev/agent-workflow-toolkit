@@ -176,8 +176,9 @@ def from_transcript(parsed: dict, base: dict, session_key: str) -> list:
     """One event per (model, UTC day) of a parsed Claude transcript (`wfpcache.parse`), main
     thread and subagents together. `base` holds the fields every event shares (v, task, provider,
     project...); `session_key` is the session id or the resolved path, hashed into `source` and
-    never stored. A call without a time joins the earliest dated bucket of its own model, else a
-    bucket of its model on the day of the transcript's first time. A count some call did not
+    never stored. A call without a time goes into a bucket of its own model on the day of the
+    transcript's first time (the first dated call, else `start`), which appended calls never
+    change, so a re-ingest replaces the same bucket instead of leaving the old one behind. A count some call did not
     report stays out of the event (not measured), and `raw_tokens` needs all four. Raises
     MetricsError when no time exists at all. Nothing here reads message text."""
     source = "claude:" + hashlib.sha256(session_key.encode("utf-8", "replace")).hexdigest()[:16]
@@ -197,9 +198,8 @@ def from_transcript(parsed: dict, base: dict, session_key: str) -> list:
             undated.append(c)
         else:
             buckets.setdefault((c["model"], day_of(c["ts"])), []).append(c)
-    for c in undated:
-        mine = sorted(k for k in buckets if k[0] == c["model"])
-        buckets.setdefault(mine[0] if mine else (c["model"], day_of(first_ts)), []).append(c)
+    for c in undated:  # always the anchor day: a later dated call must not move it
+        buckets.setdefault((c["model"], day_of(first_ts)), []).append(c)
     out = []
     for (model, day), group in sorted(buckets.items(), key=lambda kv: (kv[0][1], kv[0][0])):
         timed = [c["ts"] for c in group if c.get("ts") is not None]
