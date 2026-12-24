@@ -909,7 +909,9 @@ class SkillContentTests(unittest.TestCase):
                      "status minus the handoff file", "compare both", "session address",
                      "A coordinator instead launches it directly (step 8, no release, record or claim)",
                      "a coordinator's: your prompt", "a message to your prompt's address",
-                     "(no `HEAD:` line)"):
+                     "(no `HEAD:` line)", "never the handoff file itself",
+                     "count the `## Takeover` receipts naming your HEAD",
+                     "wait up to 10 minutes for a new one"):
             self.assertIn(need, text)
         self.assertNotIn("TAKEOVER.md", text)
 
@@ -1885,6 +1887,29 @@ class OrcaShortcutTests(Base):
         args = self.orca_args()
         self.assertEqual(args[args.index("--repo") + 1], f"path:{self.root}")
         self.assertNotIn("--base-branch", args)
+
+    def test_two_handoffs_at_one_head_each_need_their_own_receipt(self):
+        # #101 re-review: the first successor's receipt names the same HEAD and status the next
+        # one will, so the writer counts receipts before launching and waits for one more.
+        def receipts(path):
+            return path.read_text().count("Took over at ")
+        self.handed_off("t3")
+        self.assertEqual(self.cli("switch", "t3", "claude")[0], wf.OK)
+        path = Path(os.path.realpath(self.root)) / "docs/agent/tasks/t3/HANDOFF.md"
+        head = wf.git(self.root, "rev-parse", "--short", "HEAD")
+        path.write_text(path.read_text() + f"\n## Takeover\nTook over at {head}; status: clean\n")
+        # the receipt dirties only the handoff file; a real rewrite keeps it and, listing no
+        # dirty files (the handoff itself is left out), is accepted by the real release
+        before = receipts(path)
+        self.assertEqual(before, 1)
+        text = path.read_text()
+        self.handed_off("t3", f"Worktree / branch: {self.root} / main\nHEAD: {head}\nSecond handoff\n"
+                              + text[text.index("\n## Takeover"):])
+        self.assertEqual(receipts(path), before)  # kept, not new: the wait is not satisfied yet
+        self.assertEqual(self.cli("switch", "t3", "claude")[0], wf.OK)
+        self.assertEqual(receipts(path), before)  # still no new receipt until the successor writes
+        path.write_text(path.read_text() + f"\n## Takeover\nTook over at {head}; status: clean\n")
+        self.assertEqual(receipts(path), before + 1)
 
     def test_switch_and_review_use_the_repo_prompts(self):
         doc = self.root / "docs/agent/MULTI_AGENT.md"
@@ -3193,6 +3218,11 @@ class ContextGuardTests(unittest.TestCase):
         self.assertIn("a section in the local HANDOFF.md, or, as a coordinator, a message to your "
                       "session address", out["reason"])
         self.assertNotIn("TAKEOVER", out["reason"])
+        # #101 re-review: an earlier receipt at the same HEAD must not end the wait
+        self.assertIn("count the `## Takeover` receipts naming your HEAD already there",
+                      out["reason"])
+        self.assertIn("one more than that count", out["reason"])
+        self.assertIn("never list the handoff file itself as dirty", out["reason"])
 
     def test_the_launch_targets_the_git_root_of_the_current_directory(self):
         repo = self.tmp / "other wt" / "sub"

@@ -1709,7 +1709,7 @@ def confirm_note(task_id: str, handoff: dict | None = None, top: str | None = No
             "and compare both with the released state (a later commit touching only the handoff "
             f"file is fine). Only if they match, record {dest} with the line `Took over at <the "
             "HEAD you read>; status: <clean, or the files>` (no `HEAD:` line); the old session "
-            "waits for it. If they differ, edit nothing and say so there.")
+            "waits for a receipt newer than those before its launch. If they differ, edit nothing and say so there.")
 
 
 REVIEW_NOTE = ("\n<base> is the Base recorded in TASK.md or the latest handoff; otherwise use "
