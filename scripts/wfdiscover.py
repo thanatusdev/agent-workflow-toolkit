@@ -9,6 +9,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import ntpath
 import os
 import posixpath
 import re
@@ -23,6 +24,7 @@ MAX_SEEDS = 1000  # candidates examined; more is reported as truncated
 MAX_DOCS = 10
 LISTING_CAP = 200_000
 GREP_CAP = 4 * 1024 * 1024
+LISTING_BYTES = 32 * 1024 * 1024  # read cap of the listing: about 200 000 paths of 160 bytes
 REASONS_SHOWN = 3
 CACHE_VERSION = 1
 CACHE_MAX_BYTES = 32 * 1024 * 1024
@@ -81,7 +83,13 @@ def classify(path: str, attrs, head: bytes | None) -> str | None:
 
 
 def printable_path(path: str) -> bool:
-    if not path.isprintable():
+    """A path a workflow task's `docs` accepts: the rules of wfgraph.validate for a path (printable,
+    no backslash, within 1024 characters and 64 parts, no drive prefix such as `a:b.py`)."""
+    if not path.isprintable() or "\\" in path or len(path) > 1024:
+        return False
+    if sum(1 for x in path.split("/") if x not in ("", ".")) > 64:
+        return False
+    if ntpath.splitdrive(path)[0] or ntpath.splitdrive(posixpath.normpath(path))[0]:
         return False
     try:
         path.encode("utf-8")
@@ -286,10 +294,12 @@ def _clean(text: str) -> str:
     return wfspill.sanitize(text.encode("utf-8", "backslashreplace")).rstrip("\n")
 
 
-def _row(f: dict) -> str:
+def _row(f: dict, full: bool = False) -> str:
     rs = f["reasons"]
-    reasons = ", ".join(rs[:REASONS_SHOWN]) + (f" (+{len(rs) - REASONS_SHOWN})"
-                                               if len(rs) > REASONS_SHOWN else "")
+    if full or len(rs) <= REASONS_SHOWN:
+        reasons = ", ".join(rs)
+    else:
+        reasons = ", ".join(rs[:REASONS_SHOWN]) + f" (+{len(rs) - REASONS_SHOWN})"
     size = "-" if f["size"] is None else f["size"]
     row = f"{f['path']}  {reasons}; {size} B; {f['lang']}"
     if f["imports"] is None:
@@ -311,10 +321,12 @@ def seeds_line(seeds: dict) -> str:
 
 
 def render(m: dict, max_files: int | None, max_lines: int | None,
-           max_bytes: int | None) -> tuple[str, bool, int]:
-    """(text, spilled, files shown). With limits the text has at most max_files rows, max_lines
-    lines and max_bytes bytes (the trailer line comes on top, from the caller); with None it is
-    the full manifest. Everything after the file rows is kept in preference to file rows."""
+           max_bytes: int | None, full: bool = False) -> tuple[str, bool, int, bool]:
+    """(text, spilled, files shown, clipped). With limits the text has at most max_files rows,
+    max_lines lines and max_bytes bytes (the trailer line comes on top, from the caller). `full`
+    is the whole manifest for the artifact: no limit, no clipped line, every reason. A shortened
+    line (clipped) or a reason list cut to three counts as spilled, so the caller saves the full
+    manifest and says so. Everything after the file rows is kept in preference to file rows."""
     head = [f"[aw discover] repo {m['repo']}; HEAD {m['head']}; seeds: {seeds_line(m['seeds'])}",
             "Docs (read first):"] + [f"  {d}" for d in m["docs"]] + (
         [] if m["docs"] else ["  none"])
@@ -334,12 +346,19 @@ def render(m: dict, max_files: int | None, max_lines: int | None,
                       for g, n in sorted(m["lsp"].items())) or "none (no known language)"
     tail.append(f"Language servers (advisory, not run): {langs}")
     rows = ["Files:"] if m["files"] else ["Files: none"]
-    rows_all = [f"  {_row(f)}" for f in m["files"]]
+    rows_all = [f"  {_row(f, full)}" for f in m["files"]]
     head, tail, rows_all = ([_clean(x) for x in part] for part in (head, tail, rows_all))
-    head, tail, rows_all = ([wfspill.cut(x, wfspill.EXCERPT_LINE) for x in part]
-                            for part in (head, tail, rows_all))
-    spilled = False
+    spilled = clipped = False
+    if not full:
+        clipped = any(len(f["reasons"]) > REASONS_SHOWN for f in m["files"])
+        cut = [[wfspill.cut(x, wfspill.EXCERPT_LINE) for x in part]
+               for part in (head, tail, rows_all)]
+        clipped = clipped or cut != [head, tail, rows_all]
+        head, tail, rows_all = cut
+        spilled = clipped
     shown = len(rows_all)
+    if full:
+        max_files = max_lines = max_bytes = None
     if max_files is not None and shown > max_files:
         shown, spilled = max_files, True
     if max_lines is not None or max_bytes is not None:
@@ -361,7 +380,7 @@ def render(m: dict, max_files: int | None, max_lines: int | None,
         spilled = True
         text = text.encode("utf-8")[:max_bytes].decode("utf-8", "ignore")
         text = text[:text.rfind("\n") + 1] if "\n" in text else ""
-    return text, spilled, shown
+    return text, spilled, shown, clipped
 
 
 def load_attrs(git, attrs: dict, candidates) -> None:
@@ -394,17 +413,24 @@ def _stamp(st) -> list:
 
 def ignore_stamp(top: str, listing, git) -> list:
     """[[path, stamp or None]] of every file that decides what is ignored or generated: each
-    listed .gitignore and .gitattributes, git's info/exclude and info/attributes, and the files
-    core.excludesFile and core.attributesFile name (with git's default global ones)."""
-    files = [os.path.join(top, p) for p in listing
-             if posixpath.basename(p) in (".gitignore", ".gitattributes")]
+    .gitignore and .gitattributes in the work tree (an ignored one too: git still reads it, so
+    the listing is not enough), git's info/exclude and info/attributes, and the files
+    core.excludesFile and core.attributesFile name (a relative one is relative to the work tree,
+    where git runs) with git's default global ones."""
+    found = _split_z(git("ls-files", "-z", "--cached", "--others", "--ignored",
+                         "--exclude-standard", "--", ":(glob)**/.gitignore",
+                         ":(glob)**/.gitattributes",
+                         *(f":(exclude,glob)**/{d}/**" for d in EXCLUDED_DIRS)))
+    files = [os.path.join(top, _decode(p)) for p in found]
+    files += [os.path.join(top, p) for p in listing
+              if posixpath.basename(p) in (".gitignore", ".gitattributes")]
     for gp in ("info/exclude", "info/attributes"):
         out = git("rev-parse", "--git-path", gp).decode("utf-8", "surrogateescape").strip()
         files.append(os.path.join(top, out))
     for key in ("core.excludesFile", "core.attributesFile"):
         out = git("config", "--get", key, ok=(0, 1)).decode("utf-8", "surrogateescape").strip()
         if out:
-            files.append(os.path.expanduser(out))
+            files.append(os.path.join(top, os.path.expanduser(out)))
     files += [os.path.expanduser("~/.config/git/ignore"),
               os.path.expanduser("~/.config/git/attributes")]
     stamps = []
@@ -589,8 +615,12 @@ def build(top: str, repo_dir: str, git, diff_git, paths, base, queries, path_env
     head = git("rev-parse", "--short", "HEAD", ok=(0, 128)).decode("utf-8", "replace").strip()
     excl = [f":(exclude,glob)**/{d}/**" for d in EXCLUDED_DIRS]
     tracked: dict = {}
-    parts = _split_z(git("ls-files", "-t", "-z", "--cached", "--others", "--exclude-standard",
-                         "--", ".", *excl))
+    raw = git("ls-files", "-t", "-z", "--cached", "--others", "--exclude-standard",
+              "--", ".", *excl, cap=LISTING_BYTES)
+    if getattr(raw, "truncated", False):
+        raw = raw[:raw.rfind(b"\0") + 1]  # drop the entry the cap cut in two
+        notes.append(f"listing truncated: the output of git ls-files passed {LISTING_BYTES >> 20} MiB")
+    parts = _split_z(raw)
 
     def add_listing(entries, into):
         nonlocal unprintable
@@ -627,7 +657,7 @@ def build(top: str, repo_dir: str, git, diff_git, paths, base, queries, path_env
     if base is not None:
         mb = git("merge-base", "HEAD", base).decode("utf-8", "replace").strip()
         toks = _split_z(diff_git("diff", "--name-status", "-z", "--no-renames", "--no-ext-diff",
-                                 "--no-textconv", mb, "--"))
+                                 "--no-textconv", mb, "--", ".", *excl))
         changed = {_decode(p): s.decode("ascii", "replace")[:1]
                    for s, p in zip(toks[0::2], toks[1::2])}
         diff = [(p, f"diff:{changed[p]}") for p in sorted(changed) if p in listing]
@@ -638,9 +668,9 @@ def build(top: str, repo_dir: str, git, diff_git, paths, base, queries, path_env
         argv = ["grep", "-c", "-I", "-z", "--no-color", "--untracked", "--exclude-standard", "-F"]
         for q in queries:
             argv += ["-e", q]
-        raw = git(*argv, "--", ".", *excl, ok=(0, 1))
-        if len(raw) > GREP_CAP:
-            raw = raw[:raw.rfind(b"\n", 0, GREP_CAP) + 1]
+        raw = git(*argv, "--", ".", *excl, ok=(0, 1), cap=GREP_CAP)
+        if getattr(raw, "truncated", False):
+            raw = raw[:raw.rfind(b"\n") + 1]
             notes.append("search truncated: the output of git grep passed 4 MiB")
         counts = {}
         for m in re.finditer(rb"([^\0]*)\0(\d+)\n", raw):
@@ -709,6 +739,10 @@ def build(top: str, repo_dir: str, git, diff_git, paths, base, queries, path_env
     load_attrs(git, attrs, new)
     for t in new:
         examine(t, False)
+    for src in imports:  # an import of a file that was left out is not named (it is counted)
+        if imports[src]:
+            imports[src] = [t for t in imports[src] if t in info]
+    targets = {t: rs for t, rs in targets.items() if t in info}
 
     files = []
     for path, rs in seeds_in:

@@ -269,6 +269,7 @@ class ImportTests(DiscoverBase):
         self.commit()
         out = self.as_json("--path", "m.py")
         self.assertEqual(self.paths(out), ["m.py"])
+        self.assertEqual(out["files"][0]["imports"], [])  # the excluded file is not named
         self.assertEqual(out["excluded"], {"generated header": 1})
 
 
@@ -480,6 +481,143 @@ class RefusalTests(DiscoverBase):
         self.assertIn("Files: none", out)
 
 
+class ReviewFixTests(DiscoverBase):
+    """Issue #63 review: each test failed before its fix."""
+
+    def test_populated_submodule_refuses_the_working_tree_diff(self):
+        write(self.repo, "a.py", "x\n")
+        self.commit()
+        sha = plain(self.repo, "rev-parse", "HEAD").strip()
+        plain(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{sha},sub")
+        plain(self.repo, "commit", "-q", "-m", "sub")
+        (self.repo / "sub" / ".git").parent.mkdir(exist_ok=True)
+        (self.repo / "sub" / ".git").write_text("gitdir: nowhere\n")
+        code, out = self.run_discover("--base", "main")
+        self.assertEqual(code, 2, out)
+        self.assertIn("populated submodule", out)
+
+    def test_diff_is_told_to_skip_excluded_directories_and_dirty_submodules(self):
+        write(self.repo, "vendor/foo.txt", "x\n")
+        write(self.repo, "a.py", "x\n")
+        self.commit()
+        calls = []
+        real = subprocess.Popen
+
+        def spy(argv, *a, **k):
+            calls.append(list(argv))
+            return real(argv, *a, **k)
+        with mock.patch.object(subprocess, "Popen", spy):
+            self.as_json("--base", "main")
+        diffs = [c for c in calls if "diff" in c]
+        self.assertTrue(diffs)
+        for argv in diffs:
+            self.assertIn(":(exclude,glob)**/vendor/**", argv)
+            self.assertIn("--ignore-submodules=dirty", argv)
+
+    def test_json_respects_the_cap_and_the_artifact_holds_every_cut(self):
+        for i in range(6):
+            write(self.repo, f"d{i}/AGENTS.md", "x\n")
+            write(self.repo, f"d{i}/m.py", "x\n")
+        write(self.repo, "AGENTS.md", "x\n")
+        self.commit()
+        args = [x for i in range(6) for x in ("--path", f"d{i}/m.py")]
+        full = self.as_json("--max-bytes", "100000", *args)
+        for cap in (700, 420, 350, 300):
+            code, out = self.run_discover("--json", "--max-bytes", str(cap), *args)
+            self.assertEqual(code, 0)
+            self.assertLessEqual(len(out.strip().encode()), cap, cap)
+            data = json.loads(out)
+            self.assertIsNotNone(data["artifact"], cap)  # each cap cuts something
+            saved = json.loads(Path(data["artifact"]).read_text())
+            self.assertEqual(saved["docs"], full["docs"], cap)
+            self.assertEqual(self.paths(saved), self.paths(full), cap)
+
+    def test_json_with_a_long_missing_path_stays_within_the_cap(self):
+        write(self.repo, "a.py", "x\n")
+        self.commit()
+        code, out = self.run_discover("--json", "--max-bytes", "1000", "--path", "a.py",
+                                      "--path", "n/" + "x" * 4000)
+        self.assertEqual(code, 0)
+        self.assertLessEqual(len(out.strip().encode()), 1000)
+        data = json.loads(out)
+        saved = json.loads(Path(data["artifact"]).read_text())
+        self.assertEqual(len(saved["not_found"][0]), 4002)
+
+    def test_json_save_failure_is_reported_within_the_cap(self):
+        for i in range(6):
+            write(self.repo, f"f{i}.py", "x\n")
+        write(self.repo, "AGENTS.md", "x\n")
+        self.commit()
+        (self.tmp / "state").write_text("a file")
+        code, out = self.run_discover("--json", "--max-bytes", "420", "--path", ".")
+        self.assertEqual(code, 0)
+        self.assertLessEqual(len(out.strip().encode()), 420)
+        data = json.loads(out)
+        self.assertIsNone(data["artifact"])
+        self.assertIn("NOT saved", data["warning"])
+
+    def test_artifact_holds_unclipped_lines_and_a_clip_is_announced(self):
+        name = "d/" + "n" * 200 + ".py"
+        write(self.repo, name, "x\n")
+        self.commit()
+        code, out = self.run_discover("--path", name)
+        self.assertEqual(code, 0)
+        self.assertIn("some lines shortened", out)
+        artifact = re.search(r"full manifest: (\S+)", out).group(1)
+        self.assertIn(name, Path(artifact).read_text())
+
+    def test_artifact_keeps_every_reason(self):
+        m = {"repo": "r", "head": "h", "seeds": {"paths": [], "base": None, "queries": []},
+             "docs": [], "excluded": {}, "not_found": [], "unprintable": 0, "notes": [],
+             "lsp": {}, "files": [{"path": "a.py", "reasons": list("abcde"), "size": 1,
+                                   "lang": "python", "imports": [], "seed": True}]}
+        text, spilled, _, clipped = wd.render(m, 40, 200, 16384)
+        self.assertTrue(spilled and clipped)
+        self.assertIn("(+2)", text)
+        full = wd.render(m, None, None, None, full=True)[0]
+        self.assertIn("a, b, c, d, e", full)
+
+    def test_git_output_is_capped_while_it_is_read(self):
+        code = "import sys\nfor _ in range(10**6): sys.stdout.write('x' * 1000)\n"
+        out = wf._discover_run([sys.executable, "-c", code], dict(os.environ), None, 5000, "t",
+                               (0,))
+        self.assertTrue(out.truncated)
+        self.assertEqual(len(out), 5000)
+
+    def test_git_call_without_a_cap_is_refused_when_it_overflows(self):
+        with mock.patch.object(wf, "DISCOVER_CALL_CAP", 100):
+            write(self.repo, "a.py", "x" * 10)
+            self.commit()
+            with self.assertRaises(wf.Refused):
+                wf._discover_git(self.repo, "log", "--format=%H%n" + "y" * 500)
+
+    def test_listing_cap_is_noted(self):
+        class Fake(bytes):
+            truncated = True
+        listing = Fake(b"H a.py\0H b.p")  # the cap cut b.py in two
+
+        def git(*argv, **kw):
+            if argv[0] == "ls-files":
+                return listing
+            return b""
+        m = wd.build(str(self.repo), str(self.repo), git, git, ["a.py"], None, [], None)
+        self.assertTrue(any("listing truncated" in n for n in m["notes"]))
+        self.assertNotIn("b.p", [f["path"] for f in m["files"]])
+
+    def test_a_path_the_task_graph_rejects_is_dropped_and_counted(self):
+        write(self.repo, "a:b.py", "x\n")
+        write(self.repo, "ok.py", "x\n")
+        self.commit()
+        code, out = self.run_discover("--path", ".")
+        self.assertEqual(code, 0)
+        self.assertNotIn("a:b.py", out)
+        self.assertIn("unprintable paths: 1", out)
+        data = self.as_json("--path", ".")
+        task = {"id": "t", "objective": "o", "role": "implementer",
+                "docs": data["docs"] + self.paths(data)}
+        self.assertEqual(wf.wfgraph.validate({"version": 1, "tasks": [task]}), [])
+
+
 class CacheTests(DiscoverBase):
     """Issue #63 (63b): --dependents and the inventory cache."""
 
@@ -522,7 +660,13 @@ class CacheTests(DiscoverBase):
         self.assertEqual(stat_mode(self.cdir), 0o700)
         self.assertEqual(stat_mode(next(self.cdir.glob("*.json"))), 0o600)
 
-    def test_new_head_is_a_miss(self):
+    def test_new_head_alone_is_a_miss(self):
+        self.racy_off()
+        self.dep()
+        plain(self.repo, "commit", "-q", "--allow-empty", "-m", "empty")  # same listing
+        self.assertEqual(self.dep()["cache"], "miss")
+
+    def test_new_head_with_a_new_importer(self):
         self.racy_off()
         self.dep()
         write(self.repo, "d.py", "import lib\n")
@@ -530,6 +674,53 @@ class CacheTests(DiscoverBase):
         out = self.dep()
         self.assertEqual(out["cache"], "miss")
         self.assertIn("d.py", self.paths(out))
+
+    def test_ignore_file_edit_alone_is_a_miss(self):
+        """The listing, HEAD and every source file stay as they were."""
+        self.racy_off()
+        write(self.repo, ".gitignore", "zzz\n")
+        self.commit()
+        self.dep()
+        self.assertEqual(self.dep()["cache"], "hit")
+        write(self.repo, ".gitignore", "zzz\nyyy\n")
+        self.assertEqual(self.dep()["cache"], "miss")
+
+    def test_attributes_edit_alone_is_a_miss(self):
+        self.racy_off()
+        write(self.repo, ".gitattributes", "zzz linguist-generated\n")
+        self.commit()
+        self.dep()
+        write(self.repo, ".gitattributes", "zzz linguist-generated\nyyy linguist-generated\n")
+        self.assertEqual(self.dep()["cache"], "miss")
+
+    def test_ignored_gitattributes_still_invalidates(self):
+        self.racy_off()
+        write(self.repo, ".gitignore", ".gitattributes\n")
+        self.commit()
+        write(self.repo, ".gitattributes", "zzz linguist-generated\n")
+        self.assertEqual(self.dep()["cache"], "miss")
+        self.assertEqual(self.dep()["cache"], "hit")
+        write(self.repo, ".gitattributes", "a.py linguist-generated\n")
+        out = self.dep()
+        self.assertEqual(out["cache"], "miss")
+        self.assertNotIn("a.py", self.paths(out))
+
+    def test_relative_attributes_file_is_read_from_the_work_tree(self):
+        self.racy_off()
+        plain(self.repo, "config", "core.attributesFile", "attrs/global")
+        write(self.repo, "attrs/global", "zzz linguist-generated\n")
+        self.commit()
+        self.dep()
+        self.assertEqual(self.dep()["cache"], "hit")
+        write(self.repo, "attrs/global", "a.py linguist-generated\n")
+        elsewhere = self.tmp / "elsewhere"
+        elsewhere.mkdir()
+        old = os.getcwd()
+        os.chdir(elsewhere)  # git runs in the work tree; the stamp must not depend on this
+        self.addCleanup(os.chdir, old)
+        out = self.dep()
+        self.assertEqual(out["cache"], "miss")
+        self.assertNotIn("a.py", self.paths(out))
 
     def test_gitignore_edit_is_a_miss_and_the_ignored_file_disappears(self):
         self.racy_off()
@@ -569,15 +760,31 @@ class CacheTests(DiscoverBase):
         self.assertIn("e.py", self.paths(out))
 
     def test_same_second_edit_is_not_missed(self):
-        """A same-size rewrite with the old mtime inside the racy window is re-read."""
+        """A same-size rewrite with the old mtime inside the racy window is re-read; the
+        listing and HEAD do not change, so only the guard can catch it."""
+        write(self.repo, "xib.py", "Z = 1\n")
+        self.commit()
         f = self.repo / "a.py"
         before = os.stat(f)
-        self.dep()
+        first = self.dep()
+        self.assertEqual(first["cache"], "miss")
         f.write_text("import xib\n")  # same size as "import lib\n"
-        write(self.repo, "xib.py", "Z = 1\n")
         os.utime(f, ns=(before.st_atime_ns, before.st_mtime_ns))
         out = self.as_json("--path", "xib.py", "--dependents")
+        self.assertEqual(out["cache"], "partial")
         self.assertIn("a.py", self.paths(out))
+
+    def test_entries_inside_the_racy_window_are_stored_unmatchable(self):
+        """What the guard does: a file touched within 2 s of the write gets a stamp that can
+        never match, so the next run re-reads it even if a later edit reproduces its stamp."""
+        self.dep()
+        doc = json.loads(next(self.cdir.glob("*.json")).read_text())
+        self.assertEqual(doc["entries"]["a.py"][1:4], [-1, -1, 0])
+        self.assertEqual(self.dep()["cache"], "partial")  # all re-read, none trusted
+        self.racy_off()
+        self.dep()
+        doc = json.loads(next(self.cdir.glob("*.json")).read_text())
+        self.assertNotEqual(doc["entries"]["a.py"][1], -1)
 
     def test_edit_past_the_racy_window_is_caught_by_ctime(self):
         self.racy_off()

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import threading
 import copy
 import datetime as dt
 import difflib
@@ -3496,25 +3497,93 @@ def cmd_prune_artifacts(args, env: dict, home: Path) -> int:
             os.close(dfd)
 
 
-def _discover_git(top, *argv: str, input: bytes | None = None, ok: tuple = (0,)) -> bytes:
-    """stdout of one local-only git call for `discover` (NUL-separated output where git has -z);
-    Refused naming the step on a timeout or an exit code outside `ok`: a manifest is never
-    printed from a failed step."""
-    step = argv[0]
-    kw = {"input": input} if input is not None else {"stdin": subprocess.DEVNULL}
+class _Capped(bytes):
+    """stdout read up to a cap; `truncated` says git had more."""
+    truncated = False
+
+
+DISCOVER_CALL_CAP = 64 * 1024 * 1024  # any git call of discover that has no cap of its own
+DISCOVER_ERR_CAP = 64 * 1024
+
+
+def _discover_run(argv: list, env: dict, input: bytes | None, cap: int, step: str,
+                  ok: tuple) -> _Capped:
+    """Run git, reading at most `cap` bytes of stdout (and 64 KiB of stderr) as it arrives: past
+    the cap git is killed and the result is marked truncated, so a huge output is never held."""
     try:
-        r = subprocess.run(["git", "-C", str(top), "--no-optional-locks", *argv],
-                           capture_output=True, timeout=GIT_STAMP_TIMEOUT, env=_local_git_env(),
-                           **kw)
-    except subprocess.TimeoutExpired:
-        raise Refused(f"git {step} timed out after {GIT_STAMP_TIMEOUT}s; no manifest was built") from None
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE if input is not None
+                                else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env)
     except OSError as exc:
         raise Refused(f"cannot run git {step}: {_visible(str(exc))}") from None
-    if r.returncode not in ok:
-        err = r.stderr.decode("utf-8", "replace").strip().splitlines()[:1]
-        raise Refused(f"git {step} failed (exit {r.returncode}"
+    box = {"out": bytearray(), "err": bytearray(), "over": False}
+
+    def pump(stream, key, limit):
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    return
+                room = limit - len(box[key])
+                box[key] += chunk[:max(room, 0)]
+                if len(chunk) > room and key == "out":
+                    box["over"] = True
+                    proc.kill()
+                    return
+        except (OSError, ValueError):
+            pass
+
+    def feed():
+        try:
+            proc.stdin.write(input)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+    threads = [threading.Thread(target=pump, args=(proc.stdout, "out", cap), daemon=True),
+               threading.Thread(target=pump, args=(proc.stderr, "err", DISCOVER_ERR_CAP),
+                                daemon=True)]
+    if input is not None:
+        threads.append(threading.Thread(target=feed, daemon=True))
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + GIT_STAMP_TIMEOUT
+    for t in threads:
+        t.join(max(deadline - time.monotonic(), 0))
+    if any(t.is_alive() for t in threads):
+        proc.kill()
+        proc.wait()
+        raise Refused(f"git {step} timed out after {GIT_STAMP_TIMEOUT}s; no manifest was built")
+    proc.wait()
+    for stream in (proc.stdout, proc.stderr):
+        with contextlib.suppress(OSError):
+            stream.close()
+    out = _Capped(bytes(box["out"]))
+    out.truncated = box["over"]
+    if box["over"]:
+        return out
+    if proc.returncode not in ok:
+        err = bytes(box["err"]).decode("utf-8", "replace").strip().splitlines()[:1]
+        raise Refused(f"git {step} failed (exit {proc.returncode}"
                       + (f": {_visible(err[0][:200])}" if err else "") + "); no manifest was built")
-    return r.stdout
+    return out
+
+
+def _discover_git(top, *argv: str, input: bytes | None = None, ok: tuple = (0,),
+                  cap: int | None = None, env: dict | None = None) -> bytes:
+    """stdout of one local-only git call for `discover` (NUL-separated output where git has -z);
+    Refused naming the step on a timeout or an exit code outside `ok`: a manifest is never
+    printed from a failed step. `cap` bounds what is read: past it the bytes returned have
+    `.truncated` set; a call with no cap of its own is refused instead of cut."""
+    step = argv[0]
+    out = _discover_run(["git", "-C", str(top), "--no-optional-locks", *argv],
+                        env=_local_git_env() if env is None else env, input=input,
+                        cap=cap or DISCOVER_CALL_CAP, step=step, ok=ok)
+    if out.truncated and cap is None:
+        raise Refused(f"git {step} printed more than {DISCOVER_CALL_CAP >> 20} MiB; no manifest "
+                      "was built")
+    return out
 
 
 def _save_artifact(home: Path, env: dict, name: str, data: bytes) -> Path:
@@ -3565,10 +3634,11 @@ def cmd_discover(args, env: dict, home: Path) -> int:
              wfdiscover.cache_file(state_dir(home, env), top))  # --no-cache: neither read nor write
 
     def diff_git(*argv):
-        r = _own_git(top, *argv)  # compares with the working tree: a local filter is refused
-        if r is None or r.returncode != 0:
-            raise Refused(f"git {argv[0]} failed; no manifest was built")
-        return r.stdout
+        # compares with the working tree: a filter in this checkout's config is refused, and so
+        # is a populated submodule (git would open it and run what its own config names)
+        env2 = _own_git_env(top)
+        _refuse_populated_submodules(top, env2)
+        return _discover_git(top, argv[0], "--ignore-submodules=dirty", *argv[1:], env=env2)
     try:
         m = wfdiscover.build(top, str(repo), lambda *a, **k: _discover_git(top, *a, **k), diff_git,
                              args.path, args.base, args.query, env.get("PATH"),
@@ -3578,43 +3648,74 @@ def cmd_discover(args, env: dict, home: Path) -> int:
     name = wfspill.artifact_name(dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
                                  "discover", os.urandom(3).hex())
     total = len(m["files"])
-    if args.json:
-        pub = {k: v for k, v in m.items() if k != "unprintable"}
+    apath = str(Path(os.path.abspath(_artifacts_dir(home, env))) / f"{name}.log")
 
-        def dump(files, docs):
-            files = [{k: v for k, v in f.items() if k != "seed"} for f in files]
-            return json.dumps({**pub, "files": files, "docs": docs,
-                               "truncated": total - len(files)}, separators=(",", ":"))
-        pub["artifact"] = str(Path(os.path.abspath(_artifacts_dir(home, env))) / f"{name}.log")
-        files, docs = m["files"][:args.max_files], m["docs"]
-        out = dump(files, docs)
-        while len(out.encode("utf-8")) > args.max_bytes and (files or docs):
-            files, docs = (files[:len(files) // 2], docs) if files else ([], docs[:-1])
-            out = dump(files, docs)
-        if len(files) < total:
-            full = dump(m["files"], m["docs"]).encode("utf-8") + b"\n"
-            try:
-                _save_artifact(home, env, name, full)
-            except OSError as exc:
-                pub["artifact"] = None
-                pub["notes"] = pub["notes"] + [
-                    f"WARNING: full manifest was NOT saved ({_printable(str(exc))})"]
+    def save(full: bytes):
+        """(artifact path or None, warning or None)."""
+        try:
+            _save_artifact(home, env, name, full)
+            return apath, None
+        except OSError as exc:
+            return None, f"full manifest was NOT saved ({_printable(str(exc))[:60]})"
+    if args.json:
+        pub = {k: v for k, v in m.items() if k not in ("unprintable", "seed")}
+        pub["files"] = [{k: v for k, v in f.items() if k != "seed"} for f in m["files"]]
+
+        def dump(obj):
+            return json.dumps(obj, separators=(",", ":"))
+
+        def fits(obj):
+            return len(dump(obj).encode("utf-8")) <= args.max_bytes
+        out = {**pub, "files": pub["files"][:args.max_files], "truncated": total - min(
+            total, args.max_files)}
+        cut = total > args.max_files
+        # drop, in this order, whatever does not fit; the artifact (full object) holds all of it
+        steps = [("files", lambda o: o["files"][:len(o["files"]) // 2]),
+                 ("docs", lambda o: o["docs"][:-1]),
+                 ("not_found", lambda o: o["not_found"][:-1]),
+                 ("notes", lambda o: o["notes"][:-1])]
+
+        def shrink_all():
+            nonlocal cut
+            for key, shrink in steps:
+                while not fits(out) and out.get(key):
+                    out[key] = shrink(out)
+                    cut = True
+        def minimal():
+            nonlocal out, cut
+            out = {k: out[k] for k in ("version", "repo", "head", "cache", "artifact", "warning")
+                   if k in out}
+            out.update({"files": [], "truncated": total})
+            cut = True
+        shrink_all()
+        if not fits(out):
+            minimal()
+        out["truncated"] = total - len(out["files"])
+        warning = None
+        if cut:
+            full = dump({**pub, "artifact": apath, "truncated": 0}).encode("utf-8") + b"\n"
+            path, warning = save(full)
+            out["artifact"] = path
+            if warning:
+                out["warning"] = warning
         else:
-            pub["artifact"] = None
-        out = dump(files, docs)
-        print(out)
+            out["artifact"] = None
+        shrink_all()  # the artifact path and a warning added bytes: the artifact holds it all
+        if not fits(out):
+            minimal()
+        out["truncated"] = total - len(out["files"])
+        print(dump(out))
         return OK
-    text, spilled, shown = wfdiscover.render(m, args.max_files, args.max_lines, args.max_bytes)
+    text, spilled, shown, clipped = wfdiscover.render(m, args.max_files, args.max_lines,
+                                                      args.max_bytes)
     sys.stdout.write(text)
     if spilled:
-        full = wfdiscover.render(m, None, None, None)[0].encode("utf-8")
-        try:
-            path = _save_artifact(home, env, name, full)
-            print(f"[aw discover] {shown} of {total} files shown; full manifest: "
-                  f"{_printable(str(path))} (aw inspect {name})")
-        except OSError as exc:
-            print(f"[aw discover] WARNING: full manifest was NOT saved ({_printable(str(exc))}); "
-                  f"{shown} of {total} files shown")
+        path, warning = save(wfdiscover.render(m, None, None, None, full=True)[0].encode("utf-8"))
+        note = f"{shown} of {total} files shown" + ("; some lines shortened" if clipped else "")
+        if path:
+            print(f"[aw discover] {note}; full manifest: {_printable(path)} (aw inspect {name})")
+        else:
+            print(f"[aw discover] WARNING: {warning}; {note}")
     sys.stdout.flush()
     return OK
 
