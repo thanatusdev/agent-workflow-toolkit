@@ -46,6 +46,7 @@ try:
     import wfmstore  # noqa: E402
     import wfreport  # noqa: E402
     import wfspecialist  # noqa: E402
+    import wfwatch  # noqa: E402
     import wfspill  # noqa: E402
     import wfgraph  # noqa: E402
     import wfreview  # noqa: E402
@@ -6816,6 +6817,115 @@ def _cmd_review(args, env: dict, gate_note: str, gate_head: str | None, home: Pa
                      role_line=args.role_line)
 
 
+# --------------------------------------------------------------------------- watchdog and advisor
+# Deterministic risk detectors (wfwatch). `watchdog` makes no AI call and writes only the failure
+# history, and only with --apply.
+
+def _watch_git(top):
+    """(run, env): a local-only git runner on this checkout. A repo-local filter and a populated
+    submodule are refused first, the same as `discover`."""
+    env = _own_git_env(top)
+
+    def index_listing(t):
+        raw = _discover_git(t, "ls-files", "--stage", "-z", env=env, cap=wfdiscover.LISTING_BYTES)
+        if raw.truncated:
+            raise Refused("the index listing passed "
+                          f"{wfdiscover.LISTING_BYTES >> 20} MiB; the submodules could not be "
+                          "checked, so nothing was verified")
+        return raw
+    _refuse_populated_submodules(top, env, index_listing)
+
+    def run(*argv, **kw):
+        return _discover_git(top, *argv, env=env, **kw)
+    return run, env
+
+
+def _watch_base(args, home: Path, env: dict, top: Path) -> str:
+    """The base commit: --base, else the base stored in the task's review state."""
+    base = args.base
+    if not base:
+        try:
+            existing = _review_store(args, home, env).peek()
+        except wfreview.ReviewError as exc:
+            raise Refused(str(exc))
+        base = existing.base if existing else None
+    if not base:
+        raise Refused("give --base REF, the commit the task started from")
+    if base.startswith("-") or any(c.isspace() or not c.isprintable() for c in base):
+        raise Refused("--base must be a ref name")
+    sha = git(top, "rev-parse", "--verify", f"{base}^{{commit}}")
+    if not sha:
+        raise Refused(f"cannot resolve {_visible(base)!r} in {_visible(str(top))} (aw never "
+                      "fetches a missing commit: run `git fetch` first)")
+    return sha
+
+
+def _watchdog(args, home: Path, env: dict, record: bool) -> dict:
+    """Run the detectors; the report dict. Writes the failure history when `record`."""
+    try:
+        return _watchdog_run(args, home, env, record)
+    except wfwatch.WatchError as exc:
+        raise Refused(str(exc)) from None
+
+
+def _watchdog_run(args, home: Path, env: dict, record: bool) -> dict:
+    for flag in ("owns", "sensitive"):
+        for v in getattr(args, flag):
+            if not v or not v.isprintable():
+                raise Refused(f"--{flag} must be non-empty text on one line")
+    top = Path(git_toplevel(Path.cwd()) or "")
+    if not top.is_dir():
+        raise Refused("not inside a git repository")
+    try:
+        key = wfreview.task_key(args.task_id)
+    except wfreview.ReviewError as exc:
+        raise Refused(str(exc))
+    run, _ = _watch_git(top)
+    base = _watch_base(args, home, env, top)
+    head = git(top, "rev-parse", "HEAD")
+    if not head:
+        raise Refused("cannot resolve HEAD")
+    mb = run("merge-base", "HEAD", base).decode("utf-8", "replace").strip()
+    names = run("diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+                mb, "--", ".")
+    untracked = run("ls-files", "--others", "--exclude-standard", "-z")
+    files = wfwatch.changed(bytes(names), bytes(untracked))
+    diff = run("diff", "--unified=0", "--no-renames", "--no-ext-diff", "--no-textconv", mb, "--",
+               ".", cap=wfwatch.DIFF_CAP)
+    hpath = state_dir(home, env) / "watchdog" / f"{key}.json"
+    history = wfwatch.load_history(hpath, key)
+    results = _run_checks(args.check, top, env, head) if args.check else []
+    _head_unchanged(top, head)
+    triggers, skipped = wfwatch.check_triggers(results, history), []
+    if args.owns:
+        t = wfwatch.out_of_scope(files, args.owns)
+        triggers += [t] if t else []
+    else:
+        skipped.append("out-of-scope: no --owns given")
+    for t in (wfwatch.sensitive(files, args.sensitive),
+              wfwatch.interface(diff.decode("utf-8", "replace"),
+                                bool(getattr(diff, "truncated", False)), files)):
+        if t:
+            triggers.append(t)
+    rep = wfwatch.report(key, head, base, args.boundary, triggers, skipped, results)
+    if record and results:
+        now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        wfwatch.save_history(hpath, wfwatch.append_run(
+            history, wfwatch.make_run(results, head, args.boundary, now)))
+    return rep
+
+
+def cmd_watchdog(args, env: dict, home: Path) -> int:
+    rep = _watchdog(args, home, env, record=args.apply)
+    if args.json:
+        print(json.dumps(rep, separators=(",", ":")))
+    else:
+        sys.stdout.write(wfwatch.render(rep))
+        if args.check and not args.apply:
+            print("dry run: this run's check outcomes were not recorded (pass --apply)")
+    return CHANGES if rep["triggers"] else OK
+
+
 # --------------------------------------------------------------------------- extra skills
 # Third-party skills the workflow can use but doesn't ship (grilling for `start --grill`).
 # The only command that touches the network, and only with --apply: it runs the open-source
@@ -9173,6 +9283,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reject", action="append", default=[], metavar="ID=WHY")
     p.add_argument("--settle", action="append", default=[], metavar="ID=accept|reopen")
     p.add_argument("--apply", action="store_true", help="write the state (default: dry run)")
+    p = sub.add_parser("watchdog", help="run the deterministic risk detectors; no AI call "
+                       "(writes the failure history only with --apply)")
+    p.add_argument("task_id")
+    p.add_argument("--home", help=argparse.SUPPRESS)
+    p.add_argument("--base", metavar="REF", help="the commit the task started from (default: "
+                   "the stored review base)")
+    p.add_argument("--owns", action="append", default=[], metavar="PATH",
+                   help="a file, directory/ or glob the task owns (repeatable)")
+    p.add_argument("--sensitive", action="append", default=[], metavar="GLOB",
+                   help="an extra sensitive path pattern (repeatable; adds to the built-ins)")
+    p.add_argument("--check", action="append", default=[], metavar="CMD",
+                   help="a deterministic check to run (repeatable)")
+    p.add_argument("--boundary", default="manual",
+                   choices=("post-check", "pre-handoff", "pre-merge", "manual"))
+    p.add_argument("--json", action="store_true", help="print the versioned JSON report")
+    p.add_argument("--apply", action="store_true", help="record this run's check outcomes")
     wf = sub.add_parser("workflow", help="validate and run workflow task graphs (JSON)")
     wfsub = wf.add_subparsers(dest="wf_cmd", required=True)
     p = common(wfsub.add_parser("validate", help="check a workflow file; never runs anything"),
@@ -9288,6 +9414,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
                    "discover": cmd_discover,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
                    "prompt": cmd_prompt, "roles": cmd_roles, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "metrics": cmd_metrics, "exec": cmd_exec, "inspect": cmd_inspect, "prune-artifacts": cmd_prune_artifacts, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
+                   "watchdog": cmd_watchdog,
                    "review": cmd_review, "review-gate": cmd_review_gate,
                    "review-record": cmd_review_record, "install-extras": cmd_install_extras,
                    "prompt-cache": cmd_prompt_cache,
