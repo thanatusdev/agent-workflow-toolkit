@@ -133,6 +133,104 @@ class AdvisorRecordTests(AdvisorBase):
         self.assertFalse(self.astate().exists())
 
 
+class AdvisorCmdTests(AdvisorBase):
+    def run_adv(self, *extra, boundary="post-check"):
+        return self.cli("advisor", "42", "claude", "--base", self.base, "--boundary", boundary,
+                        *extra)
+
+    def launches(self):
+        return self.log.exists() and self.log.read_text() != ""
+
+    def test_no_trigger_launches_nothing(self):
+        code, out = self.run_adv("--owns", "src/", "--check", "check-ok")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("no risk signals; no advisor launched", out)
+        self.assertFalse(self.launches())
+        self.assertFalse(self.astate().exists())
+        self.assertFalse((self.sd / "budget").exists())
+
+    def test_triggered_launches_one_advisor_with_evidence_and_record_command(self):
+        code, out = self.run_adv("--owns", "src/", "--check", "check-bad")
+        self.assertEqual(code, wf.OK, out)
+        prompt = self.prompt()
+        self.assertIn("TRIGGER failing-check", out)
+        self.assertIn("Risk signal failing-check", prompt)
+        self.assertIn("check-bad", prompt)
+        self.assertIn("review-record 42 --advisor --findings FILE --apply", prompt)
+        self.assertIn("Edit nothing", prompt)
+        self.assertNotIn("security reviewer", prompt.lower())
+        self.assertFalse(self.astate().exists())  # launching writes no advisor state
+
+    def test_sensitive_path_uses_the_security_reviewer_brief(self):
+        (self.root / "src" / "auth").mkdir()
+        (self.root / "src" / "auth" / "x.py").write_text("y = 1\n")
+        plain = self.run_adv("--owns", "src/")
+        self.assertEqual(plain[0], wf.OK, plain[1])
+        self.assertIn("sensitive-path", plain[1])
+        self.assertIn("security", self.prompt().lower())
+
+    def test_opt_in_launches_without_triggers(self):
+        code, out = self.run_adv("--owns", "src/", "--opt-in")
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("Opted in", self.prompt())
+
+    def test_same_commit_after_recording_does_not_launch(self):
+        self.adv("--apply", findings=[])
+        code, out = self.run_adv("--check", "check-bad")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("escalate to a human", out)
+        self.assertFalse(self.launches())
+
+    def test_open_blocker_is_fix_and_does_not_launch(self):
+        self.adv("--apply", findings=[GOOD])
+        self.commit("more")
+        code, out = self.run_adv("--check", "check-bad")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("resolve or reject F-001 first", out)
+        self.assertFalse(self.launches())
+
+    def test_rejected_blocker_is_disputed_and_escalates(self):
+        self.adv("--apply", findings=[GOOD])
+        self.adv("--apply", "--reject", "F-001=not a bug")
+        self.commit("more")
+        code, out = self.run_adv("--check", "check-bad")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("escalate to a human", out)
+        self.assertFalse(self.launches())
+
+    def test_round_limit_escalates(self):
+        for i in range(3):
+            self.commit(f"c{i}")
+            self.adv("--apply", findings=[{**GOOD, "description": f"distinct problem number {i} here",
+                                           "severity": "P3"}])
+        self.commit("later")
+        code, out = self.run_adv("--check", "check-bad")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("escalate to a human", out)
+        self.assertFalse(self.launches())
+
+    def test_pre_merge_exits_1_on_open_blockers_even_without_triggers(self):
+        self.adv("--apply", findings=[GOOD])
+        code, out = self.run_adv("--owns", "src/", boundary="pre-merge")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("open advisor findings F-001", out)
+        self.assertFalse(self.launches())
+
+    def test_dry_run_prints_the_command_and_records_nothing(self):
+        code, out = self.run_adv("--check", "check-bad", "--dry-run")
+        self.assertEqual(code, wf.OK, out)
+        self.assertFalse((self.sd / "watchdog").exists())
+        self.assertFalse(self.launches())
+
+    def test_routine_commands_do_not_reference_the_advisor(self):
+        src = (Path(wf.__file__)).read_text()
+        for name in ("cmd_start", "cmd_review", "cmd_switch"):
+            start = src.index(f"def {name}(")
+            body = src[start:src.index("\ndef ", start + 1)]
+            self.assertNotIn("cmd_advisor", body)
+            self.assertNotIn("wfwatch", body)
+
+
 class WatchBaseFallbackTests(AdvisorBase):
     def dog(self, *extra):
         return self.cli("watchdog", "42", "--json", *extra)

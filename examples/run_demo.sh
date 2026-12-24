@@ -9,7 +9,7 @@ T="$(mktemp -d "${TMPDIR:-/tmp}/agent-workflow-demo.XXXXXX")"
 T="$(cd "$T" && pwd -P)"  # physical path, so output paths can be shortened reliably
 trap 'rm -rf "$T"' EXIT
 export AGENT_WORKFLOW_STATE_DIR="$T/state"
-unset CLAUDE_CONFIG_DIR CODEX_HOME GEMINI_CLI_HOME XDG_CONFIG_HOME  # else a target resolves to your real config dir
+unset CLAUDE_CONFIG_DIR CODEX_HOME GEMINI_CLI_HOME XDG_CONFIG_HOME ORCA_TERMINAL_HANDLE ORCA_AGENT_SESSION_ID  # else a target resolves to your real config dir
 H="$T/home"
 mkdir -p "$H/.claude" "$H/.codex" "$H/.gemini"
 GIT="git -c user.name=demo -c user.email=demo@example.invalid"
@@ -87,6 +87,13 @@ echo '{"version": 1, "roles": {"implementer": {"provider": "codex", "model": "gp
 rm -r "$T/gh-repo/.agent-workflow"
 (cd "$T/gh-repo" && run start 42 --kind plan --dry-run)
 (cd "$T/gh-repo" && run prompt takeover 42)
+
+echo; echo "### Watchdog and advisor: no AI call unless a risk signal fires"
+A="$T/adv-repo"; mkdir "$A" && git -C "$A" init -q -b main
+echo 'x = 1' > "$A/app.py"; git -C "$A" add app.py; $GIT -C "$A" commit -q -m base
+mkdir "$A/auth"; echo 'y = 2' > "$A/auth/login.py"; git -C "$A" add auth; $GIT -C "$A" commit -q -m "add login"
+(cd "$A" && run advisor 42 claude --home "$H" --base HEAD~1 --owns app.py --boundary post-check --dry-run)
+(cd "$A" && run advisor 42 claude --home "$H" --base HEAD~1 --owns auth/ --boundary post-check --dry-run)
 
 echo; echo "### Established repository (CLAUDE.md only, existing architecture doc, Makefile, CI)"
 R="$T/existing-repo"

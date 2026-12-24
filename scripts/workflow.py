@@ -4578,9 +4578,9 @@ def _selector_repo(selector: str | None, env: dict | None = None,
 
 def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str = "",
               ctx: dict | None = None, role_line: str | None = None,
-              cfg_role: str | None = None) -> int:
+              cfg_role: str | None = None, spec_role: str | None = None) -> int:
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
-    spec = _specialist(role) if role == "reviewer" else None  # before any budget or orca call
+    spec = _specialist(spec_role or role) if role == "reviewer" else None  # before any budget or orca call
     if role == "takeover":
         _check_selector(selector)
     # the budget and ledger are the target repo's; with a context already printed, that context's
@@ -6981,6 +6981,76 @@ def cmd_watchdog(args, env: dict, home: Path) -> int:
     return CHANGES if rep["triggers"] else OK
 
 
+ADVISOR_NOTE = (
+    "\nYou are an advisor, not the implementer. Edit nothing: read only. Report only real "
+    "problems you can show. Each finding needs `file`, `line` (an integer >= 1), `severity` "
+    "(P0, P1 or P2 for a problem, P3 for a note), `description`, `evidence` and "
+    "`failure_scenario` (concrete input or state, then the wrong result). A finding without "
+    "them is rejected. Prefer no finding to a vague one.")
+
+
+def _advisor_stop(msg: str) -> int:
+    print("escalate to a human: " + msg)
+    return CHANGES
+
+
+def cmd_advisor(args, env: dict, home: Path) -> int:
+    args.advisor, args.scope, args.worktree = True, None, None
+    rep = _watchdog(args, home, env, record=not args.dry_run)
+    sys.stdout.write(wfwatch.render(rep))
+    triggers = rep["triggers"]
+    if not triggers and not args.opt_in:
+        if args.boundary == "pre-merge":  # read-only: open advisor blockers stop a merge
+            try:
+                existing = _review_store(args, home, env, advisor=True).peek()
+            except wfreview.ReviewError as exc:
+                raise Refused(str(exc))
+            open_ids = [f["id"] for f in existing.review.blockers()] if existing else []
+            if open_ids:
+                return _advisor_stop(f"open advisor findings {', '.join(open_ids)}: resolve or "
+                                     "reject them first")
+        print("no risk signals; no advisor launched")
+        return OK
+    top = Path(git_toplevel(Path.cwd()) or "")
+    try:
+        if _review_store(args, home, env, advisor=True).peek() is None:
+            args.base = rep["base"]  # a new advisor state starts from the watchdog's base
+    except wfreview.ReviewError as exc:
+        raise Refused(str(exc))
+    _, state, notes, head = _review_state(args, home, env, top)
+    for n in notes:
+        print(f"Note: {n}")
+    d = _decide(state.review, head, gates_passed=True)  # a failing check is why we are here
+    if d.action == "blocked":
+        return _advisor_stop(d.reason)
+    if d.action == "fix":
+        ids = ", ".join(f["id"] for f in state.review.blockers())
+        return _advisor_stop(f"resolve or reject {ids} first")
+    if d.action == "approved" or state.lookup(wfreview.request_key(state, head)):
+        return _advisor_stop(f"an advisor already ran on commit {head[:9]}")
+    sensitive = any(t["kind"] == "sensitive-path" for t in triggers)
+    ctx = _budget_ctx(args, env, home, None)  # this checkout, like a gated review
+    args.role_line = _role_defaults(args, "reviewer", top, home, env)
+    _need_agent(args, "review")
+    _budget_header(ctx, [args.agent])
+    args.budget_ctx = ctx
+    args.worktree = f"path:{top}"
+    ctx["target"] = str(top)
+    ev = [f"Boundary: {args.boundary}."]
+    for t in triggers:
+        ev.append(f"Risk signal {t['kind']}:")
+        ev += [f"  {e}" for e in t["evidence"]]
+    if not triggers:
+        ev.append("Opted in: no risk signal fired.")
+    note = (ADVISOR_NOTE + "\n" + "\n".join(ev) + "\n"
+            + wfreview.launch_note(state, head, [c["command"] for c in rep["checks"] if c["ok"]])
+            + f"\nWhen done, write the findings to a JSON file and run: aw review-record "
+            f"{args.task_id} --advisor --findings FILE --apply")
+    _head_unchanged(top, head)
+    return _relaunch(args, env, "reviewer", note, home, ctx=ctx, role_line=args.role_line,
+                     spec_role="security-reviewer" if sensitive else None)
+
+
 # --------------------------------------------------------------------------- extra skills
 # Third-party skills the workflow can use but doesn't ship (grilling for `start --grill`).
 # The only command that touches the network, and only with --apply: it runs the open-source
@@ -9356,6 +9426,20 @@ def build_parser() -> argparse.ArgumentParser:
                    choices=("post-check", "pre-handoff", "pre-merge", "manual"))
     p.add_argument("--json", action="store_true", help="print the versioned JSON report")
     p.add_argument("--apply", action="store_true", help="record this run's check outcomes")
+    p = launch_args(sub.add_parser("advisor", help="run the watchdog; launch a read-only advisor "
+                                   "only when a risk fired (or --opt-in), at most 3 rounds a task"))
+    p.add_argument("--base", metavar="REF", help="the commit the task started from (default: "
+                   "the stored one)")
+    p.add_argument("--owns", action="append", default=[], metavar="PATH",
+                   help="a file, directory/ or glob the task owns (repeatable)")
+    p.add_argument("--sensitive", action="append", default=[], metavar="GLOB",
+                   help="an extra sensitive path pattern (repeatable)")
+    p.add_argument("--check", action="append", default=[], metavar="CMD",
+                   help="a deterministic check to run (repeatable); a failure is a trigger")
+    p.add_argument("--boundary", required=True,
+                   choices=("post-check", "pre-handoff", "pre-merge", "manual"))
+    p.add_argument("--opt-in", action="store_true", help="launch the advisor even with no risk "
+                   "signal (still bounded by the round limit and the budget)")
     wf = sub.add_parser("workflow", help="validate and run workflow task graphs (JSON)")
     wfsub = wf.add_subparsers(dest="wf_cmd", required=True)
     p = common(wfsub.add_parser("validate", help="check a workflow file; never runs anything"),
@@ -9472,6 +9556,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
                    "prompt": cmd_prompt, "roles": cmd_roles, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "metrics": cmd_metrics, "exec": cmd_exec, "inspect": cmd_inspect, "prune-artifacts": cmd_prune_artifacts, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
                    "watchdog": cmd_watchdog,
+                   "advisor": cmd_advisor,
                    "review": cmd_review, "review-gate": cmd_review_gate,
                    "review-record": cmd_review_record, "install-extras": cmd_install_extras,
                    "prompt-cache": cmd_prompt_cache,
