@@ -1669,11 +1669,20 @@ def worktree_name(task_id: str) -> str:
 def cmd_prompt(args, env: dict, home: Path) -> int:
     root = Path(git_toplevel(Path.cwd()) or ".")
     prompts = launch_prompts(root)
-    if args.role not in prompts:
-        print(f"Refused: unknown role '{args.role}'; choose from {', '.join(prompts)}")
+    names = list(prompts) + [n for n in wfspecialist.BUILTIN if n not in prompts]
+    if args.role not in names:
+        print(f"Refused: unknown role '{args.role}'; choose from {', '.join(names)}")
         return REFUSED
-    print(fill_prompt(prompts[args.role], args.task_id))
+    if args.role not in wfspecialist.BUILTIN:  # takeover: unchanged
+        print(fill_prompt(prompts[args.role], args.task_id))
+        return OK
+    _, text = _specialist(args.role)  # loaded before anything prints: a broken file refuses
+    head = prompts.get(args.role, ROLE_PROMPT_HEAD)
+    print(fill_prompt(head, args.task_id) + "\n\n" + text)
     return OK
+
+
+ROLE_PROMPT_HEAD = "Task <ID>. Read AGENTS.md and the task record, <TASK>. Report with <REPORT>."
 
 
 def _load_role(name: str) -> tuple[dict, str]:
@@ -1682,6 +1691,21 @@ def _load_role(name: str) -> tuple[dict, str]:
         return wfspecialist.load(name)
     except wfspecialist.SpecialistError as exc:
         raise Refused(str(exc)) from None
+
+
+def _specialist(name: str) -> tuple[dict, str]:
+    """(contract, the brief to append to a launch prompt) for one invoked specialist role.
+    Loaded before the budget gate, so a broken role file launches and charges nothing."""
+    contract, body = _load_role(name)
+    return contract, wfspecialist.brief(contract, body)
+
+
+def _specialist_note(contract: dict, agent: str) -> str:
+    """The read-only caveat for this agent: advisory through Orca, never claimed enforced."""
+    try:
+        return wfspecialist.permission(agent, contract, via_orca=True)["note"]
+    except wfspecialist.SpecialistError:
+        return ""  # an agent outside the table has no flag to name
 
 
 def cmd_roles(args, env: dict, home: Path) -> int:
@@ -4377,6 +4401,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
         raise Refused("--role and --kind are two ways to route; give one")
     if args.preset is not None and args.role is None:
         raise Refused("--preset needs --role")
+    contract = brief_text = None  # set only by --role with a specialist
     here = Path(args.repo).expanduser().resolve()
     stop = git_toplevel(here)
     top = Path(stop) if stop else None
@@ -4427,15 +4452,20 @@ def cmd_start(args, env: dict, home: Path) -> int:
                       f"effort {r['effort'] or 'default'} ({status}); {r['mode']}; "
                       f"overridden: {', '.join(r['overridden']) or 'none'}")
     elif args.role is not None:
+        if args.role in wfspecialist.BUILTIN:
+            contract, brief_text = _specialist(args.role)
+            route_role, budget_role = contract["model_role"], contract["budget_role"]
+        else:
+            route_role, budget_role = args.role, ROLE_BUDGET.get(args.role, "implementer")
         layers, _ = _routing_layers(top, home, env)
-        r = _role_route(args.role, args.preset, layers, args.agent, args.model, args.effort)
+        r = _role_route(route_role, args.preset, layers, args.agent, args.model, args.effort)
         if args.agent is None:
             gate = lambda: _fallback_gate(home, env, args.task_id, ck_here.common, seen=seen)
             alt = _prefer_agent(_budget_ctx(args, env, home, repo), r["agent"],
                                 pinned=bool(args.model or args.effort), gate=gate)
             if alt != r["agent"]:
                 fallback_sig = seen["sig"]
-                r = _role_route(args.role, args.preset, layers, alt, args.model, args.effort)
+                r = _role_route(route_role, args.preset, layers, alt, args.model, args.effort)
         args.agent, args.model = r["agent"], r["model"]
         status = effort_status(r)
         args.effort = r["effort"] if status == "passed" else None
@@ -4460,22 +4490,24 @@ def cmd_start(args, env: dict, home: Path) -> int:
     if args.grill:
         prompt += GRILL_NOTE
         _note_missing_grilling(args.agent, home, env)
+    if brief_text:
+        prompt += "\n\n" + brief_text
     cmd += ["--agent", args.agent, *_launch_opts(args), "--prompt", prompt]
     reserve = _budget_gate(args, env, home, _task_scope(args.task_id, Path(ck_here.top)),
-                           (ROLE_BUDGET.get(args.role, "implementer") if args.role
-                            else KIND_ROLES.get(args.kind, "implementer")),
+                           (budget_role if args.role else KIND_ROLES.get(args.kind, "implementer")),
                            args.agent, args.task_id, repo)
     task = n or args.task_id
     fence = _Fence(env, home, task, _owner_scope(args.task_id, ck_here.common), ck_here.common,
                    "start",
-                   (ROLE_BUDGET.get(args.role, "implementer") if args.role
-                    else KIND_ROLES.get(args.kind, "implementer")),
+                   (budget_role if args.role else KIND_ROLES.get(args.kind, "implementer")),
                    args.agent, args.model, args.effort, f"name:{name}", branch,
                    force=_confirm_force if args.force else None, fallback_sig=fallback_sig)
     fence.check(args.dry_run)
     reserve = fence.wrap(reserve)
     if route_line:
         print(route_line)  # after the budget summary, which comes first
+    if contract and _specialist_note(contract, args.agent):
+        print("note: " + _specialist_note(contract, args.agent))
     for note in dropped:
         print(note)
     rc = _run_orca(cmd, env, args.dry_run, reserve=reserve, after=fence.after,
@@ -4539,6 +4571,7 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
               ctx: dict | None = None, role_line: str | None = None,
               cfg_role: str | None = None) -> int:
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
+    spec = _specialist(role) if role == "reviewer" else None  # before any budget or orca call
     if role == "takeover":
         _check_selector(selector)
     # the budget and ledger are the target repo's; with a context already printed, that context's
@@ -4558,6 +4591,8 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
         role_line = _role_defaults(args, cfg_role, Path(tl) if tl else _cwd_top(), home, env)
         _need_agent(args, "switch")
     prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
+    if spec:
+        prompt += "\n\n" + spec[1]
     supervised = role == "reviewer" and any(env.get(v) for v in ORCA_SESSION_ENVS)
     dropped = _degrade(args)
     reserve = _budget_gate(args, env, home, _task_scope(args.task_id, target),
@@ -4582,6 +4617,8 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
         print(role_line)
     if preamble:
         print(preamble)  # after the budget summary, which comes first
+    if spec and _specialist_note(spec[0], args.agent):
+        print("note: " + _specialist_note(spec[0], args.agent))
     for line in dropped:
         print(line)
     if supervised:
@@ -8869,8 +8906,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(start_parser=p)
     p.add_argument("--kind", help="pick agent, model and effort from the routing table "
                                   f"({', '.join(ROUTES)}); see 'route'")
-    p.add_argument("--role", choices=wfroles.ROLES,
-                   help="pick agent, model and effort for a role under a preset; see 'route'")
+    p.add_argument("--role", choices=list(wfroles.ROLES) + [
+                       n for n in wfspecialist.BUILTIN if n not in wfroles.ROLES],
+                   help="pick agent, model and effort for a role under a preset; see 'route'; "
+                        "a specialist role also appends its brief")
     p.add_argument("--preset", choices=wfroles.PRESETS, help="preset for --role")
     p.add_argument("--agent", dest="agent_opt", metavar="AGENT",
                    help="with --kind or --role, override the routed agent")
