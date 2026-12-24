@@ -1687,6 +1687,21 @@ Before sizing or changing code, grill me until we agree on what to build: use th
 
 SWITCH_NOTE = ("\nUse the task-handoff skill (Taking over) if you have it."
                " Use this session for this task only: start a fresh one for unrelated work, and pass state between workers through the task record or handoff, not shared chat.")
+
+
+def confirm_note(task_id: str) -> str:
+    """The takeover rule every switch prompt carries, even over a repo-overridden Takeover
+    prompt: read HEAD and status fresh, then confirm where the waiting old session looks."""
+    n = issue_number(task_id)
+    dest = (f"a `## Takeover` comment on issue #{n}" if n else
+            f"a `## Takeover` section appended to docs/agent/tasks/{task_id}/TAKEOVER.md "
+            "(not HANDOFF.md: your next handoff rewrites that)")
+    return ("\nBefore you edit anything, read the actual `git rev-parse --short HEAD` and "
+            "`git status --short` now, even when aw verified the release, and compare them with the "
+            f"released state (a later commit touching only the handoff file is fine). Only if they match, record {dest} naming the HEAD you read; the "
+            "old session waits for it. If they differ, edit nothing and say so there.")
+
+
 REVIEW_NOTE = ("\n<base> is the Base recorded in TASK.md or the latest handoff; otherwise use "
                "`git merge-base HEAD <the branch it started from>`.")
 
@@ -3563,7 +3578,7 @@ def _unlink_quietly(path: str) -> None:
 
 
 def cmd_switch(args, env: dict, home: Path) -> int:
-    return _relaunch(args, env, "takeover", SWITCH_NOTE, home, cfg_role="implementer")
+    return _relaunch(args, env, "takeover", SWITCH_NOTE + confirm_note(args.task_id), home, cfg_role="implementer")
 
 
 CI_POLL_SECONDS = 30
@@ -4973,7 +4988,8 @@ class _Fence:
         else:
             self.note = (f"\naw {'read' if github else 'checked'} the handoff " + handoff["ref"]
                          + (" on GitHub" if github else "") + f": it matches {where}. "
-                         "Skip the state comparison in Taking over step 2, continue from its "
+                         "Taking over step 2 is covered, but still read HEAD and status fresh before "
+                         "confirming; then continue from its "
                          "Pending actions, and don't redo work or checks it reports as done."
                          + (f" Take over from exactly that comment ({handoff['ref']}), not from a "
                             "later ## Handoff comment: aw checked only that one, whatever 'latest "

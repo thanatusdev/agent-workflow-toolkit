@@ -1235,6 +1235,8 @@ class GitHubHandoffOriginTests(tf.FenceBase):
         self.assertIn("did not read", prompt)
         self.assertNotIn("Skip the state comparison", prompt)
         self.assertNotIn("aw checked the handoff", prompt)
+        self.assertIn("comment on issue #42", prompt)
+        self.assertIn("read the actual `git rev-parse --short HEAD`", prompt)
 
 
 def printed_command(out, prefix, nth=0):

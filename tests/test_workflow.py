@@ -886,10 +886,18 @@ class SkillContentTests(unittest.TestCase):
         for op in ("--add-sub-issue", "--add-blocked-by", "--add-assignee @me", "## Handoff"):
             self.assertIn(op, tracker)
 
+    def test_the_switch_note_names_the_confirmation_destination(self):
+        gh = wf.confirm_note("42")
+        self.assertIn("comment on issue #42", gh)
+        self.assertNotIn("TAKEOVER.md", gh)
+        self.assertIn("TAKEOVER.md", wf.confirm_note("t3"))
+        self.assertIn("handoff file is fine", gh)
+
     def test_handoff_skill_waits_for_the_takeover_confirmation(self):
         text = (wf.SKILLS_DIR / "task-handoff" / "SKILL.md").read_text(encoding="utf-8")
-        for need in ("`## Takeover`", "Edit nothing before it", "make no more changes",
-                     "don't launch a second successor"):
+        for need in ("`## Takeover`", "Edit nothing before it", "only read-only commands",
+                     "don't launch another", "even if aw checked the handoff", "TAKEOVER.md",
+                     "session address"):
             self.assertIn(need, text)
 
     def test_always_loaded_text_stays_within_word_budgets(self):
@@ -1878,6 +1886,11 @@ class OrcaShortcutTests(Base):
         # a takeover launches into the checkout it checked (#59 review 1.5), not the name
         self.assertEqual(args[args.index("--worktree") + 1], f"path:{os.path.realpath(self.root)}")
         self.assertTrue(args[args.index("--prompt") + 1].startswith("Custom takeover t3."))
+        prompt = args[args.index("--prompt") + 1]  # the confirmation rides along with an override
+        self.assertIn("docs/agent/tasks/t3/TAKEOVER.md", prompt)
+        self.assertIn("Before you edit anything", prompt)
+        self.assertIn("even when aw verified the release", prompt)
+        self.assertNotIn("Skip the state comparison", prompt)
         # The repo doc has no reviewer prompt, so the toolkit's is used.
         self.assertEqual(self.cli("review", "t3", "codex", "--worktree", "branch:task/t3")[0],
                          wf.OK)
@@ -3128,7 +3141,10 @@ class ContextGuardTests(unittest.TestCase):
                              CLAUDE_PROJECT_DIR="/work/My Project")
         self.assertIn("--worktree 'path:/work/My Project'", out["reason"])
         self.assertIn("cd '/work/My Project' && python3", out["reason"])
-        self.assertIn("make no more tool calls", out["reason"])
+        self.assertIn("make no more changes", out["reason"])
+        self.assertIn("Only read-only commands", out["reason"])
+        self.assertNotIn("make no more tool calls", out["reason"])
+        self.assertIn("do not launch another", out["reason"])
 
     def test_the_launch_targets_the_git_root_of_the_current_directory(self):
         repo = self.tmp / "other wt" / "sub"

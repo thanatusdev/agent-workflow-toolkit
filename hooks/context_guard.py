@@ -343,8 +343,11 @@ def block_message(tokens: int, root: str = "") -> str:
             "steps) and tell the user to continue in a fresh session with it. If the command "
             "fails (for example `orca` is not on PATH), do not retry: report the error and give "
             "the user the same command, with `--dry-run` removed, to run themselves. After a "
-            "successful launch the new session owns the worktree: make no more tool calls, end "
-            "your turn with one line, and ignore further requests in this session. " + tail)
+            "successful launch the new session owns the worktree: make no more changes and "
+            "ignore further requests in this session. Only read-only commands from now on: wait "
+            "up to about 10 minutes for the successor's `## Takeover` naming your HEAD (a "
+            "comment on the issue, or TAKEOVER.md for a local task), then report in one line "
+            "whether it confirmed. With none, say so; do not launch another. " + tail)
     return head + (
         "Then give the user the exact command to continue in a fresh session (`aw release <ID> "
         "--handoff <URL or path> --apply`, then `aw switch <ID> <agent>` for the same task, or "
