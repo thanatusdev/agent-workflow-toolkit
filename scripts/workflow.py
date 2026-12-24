@@ -2382,7 +2382,8 @@ def _context_quota(provider: str, env: dict, home: Path, now: float) -> tuple[di
         q = entries.get(p)
         if not q:
             return "none"
-        return "exhausted" if wfbudget.quota_exhausted(q, now) else wfbudget.quota_state(q, now)
+        return "exhausted" if wfbudget.quota_exhausted(q, now) else wfbudget.quota_state(
+            q, now, usage.get("reserve_pct", wfbudget.RESERVE_PCT))
 
     mine = state(provider)
     alt = None
@@ -2908,6 +2909,7 @@ def _budget_ctx(args, env: dict, home: Path, repo: Path | None = None) -> dict:
     cfg = _read_budget_json(cfg_path, "budget config") if cfg_path else {}
     try:
         limits = wfbudget.merge_limits(cfg.get("profiles"))
+        policy = wfbudget.check_policy(cfg)
         profile = getattr(args, "profile", None) or env.get("AW_PROFILE") or wfbudget.DEFAULT_PROFILE
         if profile not in limits:
             raise wfbudget.BudgetError(f"unknown profile {profile!r}; one of: "
@@ -2918,7 +2920,9 @@ def _budget_ctx(args, env: dict, home: Path, repo: Path | None = None) -> dict:
         eff = wfbudget.effective(limits[profile], mode)
     except wfbudget.BudgetError as exc:
         raise Refused(str(exc))
+    task = getattr(args, "task_id", None)
     return {"profile": profile, "mode": mode, "eff": eff, "usage": usage, "limits": limits,
+            "policy": policy, "scope": _task_scope(task, repo) if isinstance(task, str) else None,
             "repo": str(root) if root else None, "target": str(repo) if repo else None,
             "approve": bool(getattr(args, "approve_escalation", False)), "home": home, "env": env}
 
@@ -2927,19 +2931,50 @@ def _quota_line(ctx: dict, agent: str) -> str:
     q = ctx["usage"].get("providers", {}).get(agent)
     if not q:
         return f"provider {agent}: no quota entered"
-    state = wfbudget.quota_state(q, time.time())
+    now = time.time()
+    default = ctx["usage"].get("reserve_pct", wfbudget.RESERVE_PCT)
+    state = wfbudget.quota_state(q, now, default)
+    reset = wfbudget._parse_time(q.get("resets_at"))
     if state == "reset":
-        return f"provider {agent}: quota entry expired (reset time passed), ignored"
-    return (f"provider {agent}: advisory quota {q.get('used')}/{q.get('limit')} used"
+        return (f"provider {agent}: quota entry expired (reset time passed), ignored "
+                f"(reset {wfbudget.until(reset, now)})")
+    return (f"provider {agent}: quota {q.get('used')}/{q.get('limit')} used "
+            f"(soft, reserve {wfbudget.reserve_pct(q, default)}%)"
             f"{', resets ' + str(q['resets_at']) if q.get('resets_at') else ''}"
+            f"{' (' + wfbudget.until(reset, now) + ')' if reset is not None else ''}"
             f"{' (near)' if state == 'near' else ''}")
+
+
+def _metered(ctx: dict, agents: list[str]) -> dict:
+    """The metered view of this command's scope for each launching provider (each on its own:
+    no sums, no conversion)."""
+    measured = ctx["usage"].get("measured", {}).get(ctx.get("scope"), {})
+    return {"policy": ctx.get("policy", "warn"),
+            "providers": {a: wfbudget.metered_status(ctx["eff"], measured.get(a))
+                          for a in agents}}
+
+
+def _metered_check(ctx: dict, agent: str, warn: bool = True) -> None:
+    """Warn about, or under policy `gate` refuse, each metered limit the measurement entered for
+    this launch's own provider has crossed. An unsupported limit is never checked. Read-only
+    and before anything is counted. Raises wfbudget.BudgetError."""
+    rows = _metered(ctx, [agent])["providers"][agent]
+    for key, limit, label, value, crossed in rows:
+        if not crossed:
+            continue
+        what = f"{key} {limit} crossed for {agent} ({label}: {wfbudget._num(value)} entered"
+        if ctx.get("policy") == "gate":
+            raise wfbudget.BudgetError(f"{what}; policy gate)")
+        if warn:
+            print(f"budget warning: {what}; policy warn)")
 
 
 _PENDING_NOTES: list[str] = []  # routing notes held back so the budget summary prints first
 
 
 def _budget_header(ctx: dict, agents: list[str], concurrency: bool = False) -> None:
-    for line in wfbudget.describe(ctx["profile"], ctx["eff"], ctx["mode"], concurrency):
+    for line in wfbudget.describe(ctx["profile"], ctx["eff"], ctx["mode"], concurrency,
+                                  _metered(ctx, agents)):
         print(line)
     for a in agents:
         print(_visible(_quota_line(ctx, a)))
@@ -2999,7 +3034,9 @@ def _budget_gate(args, env: dict, home: Path, scope: str, role: str, agent: str,
         ctx = _budget_ctx(args, env, home, repo)
         _budget_header(ctx, [agent])
     try:
+        ctx["scope"] = scope  # where this launch's measurements are kept
         _budget_check(ctx, scope, role, agent, task, record=False)
+        _metered_check(ctx, agent)
     except wfbudget.BudgetError as exc:
         raise Refused(f"budget: {exc}")
 
@@ -3039,6 +3076,18 @@ def _ledger_file(home: Path, env: dict, name: str, repo: Path | None = None) -> 
         _scope_file(home, env, _task_scope(name, repo))
 
 
+def _reserve_arg(pct: int) -> int:
+    if not 1 <= pct <= 100:
+        raise Refused("--reserve-at must be a whole number from 1 to 100")
+    return pct
+
+
+def _measure_scope(task: str) -> str:
+    """Where a task's measurements live: a workflow's own scope name, else the task in this
+    repository (the ledger's key)."""
+    return task if task.startswith("wf-") else _task_scope(task)
+
+
 def cmd_usage(args, env: dict, home: Path) -> int:
     ctx = _budget_ctx(args, env, home)
     path = _budget_dir(home, env) / "usage.json"
@@ -3058,8 +3107,51 @@ def cmd_usage(args, env: dict, home: Path) -> int:
             entry = {"limit": args.limit, "used": args.used}
             if args.resets_at:
                 entry["resets_at"] = args.resets_at
+            old_pct = (doc.get("providers", {}).get(args.quota) or {}).get("reserve_pct")
+            if args.reserve_at is None and old_pct is not None:
+                entry["reserve_pct"] = old_pct  # replacing the numbers keeps its threshold
+            elif args.reserve_at is not None:
+                entry["reserve_pct"] = _reserve_arg(args.reserve_at)
             doc.setdefault("providers", {})[args.quota] = entry
-            changes.append(f"quota {args.quota} -> {args.used}/{args.limit} (advisory)")
+            changes.append(f"quota {args.quota} -> {args.used}/{args.limit} (soft)")
+        if args.reserve_at is not None and not args.quota:
+            doc["reserve_pct"] = _reserve_arg(args.reserve_at)
+            changes.append(f"reserve threshold -> {args.reserve_at}% (all providers without "
+                           "their own)")
+        elif args.reserve_at is not None:
+            changes.append(f"reserve threshold for {args.quota} -> {args.reserve_at}%")
+        if args.measure or args.clear_measure:
+            if not args.task:
+                raise Refused("--measure and --clear-measure need --task")
+            for prov in (args.measure, args.clear_measure):
+                if prov and prov not in wfgraph.providers.PROVIDERS:
+                    raise Refused(f"unknown provider {prov!r}")
+            mscope = _measure_scope(args.task)
+            by_prov = doc.setdefault("measured", {}).setdefault(mscope, {})
+            if args.clear_measure:
+                by_prov.pop(args.clear_measure, None)
+                changes.append(f"measurement {args.clear_measure} for task {args.task} cleared")
+            if args.measure:
+                given = {k: v for k, v in (("requests", args.requests), ("tokens", args.tokens),
+                                           ("cost", args.cost)) if v is not None}
+                if not given:
+                    raise Refused("--measure needs --requests, --tokens or --cost")
+                if "cost" in given and not (wfbudget._finite(given["cost"]) and given["cost"] >= 0):
+                    raise Refused("--cost must be a finite number >= 0")
+                if any(v < 0 for v in given.values()):
+                    raise Refused("measurements must be >= 0")
+                entry = dict(by_prov.get(args.measure) or {}, **given)
+                entry["source"] = "estimated" if args.estimated else "reported"
+                entry["at"] = dt.datetime.now(dt.timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ")
+                by_prov[args.measure] = entry
+                changes.append(f"measurement {args.measure} for task {args.task} -> "
+                               + ", ".join(f"{k} {v}" for k, v in given.items())
+                               + f" ({'estimated' if args.estimated else 'soft'}, entered)")
+            if not by_prov:
+                doc["measured"].pop(mscope)
+            if not doc["measured"]:
+                doc.pop("measured")
         if args.clear_quota:
             doc.setdefault("providers", {}).pop(args.clear_quota, None)
             changes.append(f"quota {args.clear_quota} cleared")
@@ -3097,6 +3189,17 @@ def cmd_usage(args, env: dict, home: Path) -> int:
     _budget_header(ctx, sorted(doc.get("providers", {})), concurrency=True)
     print("authorized providers: " + (", ".join(doc.get("authorized", [])) or "none")
           + " (a near quota moves only the next routed task to one of these)")
+    print(f"reserve threshold: {doc.get('reserve_pct', wfbudget.RESERVE_PCT)}% (soft; a quota "
+          "entry may set its own)")
+    for mscope, by_prov in sorted(doc.get("measured", {}).items()):
+        if args.task and mscope != _measure_scope(args.task):
+            continue
+        for prov, m in sorted(by_prov.items()):  # one provider at a time: no totals
+            vals = ", ".join(f"{k} {wfbudget._num(m[k])}" for k in ("requests", "tokens", "cost")
+                             if k in m)
+            print(_visible(f"measured {mscope.rsplit('@', 1)[0]} {prov}: {vals} "
+                           f"({'soft' if m['source'] == 'reported' else 'estimated'}, "
+                           f"entered {m['at']})"))
     ledgers = _budget_dir(home, env) / "ledgers"
     names = [_ledger_file(home, env, args.task).name] if args.task else (
         sorted(f.name for f in ledgers.glob("*.json")) if ledgers.is_dir() else [])
@@ -7228,6 +7331,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
               + (", ".join(sorted(reset)) or "none"))
     target = _workflow_target(data, args, env)  # a workflow aimed at another repo uses its budget
     ctx = _budget_ctx(args, env, home, target)
+    ctx["scope"] = scope  # a workflow's measurements are kept under its own scope
     limit = ctx["eff"]["concurrency"]
     if args.concurrency is None:
         args.concurrency = limit
@@ -7305,6 +7409,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     ledger = _read_budget_json(_scope_file(home, env, scope), "budget ledger")
     sim = ledger
     try:  # every first launch must fit before any starts, in the order they will run
+        for a in sorted({ln["agent"] for ln in launches.values()}):
+            _metered_check(ctx, a)  # a gate refusal comes before anything launches
         resolved = dict(data, tasks=[dict(t, status="done") if t.get("status") == "running" else t
                                      for t in data["tasks"]])  # recovered before new launches
         for tid in _launch_order(resolved, args.concurrency, launches):
@@ -7582,6 +7688,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             break
         if args.apply:  # a lowered concurrency limit applies to the next batch, not only the next task
             ctx = _budget_ctx(args, env, home, target)
+            ctx["scope"] = scope
             sched.cap = min(args.concurrency, ctx["eff"]["concurrency"])
         skip = {i for i in launches if held and holder(selector[i])
                 or stale.intersection(tasks[i].get("depends_on", []))}  # never on stale work
@@ -7601,6 +7708,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             ln = launches[tid]
             if args.apply:  # mode, limits and quotas may have changed since the preflight
                 ctx = _budget_ctx(args, env, home, target)
+                ctx["scope"] = scope
                 if (ctx["profile"], ctx["mode"], ctx["eff"]) != shown:
                     print("budget limits changed during the run:")
                     _budget_header(ctx, sorted({l["agent"] for l in launches.values()}),
@@ -7632,6 +7740,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 pause_run(reason)
                 break
             try:  # a retry (second attempt on) counts against the retry limit, keeps its role
+                _metered_check(ctx, ln["agent"], warn=False)  # warned in the preflight
                 ledger = _budget_check(ctx, scope, ln["role"], ln["agent"], tid,
                                        record=args.apply, ledger=ledger,
                                        retry=sched.attempts[tid] > 1)
@@ -8324,7 +8433,8 @@ def build_parser() -> argparse.ArgumentParser:
                                             "quotas; set mode and quotas with --apply"),
                targets=False)
     budget_args(p)
-    p.add_argument("--task", help="show this task's ledger (default: all)")
+    p.add_argument("--task", help="show this task's ledger (default: all); the task of "
+                   "--measure and --clear-measure")
     p.add_argument("--set-mode", choices=list(wfbudget.MODES), help="normal, economic, reserve "
                    "or protective")
     p.add_argument("--quota", metavar="PROVIDER", help="enter an advisory quota for a provider "
@@ -8333,6 +8443,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--used", type=int)
     p.add_argument("--resets-at", metavar="ISO8601", help="e.g. 2026-12-22T09:00:00Z")
     p.add_argument("--clear-quota", metavar="PROVIDER")
+    p.add_argument("--reserve-at", type=int, metavar="PCT", help="the percent of a quota at "
+                   "which it is near (1-100, default 80); with --quota P, only for P")
+    p.add_argument("--measure", metavar="PROVIDER", help="enter what a provider used for --task "
+                   "(--requests, --tokens, --cost); checked against max_requests, max_tokens "
+                   "and max_cost, never read from a provider")
+    p.add_argument("--clear-measure", metavar="PROVIDER", help="forget that entry for --task")
+    p.add_argument("--requests", type=int)
+    p.add_argument("--tokens", type=int)
+    p.add_argument("--cost", type=float, help="a bare number in the unit you use")
+    p.add_argument("--estimated", action="store_true", help="mark the measurement as estimated")
     p.add_argument("--authorize", action="append", default=[], metavar="PROVIDER",
                    help="a provider a task may be moved to when another's quota is near")
     p.add_argument("--reset", metavar="TASK", help="forget a task's launch ledger")

@@ -19,8 +19,17 @@ DEFAULT_PROFILE = "eco"
 MODES = ("normal", "economic", "reserve", "protective")
 ROLES = ("planner", "implementer", "reviewer", "reconciler", "retry")
 CHECKERS = ("reviewer", "reconciler")  # roles reserve and protective modes still allow
-NEAR = 0.8  # an advisory quota is "near" at this share of its limit
+NEAR = 0.8  # kept for compatibility: the default reserve threshold as a share
+RESERVE_PCT = 80  # a quota is "near" at this whole percent of its limit unless configured
 LIMIT_KEYS = tuple(PROFILES["eco"])
+# What a limit's number means: `enforced` aw counts it itself and refuses past it; `soft` a person
+# entered the measurement; `estimated` a lower bound aw derived or a person marked as estimated;
+# `unsupported` nothing is measured for this provider, so the limit is listed and never checked.
+LABELS = ("enforced", "soft", "estimated", "unsupported")
+METERED = ("max_requests", "max_tokens", "max_cost")  # optional, never defaulted
+_METRIC = {"max_requests": "requests", "max_tokens": "tokens", "max_cost": "cost"}
+POLICIES = ("warn", "gate")
+SOURCES = ("reported", "estimated")
 ENFORCED = ("max_launches", "retries", "duration_min", "concurrency")
 
 
@@ -44,12 +53,55 @@ def merge_limits(overrides: dict | None) -> dict:
             raise BudgetError(f"budget config: unknown profile {name!r}")
         for key, val in vals.items():
             floor = 0 if key == "retries" else 1
+            if key in METERED:
+                ok = not isinstance(val, bool) and (
+                    isinstance(val, int) if key != "max_cost" else isinstance(val, (int, float)))
+                if not ok or not _finite(val) or val < 1 and key != "max_cost" or val <= 0:
+                    raise BudgetError(f"budget config: {name}.{key} must be a "
+                                      + ("finite number > 0" if key == "max_cost"
+                                         else "whole number >= 1"))
+                out[name][key] = val
+                continue
             if key not in LIMIT_KEYS or isinstance(val, bool) or not isinstance(val, int) \
                     or val < floor:
                 raise BudgetError(f"budget config: {name}.{key} must be a whole number "
                                   f">= {floor} naming a known limit")
             out[name][key] = val
     return out
+
+
+def check_policy(cfg: dict) -> str:
+    """The budget config's metered-limit policy ('warn' by default); BudgetError if malformed."""
+    pol = cfg.get("policy", "warn")
+    if pol not in POLICIES:
+        raise BudgetError(f"budget config: policy must be one of {', '.join(POLICIES)}; "
+                          "fix or remove it")
+    return pol
+
+
+def _pct_ok(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 100
+
+
+def _check_measured(measured) -> None:
+    bad = BudgetError("usage file: measured must map scope -> provider -> {requests, tokens, "
+                      "cost, source, at}; fix or remove it")
+    if not isinstance(measured, dict):
+        raise bad
+    for scope in measured.values():
+        if not isinstance(scope, dict):
+            raise bad
+        for m in scope.values():
+            if not isinstance(m, dict) or m.get("source") not in SOURCES \
+                    or _parse_time(m.get("at")) is None or not isinstance(m.get("at"), str):
+                raise bad
+            for k in ("requests", "tokens"):
+                if k in m and (isinstance(m[k], bool) or not isinstance(m[k], int) or m[k] < 0):
+                    raise bad
+            if "cost" in m and (isinstance(m["cost"], bool)
+                                or not isinstance(m["cost"], (int, float))
+                                or not _finite(m["cost"]) or m["cost"] < 0):
+                raise bad
 
 
 def check_usage(usage: dict) -> None:
@@ -59,7 +111,15 @@ def check_usage(usage: dict) -> None:
         raise BudgetError(f"usage file: unknown mode {usage.get('mode')!r}")
     if not isinstance(prov, dict) or not all(isinstance(v, dict) for v in prov.values()):
         raise BudgetError("usage file: providers must map names to objects")
+    if "reserve_pct" in usage and not _pct_ok(usage["reserve_pct"]):
+        raise BudgetError("usage file: reserve_pct must be a whole number from 1 to 100; "
+                          "fix or remove it")
+    if "measured" in usage:
+        _check_measured(usage["measured"])
     for name, q in prov.items():
+        if "reserve_pct" in q and not _pct_ok(q["reserve_pct"]):
+            raise BudgetError(f"usage file: quota {name!r} reserve_pct must be a whole number "
+                              "from 1 to 100; fix or remove it")
         limit, used = q.get("limit"), q.get("used")
         if q and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1
                   or isinstance(used, bool) or not isinstance(used, int) or used < 0):
@@ -101,15 +161,55 @@ def effective(limits: dict, mode: str) -> dict:
     return eff
 
 
-def describe(profile: str, eff: dict, mode: str, concurrency: bool = False) -> list[str]:
-    """Lines naming each limit and whether it is enforced or advisory. Concurrency is listed
-    only where a scheduler enforces it (workflow run)."""
+def metered_status(eff: dict, measured: dict | None) -> list[tuple]:
+    """(key, limit, label, value, crossed) for each active metered limit of ONE provider's
+    measurement. `soft` for a reported value, `estimated` for an estimated one, `unsupported`
+    when nothing was entered for that metric (never crossed). Never sums providers."""
+    out = []
+    for key in METERED:
+        if key not in eff:
+            continue
+        val = (measured or {}).get(_METRIC[key])
+        if val is None:
+            out.append((key, eff[key], "unsupported", None, False))
+            continue
+        label = "estimated" if (measured or {}).get("source") == "estimated" else "soft"
+        out.append((key, eff[key], label, val, val >= eff[key]))
+    return out
+
+
+def describe(profile: str, eff: dict, mode: str, concurrency: bool = False,
+             metered: dict | None = None) -> list[str]:
+    """Lines naming each limit and its label (see LABELS). Concurrency is listed only where a
+    scheduler enforces it (workflow run). `metered` is {"policy": p, "providers": {name:
+    metered_status(...)}}; each active metered limit gets one line per provider."""
     lines = [f"profile: {profile}, mode: {mode}"]
     for key in LIMIT_KEYS:
         if key == "concurrency" and not concurrency:
             continue
         lines.append(f"  {key}: {eff[key]} (enforced)")
+    policy = (metered or {}).get("policy", "warn")
+    provs = (metered or {}).get("providers") or {}
+    for key in METERED:
+        if key not in eff:
+            continue
+        if not provs:
+            lines.append(f"  {key}: {eff[key]} (unsupported: no provider named; never checked)")
+        for prov, rows in provs.items():
+            for k, _limit, label, value, _crossed in rows:
+                if k != key:
+                    continue
+                if label == "unsupported":
+                    lines.append(f"  {key}: {eff[key]} (unsupported: no measurement for {prov}; "
+                                 "never checked)")
+                else:
+                    lines.append(f"  {key}: {eff[key]} ({label}: {prov} {_num(value)} entered; "
+                                 f"policy {policy})")
     return lines
+
+
+def _num(v) -> str:
+    return str(int(v)) if isinstance(v, float) and v == int(v) else str(v)
 
 
 def check_launch(eff: dict, mode: str, ledger: dict, role: str, now: float,
@@ -184,13 +284,29 @@ def _parse_time(text) -> float | None:
     return d.timestamp()
 
 
-def quota_state(q: dict, now: float) -> str:
+def until(reset_ts: float, now: float) -> str:
+    """How far a reset is: 'in 2d 3h', 'in 3h 12m', 'in 12m', 'in under 1m', or 'passed 3h 12m
+    ago' (the same units, past)."""
+    secs = int(abs(reset_ts - now))
+    d, h, m = secs // 86400, secs % 86400 // 3600, secs % 3600 // 60
+    span = f"{d}d {h}h" if d else f"{h}h {m}m" if h else f"{m}m" if m else "under 1m"
+    return ("in " + span) if reset_ts >= now else f"passed {span} ago"
+
+
+def reserve_pct(q: dict, default_pct: int = RESERVE_PCT) -> int:
+    """The percent at which this quota is near: its own, else the default."""
+    v = q.get("reserve_pct")
+    return v if _pct_ok(v) else default_pct
+
+
+def quota_state(q: dict, now: float, default_pct: int = RESERVE_PCT) -> str:
     """'near', 'ok' or 'reset' (its reset time passed, so the entry no longer applies)."""
     reset = _parse_time(q.get("resets_at"))
     if reset is not None and now >= reset:
         return "reset"
     limit, used = q.get("limit"), q.get("used")
-    if isinstance(limit, int) and isinstance(used, int) and limit > 0 and used >= limit * NEAR:
+    if isinstance(limit, int) and isinstance(used, int) and limit > 0 \
+            and used * 100 >= limit * reserve_pct(q, default_pct):
         return "near"
     return "ok"
 
@@ -208,8 +324,10 @@ def prefer_provider(agent: str, quotas: dict, now: float, providers) -> str:
     session; the caller applies it to a new launch only."""
     entries = quotas.get("providers", {})
 
+    default = quotas.get("reserve_pct", RESERVE_PCT)
+
     def near(p):
-        return p in entries and quota_state(entries[p], now) == "near"
+        return p in entries and quota_state(entries[p], now, default) == "near"
 
     if not near(agent):
         return agent
