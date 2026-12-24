@@ -844,3 +844,165 @@ class Issue86Review(unittest.TestCase):
             ln = line if pat != r"NEEDLE\s" and pat != r"NEEDLE(?=\n)" else "a" * (n + 10) + "NEEDLE\n"
             out, _ = wfspill.inspect_lines([ln], None, pat, 5, False)
             self.assertIn("NEEDLE", out[0], pat)
+
+
+class Prune(SpillBase):
+    STAMP = "20260101T000000Z"
+
+    def mk(self, name, age_days=None, content="x"):
+        self.art.mkdir(parents=True, exist_ok=True)
+        f = self.art / name
+        f.write_text(content)
+        if age_days is not None:
+            t = __import__("time").time() - age_days * 86400
+            os.utime(f, (t, t), follow_symlinks=False)
+        return f
+
+    def aid(self, tag="a1b2c3", base="cmd"):
+        return f"{self.STAMP}-{base}-{tag}"
+
+    def test_dry_run_lists_only_old(self):
+        old = self.mk(self.aid("aaaaaa") + ".log", 7 + 1 / 24)
+        new = self.mk(self.aid("bbbbbb") + ".log", 7 - 1 / 24)
+        code, out = self.run_aw("prune-artifacts", "--older-than", "7")
+        self.assertEqual(code, 1)
+        self.assertIn(old.name, out)
+        self.assertNotIn(new.name, out)
+        self.assertIn("would remove 1 files", out)
+        self.assertTrue(old.exists() and new.exists())
+
+    def test_apply_removes_old_logs_and_spools(self):
+        ol = self.mk(self.aid("aaaaaa") + ".log", 8)
+        osp = self.mk("." + self.aid("cccccc") + ".tmp", 8)
+        nl = self.mk(self.aid("bbbbbb") + ".log", 6)
+        ns = self.mk("." + self.aid("dddddd") + ".tmp", 6)
+        code, out = self.run_aw("prune-artifacts", "--older-than", "7", "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertIn("removed 2 files", out)
+        self.assertFalse(ol.exists() or osp.exists())
+        self.assertTrue(nl.exists() and ns.exists())
+        code, out = self.run_aw("prune-artifacts", "--older-than", "7")
+        self.assertEqual(code, 0)
+        self.assertIn("nothing to remove", out)
+
+    def test_only_aw_names_qualify(self):
+        i = self.aid()
+        names = ["notes.txt", "x.log", i + ".log.bak", f"{self.STAMP}-cmd-a1b2c.log",
+                 f"{self.STAMP}-cmd-A1B2C3.log"]
+        files = [self.mk(n, 30) for n in names]
+        code, out = self.run_aw("prune-artifacts", "--older-than", "7", "--apply")
+        self.assertEqual(code, 0)
+        self.assertIn("left alone: 5", out)
+        self.assertTrue(all(f.exists() for f in files))
+        for n in names:
+            self.assertNotIn(n, out)
+
+    def test_non_regular_entries_left_alone(self):
+        outside = Path(tempfile.mkdtemp(dir=self.tmp)) / (self.aid("eeeeee") + ".log")
+        outside.write_text("secret")
+        self.art.mkdir(parents=True)
+        d = self.art / (self.aid("aaaaaa") + ".log")
+        d.mkdir()
+        fifo = self.art / (self.aid("bbbbbb") + ".log")
+        os.mkfifo(fifo)
+        link = self.art / (self.aid("cccccc") + ".log")
+        link.symlink_to(outside)
+        for x in (d, fifo):
+            os.utime(x, (1, 1))
+        os.utime(outside, (1, 1))
+        os.utime(link, (1, 1), follow_symlinks=False)
+        code, out = self.run_aw("prune-artifacts", "--older-than", "1", "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertIn("left alone: 3", out)
+        self.assertTrue(d.is_dir() and stat.S_ISFIFO(os.lstat(fifo).st_mode))
+        self.assertTrue(link.is_symlink() and outside.read_text() == "secret")
+
+    def test_refuses_unsafe_directory(self):
+        target = Path(tempfile.mkdtemp(dir=self.tmp))
+        f = target / (self.aid() + ".log")
+        f.write_text("x")
+        os.utime(f, (1, 1))
+        self.state.mkdir()
+        self.art.symlink_to(target)
+        self.assertEqual(self.run_aw("prune-artifacts", "--older-than", "1", "--apply")[0], 2)
+        self.assertTrue(f.exists())
+        self.art.unlink()
+        real = self.tmp / "realstate"
+        real.mkdir()
+        self.state.rmdir()
+        self.state.symlink_to(real)
+        self.assertEqual(self.run_aw("prune-artifacts", "--older-than", "1", "--apply")[0], 2)
+        self.state.unlink()
+        self.state.mkdir()
+        self.art.write_text("not a dir")
+        self.assertEqual(self.run_aw("prune-artifacts", "--older-than", "1", "--apply")[0], 2)
+
+    def test_missing_directory(self):
+        code, out = self.run_aw("prune-artifacts", "--older-than", "1", "--apply")
+        self.assertEqual(code, 0)
+        self.assertIn("nothing to remove", out)
+        self.assertFalse(self.art.exists())
+
+    def test_bad_age(self):
+        for bad in ("0", "-3"):
+            self.assertEqual(self.run_aw("prune-artifacts", "--older-than", bad)[0], 2, bad)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                self.run_aw("prune-artifacts", "--older-than", "abc")
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_matcher_accepts_everything_artifact_name_makes(self):
+        for a in ("", "../x", "a b", ".hidden", "café", "n" * 40, "a..b", "-x"):
+            n = wfspill.artifact_name(self.STAMP, a, "a1b2c3")
+            self.assertEqual(wfspill.artifact_file_kind(n + ".log"), "log", a)
+            self.assertEqual(wfspill.artifact_file_kind("." + n + ".tmp"), "spool", a)
+        for bad in ("notes.txt", "x.log", self.aid() + ".log.bak", self.aid("A1B2C3") + ".log",
+                    f"{self.STAMP}-cmd-a1b2c.log", "." + self.aid() + ".log", self.aid() + ".log\n"):
+            self.assertIsNone(wfspill.artifact_file_kind(bad), bad)
+
+    def test_end_to_end_with_real_exec(self):
+        code, out = self.exec("print('x\\n' * 5000)")
+        log = self.logs()[0]
+        t = __import__("time").time() - 3 * 86400
+        os.utime(log, (t, t))
+        code, out = self.run_aw("prune-artifacts", "--older-than", "2", "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertFalse(log.exists())
+        self.assertEqual(self.run_aw("inspect", log.name)[0], 2)
+
+    def test_unlink_errors_reported_not_fatal(self):
+        a = self.mk(self.aid("aaaaaa") + ".log", 5)
+        b = self.mk(self.aid("bbbbbb") + ".log", 5)
+        c = self.mk(self.aid("cccccc") + ".log", 5)
+        real = os.unlink
+
+        def fake(path, *a_, **kw):
+            if path == b.name:
+                raise PermissionError(errno.EPERM, "denied")
+            if path == c.name:
+                real(path, *a_, **kw)
+                raise FileNotFoundError(errno.ENOENT, "gone")
+            return real(path, *a_, **kw)
+
+        with mock.patch("os.unlink", fake):
+            code, out = self.run_aw("prune-artifacts", "--older-than", "1", "--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("could not remove " + b.name, out)
+        self.assertIn("removed 1 files", out)
+        self.assertFalse(a.exists())
+        self.assertTrue(b.exists())
+
+    def test_live_exec_that_loses_its_spool_returns_child_code(self):
+        script = (
+            "import glob, os, sys, time\n"
+            "sys.stdout.write('y' * 40000 + '\\n'); sys.stdout.flush()\n"
+            "end = time.time() + 20\n"
+            "while time.time() < end:\n"
+            f"    g = glob.glob({str(self.art)!r} + '/.*.tmp')\n"
+            "    if g:\n"
+            "        os.unlink(g[0]); break\n"
+            "    time.sleep(0.05)\n"
+            "sys.stdout.write('z' * 40000 + '\\n'); raise SystemExit(3)\n")
+        code, out = self.exec(script)
+        self.assertEqual(code, 3, out)
+        self.assertIn("WARNING: full output was NOT saved", out)

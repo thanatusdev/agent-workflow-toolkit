@@ -202,6 +202,18 @@ def artifact_name(stamp: str, argv0: str, rand: str) -> str:
     return f"{stamp}-{base}-{rand}"
 
 
+_ARTIFACT_ID = r"\d{8}T\d{6}Z-(?![.\-_])(?!.*\.\.)[A-Za-z0-9_.\-]{1,32}-[0-9a-f]{6}"
+_ARTIFACT_FILE = re.compile(r"(?:(?P<log>" + _ARTIFACT_ID + r")\.log|\.(?P<spool>" + _ARTIFACT_ID
+                            + r")\.tmp)\Z")
+
+
+def artifact_file_kind(name: str) -> str | None:
+    """"log" (a finished artifact), "spool" (an unfinished .<id>.tmp) or None: exactly the names
+    artifact_name can produce, nothing else."""
+    m = _ARTIFACT_FILE.match(name)
+    return None if m is None else ("log" if m.group("log") else "spool")
+
+
 def bare_artifact_name(arg: str) -> str | None:
     """arg when it is a plain artifact name (no directories, no dot-leading), else None."""
     return arg if _BARE_NAME.match(arg) and ".." not in arg else None

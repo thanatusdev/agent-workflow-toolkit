@@ -3143,6 +3143,88 @@ def cmd_inspect(args, env: dict, home: Path) -> int:
     return OK if status == "ok" else CHANGES
 
 
+def _prune_listing(adir: Path):
+    """(dfd or None, [(name, kind, mtime, size)], left_alone). Every stat is no-follow and relative
+    to one directory descriptor, so a swap after the checks cannot redirect a later delete."""
+    dfd = None
+    if _DIRFD:
+        dfd = os.open(adir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW)
+    try:
+        names = sorted(os.listdir(dfd if dfd is not None else adir))
+        found, left = [], 0
+        for name in names:
+            kind = wfspill.artifact_file_kind(name)
+            try:
+                st = (os.stat(name, dir_fd=dfd, follow_symlinks=False) if dfd is not None
+                      else os.lstat(adir / name))
+            except OSError:
+                left += kind is None
+                continue
+            if kind is None or not stat.S_ISREG(st.st_mode):
+                left += 1
+            else:
+                found.append((name, kind, st.st_mtime, st.st_size))
+        return dfd, found, left
+    except BaseException:
+        if dfd is not None:
+            os.close(dfd)
+        raise
+
+
+def cmd_prune_artifacts(args, env: dict, home: Path) -> int:
+    """Remove exec artifacts (and crashed spools) older than --older-than days, by mtime. No backup:
+    a copy would keep the unredacted output this command exists to remove."""
+    if args.older_than < 1:
+        raise Refused("--older-than must be a whole number of days, at least 1")
+    adir = _artifacts_dir(home, env)
+    if adir.parent.is_symlink() or adir.is_symlink():
+        raise Refused(f"{adir} or its parent is a symlink")
+    if not adir.exists():
+        print("nothing to remove")
+        return OK
+    if not adir.is_dir():
+        raise Refused(f"{adir} is not a directory")
+    try:
+        dfd, found, left = _prune_listing(adir)
+    except OSError as exc:
+        raise Refused(f"cannot open {adir}: {exc}") from None
+    try:
+        now = time.time()
+        limit = args.older_than * 86400
+        old = [(n, k, int((now - m) // 86400), sz) for n, k, m, sz in found if now - m > limit]
+        total = sum(o[3] for o in old)
+        rc = OK
+        if not args.apply:
+            for n, k, days, sz in old:
+                print(f"would remove {n} ({k}, {days} days, {sz} bytes)")
+            if old:
+                print(f"would remove {len(old)} files, {total} bytes; run with --apply")
+                rc = CHANGES
+            else:
+                print("nothing to remove")
+        else:
+            done = freed = 0
+            for n, k, days, sz in old:
+                try:
+                    if dfd is not None:
+                        os.unlink(n, dir_fd=dfd)
+                    else:
+                        os.unlink(adir / n)
+                    done += 1
+                    freed += sz
+                except FileNotFoundError:
+                    pass  # already gone: not an error, not counted
+                except OSError as exc:
+                    print(f"could not remove {n}: {exc}")
+                    rc = CHANGES
+            print(f"removed {done} files, {freed} bytes" if old else "nothing to remove")
+        print(f"left alone: {left} entries aw did not write")
+        return rc
+    finally:
+        if dfd is not None:
+            os.close(dfd)
+
+
 def cmd_report(args, env: dict, home: Path) -> int:
     """Read-only: launch counts per profile from the ledgers; nothing is estimated."""
     ledgers_dir = _budget_dir(home, env) / "ledgers"
@@ -7666,6 +7748,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--grep", metavar="PATTERN", help="regular expression to match")
     p.add_argument("--max-matches", type=int, default=wfspill.INSPECT_DEFAULT_MATCHES)
     p.add_argument("--ignore-case", action="store_true")
+    p = common(sub.add_parser("prune-artifacts", help="remove exec artifacts older than DAYS "
+                                                      "(only with --apply; no backup)"), targets=False)
+    p.add_argument("--older-than", type=int, required=True, metavar="DAYS",
+                   help="whole days, at least 1; compared with the file's mtime")
+    p.add_argument("--apply", action="store_true", help="remove them (default: dry run)")
     common(sub.add_parser("report", help="launch counts per budget profile from the local "
                                          "ledgers; tokens and cost print as not measured"),
            targets=False)
@@ -7824,7 +7911,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         handler = {"check-global": cmd_check_global, "backups": cmd_backups,
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
+                   "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "prune-artifacts": cmd_prune_artifacts, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
                    "review": cmd_review, "review-gate": cmd_review_gate,
                    "review-record": cmd_review_record, "install-extras": cmd_install_extras,
                    "workflow": cmd_workflow}[args.cmd]
