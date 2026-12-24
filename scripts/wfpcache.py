@@ -81,16 +81,17 @@ def parse(lines: Iterable[bytes]) -> dict:
         want_sid = session is None and b'"sessionId"' in raw
         if not (want_ts or has_usage or boundary or want_sid):
             continue
+        counted = want_ts or has_usage or boundary  # a line read only for sessionId is not
         if len(raw) > MAX_LINE:
-            skipped += 1
+            skipped += counted
             continue
         try:
             rec = json.loads(raw)
         except (ValueError, RecursionError):
-            skipped += 1
+            skipped += counted
             continue
         if not isinstance(rec, dict):
-            skipped += 1
+            skipped += counted
             continue
         if want_ts:
             start = _epoch(rec.get("timestamp"))
@@ -115,21 +116,25 @@ def parse(lines: Iterable[bytes]) -> dict:
             skipped += 1
             continue
         try:
-            out = _count(usage.get("output_tokens"))
+            out = None if usage.get("output_tokens") is None else _count(usage["output_tokens"])
         except ValueError:
-            out = 0
+            out = None  # absent or invalid: not measured, never 0
+        absent = [name for name, k in (("input", "input_tokens"), ("cache_read",
+                  "cache_read_input_tokens"), ("cache_creation", "cache_creation_input_tokens"))
+                  if usage.get(k) is None]
         if inp + read + creation == 0:
             continue
         ident = msg.get("id") or rec.get("requestId")
         if isinstance(ident, str) and ident:
             if ident in seen:  # one line per content block repeats the same usage
                 call = calls[seen[ident]]
-                call["output"] = max(call["output"], out)  # output grows: keep the max, never sum
+                if out is not None:  # output grows: keep the max, never sum
+                    call["output"] = out if call["output"] is None else max(call["output"], out)
                 continue
             seen[ident] = len(calls)
         calls.append({"model": model, "input": inp, "cache_read": read,
                       "cache_creation": creation, "output": out,
-                      "ts": _epoch(rec.get("timestamp")),
+                      "absent": absent, "ts": _epoch(rec.get("timestamp")),
                       "sidechain": rec.get("isSidechain") is True})
     return {"calls": calls, "compactions": compactions, "start": start, "skipped": skipped,
             "session": session}

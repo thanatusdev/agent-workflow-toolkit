@@ -4071,9 +4071,9 @@ def _report_metrics(args, env: dict, home: Path, ledgers: list) -> int:
     until = _report_date("--until", args.until) if args.until else None
     today = dt.datetime.now(dt.timezone.utc).date()
     if since is None and lead == "day":
-        since = (today - dt.timedelta(days=14)).isoformat()
+        since = (today - dt.timedelta(days=13)).isoformat()  # 14 UTC days, today included
     elif since is None and lead == "week":
-        since = (today - dt.timedelta(days=today.weekday() + 49)).isoformat()
+        since = (today - dt.timedelta(days=today.weekday() + 42)).isoformat()  # 8 ISO weeks, this one included
     if since and until and since > until:
         raise Refused("--since is after --until")
     try:
@@ -4148,10 +4148,9 @@ def cmd_metrics(args, env: dict, home: Path) -> int:
             ev["at"] = now
         root = _repo_root(Path(args.repo) if args.repo else None)
         ev["project"] = _repo_tag(root)
-        if root is not None:
-            name = re.sub(r"[^A-Za-z0-9._-]", "_", root.name)[:64]
-            if name:
-                ev["project_name"] = name
+        name = wfmetrics.safe_name(root.name) if root is not None else None
+        if name:
+            ev["project_name"] = name
         for k in ("model", "role", "profile", "validation", "usage_unit", "billable_unit"):
             if flags.get(k) is not None:
                 ev[k] = flags[k]
@@ -4193,18 +4192,17 @@ def _metrics_transcript(args, flags: dict, state: Path, now: float) -> int:
         with open(path, "rb") as fh:
             parsed = wfpcache.parse(fh)
     except OSError as exc:
-        raise Refused(f"cannot read the transcript {_visible(str(path))}: "
-                      f"{_visible(exc.strerror or 'error')}") from None
+        raise Refused(f"cannot read the transcript: {_visible(exc.strerror or 'error')}") \
+            from None
     if not parsed["calls"]:
         raise Refused("the transcript has no usage records to ingest")
     base = {"v": wfmetrics.VERSION, "task": worktree_name(args.task), "provider": "claude",
             "at": now}
     root = _repo_root(Path(args.repo) if args.repo else None)
     base["project"] = _repo_tag(root)
-    if root is not None:
-        name = re.sub(r"[^A-Za-z0-9._-]", "_", root.name)[:64]
-        if name:
-            base["project_name"] = name
+    name = wfmetrics.safe_name(root.name) if root is not None else None
+    if name:
+        base["project_name"] = name
     try:
         key = parsed["session"] or str(path.resolve())
     except OSError:
@@ -4218,12 +4216,18 @@ def _metrics_transcript(args, flags: dict, state: Path, now: float) -> int:
         wfmetrics.check_event(ev, now)
     totals: dict = {}
     for ev in events:
-        t = totals.setdefault(ev["model"], [0, 0])
-        t[0] += ev["raw_tokens"]
+        t = totals.setdefault(ev["model"], [0, 0, 0])
+        if "raw_tokens" in ev:
+            t[0] += ev["raw_tokens"]
+        else:
+            t[2] += 1
         t[1] += ev["requests"]
     print(f"transcript: {len(events)} event(s) from {sum(t[1] for t in totals.values())} call(s)")
     for model in sorted(totals):
-        print(_visible(f"  {model}: {totals[model][0]} raw tokens in {totals[model][1]} calls"))
+        raw, calls, gaps = totals[model]
+        print(_visible(f"  {model}: " + (f"{raw} raw tokens" if not gaps else
+                       f"raw tokens {wfmetrics.NOT_MEASURED} in {gaps} event(s)")
+                       + f" in {calls} calls"))
     if not args.apply:
         print("dry run: nothing written (rerun with --apply)")
         return CHANGES
@@ -9062,7 +9066,9 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         # after a "--" are literal request words (intermixed parsing would drop that marker).
         raw = list(sys.argv[1:] if argv is None else argv)
         if args.cmd not in ("start", "review", "switch") or raw[0] != args.cmd:
-            ap.error("unrecognized arguments: " + " ".join(extra))
+            # names only: a value the user typed after an unknown option may be a secret
+            ap.error("unrecognized arguments: " + " ".join(
+                x.split("=", 1)[0] if x.startswith("-") else "<value>" for x in extra))
         if args.cmd != "start":  # review, switch: the optional agent word came after an option
             args = args.launch_parser.parse_intermixed_args(
                 raw[1:], namespace=argparse.Namespace(cmd=args.cmd))

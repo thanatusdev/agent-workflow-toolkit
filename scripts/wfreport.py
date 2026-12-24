@@ -6,6 +6,7 @@ a saving. No task id, repo path or prompt text is returned, only counts."""
 from __future__ import annotations
 
 import datetime
+import decimal
 import re
 
 import wfmetrics
@@ -75,12 +76,13 @@ SUM_COUNTS = tuple(k for k in wfmetrics.COUNTS if k != "peak_context")
 
 
 def _pat(key: str, value) -> bool:
-    return isinstance(value, str) and bool(wfmetrics.PATTERNS[key].fullmatch(value))
+    """Matches its pattern and does not look like a secret: ledger text is as untrusted as an
+    event, and the store's own filter would have refused it."""
+    return (isinstance(value, str) and bool(wfmetrics.PATTERNS[key].fullmatch(value))
+            and not wfmetrics._secret(value))
 
 
-def _sanitize_name(name) -> str | None:
-    out = re.sub(r"[^A-Za-z0-9._-]", "_", name if isinstance(name, str) else "")[:64]
-    return out or None
+_sanitize_name = wfmetrics.safe_name
 
 
 def ledger_launches(ledgers: list, task_name) -> list:
@@ -194,8 +196,16 @@ def aggregate(events: list, launches: list, by: list, filters: dict, since: str 
     return rows
 
 
+def _num(x):
+    """A float to 10 significant digits, so the text and the JSON show the same value."""
+    return x if isinstance(x, int) else float(format(x, ".10g"))
+
+
 def _fmt(x) -> str:
-    return str(x) if isinstance(x, int) else format(x, ".10g")
+    if isinstance(x, int):
+        return str(x)
+    text = format(x, ".10g")
+    return format(decimal.Decimal(text), "f") if "e" in text else text  # never 4e-07
 
 
 def _cov(d: dict, n: int) -> str:
@@ -253,7 +263,7 @@ def render_metrics(rows: list, by: list, period: dict) -> list:
 def metrics_json(rows: list, by: list, period: dict) -> dict:
     def clean(x):
         if isinstance(x, float):
-            return round(x, 6)
+            return _num(x)
         if isinstance(x, dict):
             return {k: clean(v) for k, v in x.items()}
         if isinstance(x, list):

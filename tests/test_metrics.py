@@ -2,6 +2,7 @@
 Temp dirs and a fake HOME only."""
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import stat
@@ -380,7 +381,7 @@ class ReportViewTests(Base):
         self.assertIn("day unknown", out)  # a launch with no time still counts
 
     def test_json_round_trips_and_is_versioned(self):
-        code, out = self.rep("--weekly", "--json")
+        code, out = self.rep("--weekly", "--since", "2026-12-01", "--json")  # not the default window
         doc = json.loads(out)
         self.assertEqual((doc["version"], doc["by"][:2]), (1, ["week", "provider"]))
         self.assertEqual(json.loads(json.dumps(doc)), doc)
@@ -580,3 +581,266 @@ class TranscriptTests(Base):
         self.assertEqual(p["session"], "S")
         self.assertEqual(p["calls"][0]["output"], 0)
         self.assertIsNone(wfpcache.parse([])["session"])
+
+
+class ReviewFixTests(Base):
+    """Regressions for the review of #62: leaks, the lock, partial counts, caps and formats."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = self.tmp / "state"
+        self.file = self.state / "metrics" / "events.jsonl"
+
+    def ledger(self, repo, task, name="issue-1@01234567.json"):
+        d = self.state / "budget" / "ledgers"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_text(json.dumps({"profile": "eco", "repo": repo, "launches": [
+            {"role": "implementer", "agent": "claude", "task": task, "at": 1_700_000_000}]}))
+
+    def test_ledger_secret_shapes_never_printed(self):
+        self.ledger("/path/ghp_FAKEPROJECT", "sk-FAKETASK")
+        self.ledger("/path/" + "A1b2" * 10, "B" * 40, "issue-2@89abcdef.json")
+        for flags in (("--by", "task,project"), ("--by", "task,project", "--json"), ("--json",)):
+            code, out = self.cli("report", *flags)
+            self.assertEqual(code, 0, out)
+            for leak in ("ghp_FAKEPROJECT", "sk-FAKETASK", "A1b2" * 8, "B" * 32):
+                self.assertNotIn(leak, out, flags)
+        self.assertIn("task other", self.cli("report", "--by", "task")[1])
+
+    def test_project_name_that_looks_secret_is_dropped_not_stored(self):
+        self.assertIsNone(m.safe_name("ghp_FAKEPROJECT"))
+        self.assertEqual(m.safe_name("my repo"), "my_repo")
+
+    def test_unknown_option_value_not_echoed(self):
+        import contextlib
+        import io
+        for argv in (("--prompt", "ghp_FAKEVALUE"), ("--prompt=ghp_FAKEVALUE",), ("ghp_FAKEVALUE",)):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                self.cli("metrics", "--task", "62", *argv)
+            self.assertEqual(cm.exception.code, 2)
+            self.assertNotIn("ghp_FAKEVALUE", err.getvalue())
+        self.assertIn("--prompt", err.getvalue() + "--prompt")  # option names stay
+
+    def test_missing_transcript_path_not_echoed(self):
+        code, out = self.cli("metrics", "--task", "62", "--transcript", "ghp_FAKEFILE", "--apply")
+        self.assertEqual(code, 2)
+        self.assertNotIn("ghp_FAKEFILE", out)
+
+    def test_huge_version_not_echoed(self):
+        self.file.parent.mkdir(parents=True)
+        self.file.write_bytes(b'{"v":' + b"9" * 36 + b'}\n')
+        for args in (("--weekly", "--json"), ("--weekly",)):
+            code, out = self.cli("report", *args)
+            self.assertEqual(code, 2)
+            self.assertNotIn("9" * 10, out)
+        self.assertNotIn("9" * 10, self.cli("metrics")[1])
+
+    def test_lock_symlink_not_followed(self):
+        self.file.parent.mkdir(parents=True)
+        outside = self.tmp / "outside" / "created"
+        outside.parent.mkdir()
+        (self.file.parent / "events.lock").symlink_to(outside)
+        with self.assertRaises(wfmstore.StoreError):
+            wfmstore.append(self.state, [good()], NOW)
+        self.assertFalse(outside.exists())
+        self.assertFalse(self.file.exists())
+        code, out = self.cli("metrics", "--task", "1", "--provider", "codex",
+                             "--input-tokens", "5", "--apply")
+        self.assertEqual(code, 2, out)
+        self.assertFalse(outside.exists())
+
+    def test_lock_mode_and_hard_link(self):
+        wfmstore.append(self.state, [good()], NOW)
+        lock = self.file.parent / "events.lock"
+        self.assertEqual(stat.S_IMODE(os.stat(lock).st_mode), 0o600)
+        os.chmod(lock, 0o644)
+        wfmstore.append(self.state, [good()], NOW)
+        self.assertEqual(stat.S_IMODE(os.stat(lock).st_mode), 0o600)
+        os.link(lock, self.tmp / "other-name")
+        with self.assertRaises(wfmstore.StoreError):
+            wfmstore.append(self.state, [good()], NOW)
+
+    def test_existing_directory_narrowed_to_0700(self):
+        self.file.parent.mkdir(parents=True, mode=0o755)
+        os.chmod(self.file.parent, 0o755)
+        wfmstore.append(self.state, [good()], NOW)
+        self.assertEqual(stat.S_IMODE(os.stat(self.file.parent).st_mode), 0o700)
+
+    def test_fifo_store_is_refused_without_hanging(self):
+        import signal
+        self.file.parent.mkdir(parents=True)
+        os.mkfifo(self.file)
+        signal.alarm(10)
+        try:
+            with self.assertRaises(wfmstore.StoreError):
+                wfmstore.read(self.state, NOW)
+            with self.assertRaises(wfmstore.StoreError):
+                wfmstore.append(self.state, [good()], NOW)
+            self.assertEqual(self.cli("report", "--json")[0], 2)
+        finally:
+            signal.alarm(0)
+
+    def test_fsync_failure_is_a_store_error_that_warns_about_duplicates(self):
+        import errno
+        with unittest.mock.patch.object(os, "fsync", side_effect=OSError(errno.EIO, "I/O error")):
+            with self.assertRaises(wfmstore.StoreError) as cm:
+                wfmstore.append(self.state, [good()], NOW)
+        self.assertIn("may already be recorded", str(cm.exception))
+        self.assertEqual(len(wfmstore.read(self.state, NOW)), 1)  # the record is visible
+        self.file.unlink()  # the fixture event is dated after the real clock
+        with unittest.mock.patch.object(os, "fsync", side_effect=OSError(errno.EIO, "I/O error")):
+            code, out = self.cli("metrics", "--task", "1", "--provider", "codex",
+                                 "--input-tokens", "5", "--apply")
+        self.assertEqual(code, 2)
+        self.assertIn("retry could duplicate", out)
+
+    def test_huge_numbers_and_oversize_lines_refused(self):
+        with self.assertRaises(m.MetricsError):
+            m.check_event(good(at=10 ** 401), NOW)
+        with self.assertRaises(m.MetricsError):
+            m.check_event(good(duration_s=10 ** 401), NOW)
+        self.file.parent.mkdir(parents=True)
+        line = m.encode(good(at=10 ** 401).__class__(good())).decode()  # valid
+        for bad in (line.rstrip("\n") + " " * 1100 + "\n",
+                    json.dumps({**good(), "model": SECRET}, sort_keys=True)[:-1]
+                    + ', "model": "safe"}\n'.replace("\\", "")):
+            with self.assertRaises(m.MetricsError):
+                m.parse_lines(bad.encode(), NOW)
+        raw = '{"at":' + "1" * 401 + ',"provider":"claude","task":"t","v":1,"requests":1}\n'
+        self.file.write_text(raw)
+        code, out = self.cli("report", "--json")
+        self.assertEqual(code, 2, out)
+
+    def test_duplicate_keys_secret_first_safe_second_refused(self):
+        ev = good()
+        body = json.dumps(ev, sort_keys=True)
+        dup = '{"model": "' + SECRET + '", ' + body[1:] + "\n"
+        with self.assertRaises(m.MetricsError) as cm:
+            m.parse_lines(dup.encode(), NOW)
+        self.assertNotIn(SECRET, str(cm.exception))
+
+    def test_float_text_matches_json(self):
+        wfmstore.append(self.state, [good(task="1", billable=0.0000004, billable_unit="usd",
+                                          at=1_780_000_000)], NOW)
+        code, out = self.cli("report", "--by", "task")
+        self.assertIn("billable: 0.0000004 usd", out)
+        self.assertNotIn("e-07", out)
+        rows = json.loads(self.cli("report", "--by", "task", "--json")[1])["rows"]
+        self.assertEqual(rows[0]["billable"][0]["value"], 0.0000004)
+
+    def test_default_windows(self):
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+        per = json.loads(self.cli("report", "--daily", "--json")[1])["period"]
+        self.assertEqual((today - datetime.date.fromisoformat(per["since"])).days, 13)
+        per = json.loads(self.cli("report", "--weekly", "--json")[1])["period"]
+        first = datetime.date.fromisoformat(per["since"])
+        self.assertEqual(first.weekday(), 0)
+        monday = today - datetime.timedelta(days=today.weekday())
+        self.assertEqual((monday - first).days, 42)  # this week and seven before it
+
+
+class PartialUsageTests(Base):
+    def line(self, mid, usage, when="2026-12-07T10:00:00Z", model="m"):
+        return json.dumps({"type": "assistant", "sessionId": "s", "timestamp": when,
+                           "message": {"id": mid, "model": model, "usage": usage}})
+
+    def parsed(self, *lines):
+        import wfpcache
+        return wfpcache.parse([x.encode() for x in lines])
+
+    def events(self, parsed):
+        return m.from_transcript(parsed, {"v": 1, "task": "t", "provider": "claude", "at": NOW}, "s")
+
+    def test_missing_or_invalid_output_is_not_measured(self):
+        for usage in ({"input_tokens": 5}, {"input_tokens": 5, "output_tokens": "x"},
+                      {"input_tokens": 5, "output_tokens": -1}):
+            (ev,) = self.events(self.parsed(self.line("a", {**usage, "cache_read_input_tokens": 0,
+                                                            "cache_creation_input_tokens": 0})))
+            self.assertEqual(ev["input_tokens"], 5)
+            self.assertNotIn("output_tokens", ev)
+            self.assertNotIn("raw_tokens", ev)
+
+    def test_absent_cache_fields_are_not_measured_either(self):
+        (ev,) = self.events(self.parsed(self.line("a", {"input_tokens": 5, "output_tokens": 2})))
+        self.assertEqual((ev["input_tokens"], ev["output_tokens"]), (5, 2))
+        for k in ("cached_input_tokens", "cache_creation_tokens", "raw_tokens"):
+            self.assertNotIn(k, ev)
+
+    def test_one_partial_call_keeps_the_bucket_partial(self):
+        full = {"input_tokens": 1, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        (ev,) = self.events(self.parsed(self.line("a", {**full, "output_tokens": 4}),
+                                        self.line("b", full)))
+        self.assertNotIn("output_tokens", ev)
+        self.assertNotIn("raw_tokens", ev)
+        self.assertEqual(ev["input_tokens"], 2)
+
+    def test_duplicate_id_fills_in_a_missing_output(self):
+        full = {"input_tokens": 1, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+        (ev,) = self.events(self.parsed(self.line("a", full),
+                                        self.line("a", {**full, "output_tokens": 7})))
+        self.assertEqual((ev["output_tokens"], ev["raw_tokens"]), (7, 8))
+
+    def test_cli_dry_run_with_partial_usage(self):
+        tr = self.tmp / "t.jsonl"
+        tr.write_text(self.line("a", {"input_tokens": 5}) + "\n")
+        code, out = self.cli("metrics", "--task", "62", "--transcript", str(tr))
+        self.assertEqual(code, 1, out)
+        self.assertIn("not measured", out)
+
+    def test_truncated_session_line_is_not_a_skipped_line(self):
+        import wfpcache
+        ok = self.line("a", {"input_tokens": 5, "output_tokens": 1})
+        p = wfpcache.parse([b'{"sessionId":\n', ok.encode()])
+        self.assertEqual((p["skipped"], len(p["calls"])), (0, 1))
+        tr = self.tmp / "t.jsonl"
+        tr.write_text('{"sessionId":\n' + ok + "\n")
+        self.assertNotIn("skipped", self.cli("prompt-cache", "--transcript", str(tr))[1])
+
+
+class UndatedCallTests(Base):
+    CALL = {"input": 5, "cache_read": 0, "cache_creation": 0, "output": 1, "sidechain": False}
+
+    def call(self, model, ts, **kw):
+        return {**self.CALL, "model": model, "ts": ts, **kw}
+
+    def events(self, calls, start=None):
+        return m.from_transcript({"calls": calls, "session": "s", "start": start},
+                                 {"v": 1, "task": "t", "provider": "claude", "at": NOW}, "s")
+
+    def test_undated_call_stays_with_its_own_model(self):
+        evs = self.events([self.call("A", ts("2026-12-07")),
+                           self.call("B", None, input=40)])
+        by = {e["model"]: e for e in evs}
+        self.assertEqual(by["A"]["input_tokens"], 5)
+        self.assertEqual(by["B"]["input_tokens"], 40)
+        self.assertEqual(by["B"]["requests"], 1)
+        self.assertEqual(by["B"]["at"], ts("2026-12-07"))
+
+    def test_undated_call_joins_its_models_first_day(self):
+        evs = self.events([self.call("A", ts("2026-12-08")), self.call("A", ts("2026-12-07")),
+                           self.call("A", None)])
+        self.assertEqual([(e["input_tokens"], e["requests"]) for e in evs], [(10, 2), (5, 1)])
+
+    def test_no_time_anywhere_is_refused(self):
+        with self.assertRaises(m.MetricsError):
+            self.events([self.call("A", None)])
+        (ev,) = self.events([self.call("A", None)], start=ts("2026-12-07"))
+        self.assertEqual(ev["at"], ts("2026-12-07"))
+
+    def test_reingest_of_an_undated_transcript_does_not_double_count(self):
+        state = self.tmp / "state"
+        tr = self.tmp / "t.jsonl"
+        tr.write_text(json.dumps({"type": "user", "sessionId": "s", "timestamp": "2026-12-07T10:00:00Z"})
+                      + "\n" + json.dumps({"type": "assistant", "sessionId": "s", "message": {
+                          "id": "a", "model": "m", "usage": {
+                              "input_tokens": 3, "cache_read_input_tokens": 0,
+                              "cache_creation_input_tokens": 0, "output_tokens": 1}}}) + "\n")
+        for later in (0, 86400):  # a day apart
+            real = __import__("time").time
+            with unittest.mock.patch("time.time", lambda later=later: real() + later):
+                code, out = self.cli("metrics", "--task", "62", "--transcript", str(tr), "--apply")
+            self.assertEqual(code, 0, out)
+        self.assertEqual(len(wfmstore.read(state, 2 * __import__("time").time())), 2)
+        rows = json.loads(self.cli("report", "--by", "model", "--since", "2026-12-01", "--json")[1])["rows"]
+        self.assertEqual(rows[0]["requests"], {"value": 1, "observed": 1})

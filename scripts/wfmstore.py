@@ -29,6 +29,9 @@ def _refuse(why: str, path: Path):
     raise StoreError(f"{why}; fix or move {path} aside")
 
 
+_NOCTTY = getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)  # a FIFO must not block
+
+
 def _check_dir(d: Path, path: Path, create: bool) -> bool:
     try:
         st = os.lstat(d)
@@ -44,6 +47,15 @@ def _check_dir(d: Path, path: Path, create: bool) -> bool:
         _refuse(f"cannot read the metrics directory ({exc.strerror})", path)
     if not stat.S_ISDIR(st.st_mode):
         _refuse("the metrics directory is a symlink or not a directory", path)
+    if create and stat.S_IMODE(st.st_mode) != 0o700:
+        try:  # an older or hand-made directory is narrowed, through a descriptor (no symlink)
+            dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _NOCTTY)
+            try:
+                os.fchmod(dfd, 0o700)
+            finally:
+                os.close(dfd)
+        except OSError as exc:
+            _refuse(f"cannot set the metrics directory to 0700 ({exc.strerror})", path)
     return True
 
 
@@ -61,7 +73,10 @@ def _slurp(fd: int, path: Path, size: int) -> bytes:
         _refuse("the store is over 32 MiB", path)
     chunks, got = [], 0
     while True:
-        b = os.read(fd, 1 << 20)
+        try:
+            b = os.read(fd, 1 << 20)
+        except OSError as exc:
+            _refuse(f"cannot read the store ({exc.strerror})", path)
         if not b:
             break
         chunks.append(b)
@@ -83,7 +98,7 @@ def read(state: Path, now: float) -> list:
     if not _check_dir(path.parent, path, create=False):
         return []
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | _NOCTTY)  # fstat comes before any read
     except FileNotFoundError:
         return []
     except OSError as exc:
@@ -102,19 +117,24 @@ def _exclusive(lock_path: Path):
     except ImportError:
         fcntl = None
     if fcntl:
-        try:
-            fh = open(lock_path, "a")
+        try:  # never through a symlink, and 0600: the lock is a file the store opens too
+            fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | _NOCTTY, 0o600)
         except OSError as exc:
-            raise StoreError(f"cannot open the metrics lock ({exc.strerror})")
-        with fh:
+            raise StoreError(f"cannot open the metrics lock ({exc.strerror}); fix or move "
+                             f"{lock_path} aside")
+        try:
             try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
+                _check_fd(fd, lock_path)
+                os.fchmod(fd, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
                 raise StoreError(f"the metrics store is locked by another aw ({lock_path})")
-            try:
-                yield
-            finally:
-                fcntl.flock(fh, fcntl.LOCK_UN)
+            except OSError as exc:
+                raise StoreError(f"cannot use the metrics lock ({exc.strerror}); fix or move "
+                                 f"{lock_path} aside")
+            yield
+        finally:
+            os.close(fd)  # closing releases the flock
         return
     try:
         os.close(os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -142,7 +162,7 @@ def append(state: Path, events: list, now: float) -> Path:
     with _exclusive(path.parent / "events.lock"):
         try:
             fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
-                         | getattr(os, "O_CLOEXEC", 0), 0o600)
+                         | _NOCTTY, 0o600)
         except OSError as exc:
             _refuse(f"cannot open the store ({exc.strerror})", path)
         try:
@@ -153,9 +173,21 @@ def append(state: Path, events: list, now: float) -> Path:
                 _refuse("the store would pass 32 MiB", path)
             os.fchmod(fd, 0o600)
             view = memoryview(new)
-            while view:
-                view = view[os.write(fd, view):]
-            os.fsync(fd)
+            try:
+                while view:
+                    view = view[os.write(fd, view):]
+            except OSError as exc:
+                _refuse(f"the write failed ({exc.strerror}) and a partial line may remain, "
+                        "which later runs refuse", path)
+            try:
+                os.fsync(fd)
+            except OSError as exc:
+                # The lines are already in the file and visible: a retry could duplicate them.
+                raise StoreError(f"the event was written to {path} but flushing it failed "
+                                 f"({exc.strerror}); it may already be recorded, so check "
+                                 "`aw metrics` before retrying (a retry could duplicate it)")
+        except OSError as exc:  # fstat, lseek or fchmod
+            _refuse(f"cannot use the store ({exc.strerror})", path)
         finally:
             os.close(fd)
     return path

@@ -54,7 +54,18 @@ class MetricsError(ValueError):
 
 
 def _num(x) -> bool:
-    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+    if isinstance(x, bool):
+        return False
+    if isinstance(x, int):  # math.isfinite raises OverflowError on a huge int
+        return True
+    return isinstance(x, float) and math.isfinite(x)
+
+
+def safe_name(name) -> str | None:
+    """A display name for the project: characters outside the pattern become `_`, cut to 64.
+    None when nothing is left or the result looks like a secret (it is then not stored)."""
+    out = re.sub(r"[^A-Za-z0-9._-]", "_", name if isinstance(name, str) else "")[:64]
+    return None if not out or _secret(out) else out
 
 
 def _secret(s: str) -> bool:
@@ -127,60 +138,88 @@ def parse_lines(data: bytes, now: float) -> list:
         raise MetricsError(f"line {text.count(chr(10)) + 1}: torn write (no final newline)")
     out = []
     for n, line in enumerate(text[:-1].split("\n"), 1):
+        if len(line.encode("utf-8")) + 1 > MAX_LINE:
+            raise MetricsError(f"line {n}: too long")
         try:
             ev = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             raise MetricsError(f"line {n}: not valid JSON")
         if not isinstance(ev, dict):
             raise MetricsError(f"line {n}: not an object")
         v = ev.get("v")
         if type(v) is int and v > VERSION:
-            raise MetricsError(f"line {n}: written by a newer aw (v{v})")
+            raise MetricsError(f"line {n}: written by a newer aw")
         try:
-            out.append(check_event(ev, now))
+            check_event(ev, now)
         except MetricsError as exc:
             raise MetricsError(f"line {n}: {exc}") from None
+        # Only the exact bytes `encode` writes are accepted: this also refuses padding and
+        # duplicate keys, where json.loads would keep only the last value and hide the first.
+        if encode(ev) != (line + "\n").encode("utf-8"):
+            raise MetricsError(f"line {n}: not in the form aw writes")
+        out.append(ev)
     return out
+
+
+def _sum(group: list, key: str, absent_name: str):
+    """The sum of one count over a bucket, or None when any call did not report it (a partial
+    sum would pass for a measurement)."""
+    vals = []
+    for c in group:
+        if absent_name in (c.get("absent") or ()) or c.get(key) is None:
+            return None
+        vals.append(c[key])
+    return sum(vals)
 
 
 def from_transcript(parsed: dict, base: dict, session_key: str) -> list:
     """One event per (model, UTC day) of a parsed Claude transcript (`wfpcache.parse`), main
     thread and subagents together. `base` holds the fields every event shares (v, task, provider,
     project...); `session_key` is the session id or the resolved path, hashed into `source` and
-    never stored. Calls without a time go into the first bucket. Nothing here reads message text."""
+    never stored. A call without a time joins the earliest dated bucket of its own model, else a
+    bucket of its model on the day of the transcript's first time. A count some call did not
+    report stays out of the event (not measured), and `raw_tokens` needs all four. Raises
+    MetricsError when no time exists at all. Nothing here reads message text."""
     source = "claude:" + hashlib.sha256(session_key.encode("utf-8", "replace")).hexdigest()[:16]
     calls = parsed.get("calls") or []
-    first_ts = next((c["ts"] for c in calls if c.get("ts") is not None), None)
+    first_ts = next((c["ts"] for c in calls if c.get("ts") is not None), parsed.get("start"))
+    if first_ts is None:
+        raise MetricsError("the transcript has no timestamps, so its calls cannot be placed in "
+                           "a day")
+
+    def day_of(ts):
+        return dt.datetime.fromtimestamp(ts, dt.timezone.utc).date().isoformat()
+
     buckets: dict = {}
+    undated = []
     for c in calls:
-        ts = c.get("ts")
-        day = (dt.datetime.fromtimestamp(ts, dt.timezone.utc).date().isoformat()
-               if ts is not None else None)
-        buckets.setdefault((c["model"], day), []).append(c)
-    if None in {d for _, d in buckets}:  # calls without ts join the first bucket
-        keys = sorted(buckets, key=lambda k: (k[1] is None, k[1] or "", k[0]))
-        dated = [k for k in keys if k[1] is not None]
-        for k in [k for k in keys if k[1] is None]:
-            target = next((d for d in dated if d[0] == k[0]), dated[0] if dated else None)
-            if target is not None:
-                buckets[target] = buckets[target] + buckets.pop(k)
+        if c.get("ts") is None:
+            undated.append(c)
+        else:
+            buckets.setdefault((c["model"], day_of(c["ts"])), []).append(c)
+    for c in undated:
+        mine = sorted(k for k in buckets if k[0] == c["model"])
+        buckets.setdefault(mine[0] if mine else (c["model"], day_of(first_ts)), []).append(c)
     out = []
-    for (model, day), group in sorted(buckets.items(), key=lambda kv: (kv[0][1] or "", kv[0][0])):
+    for (model, day), group in sorted(buckets.items(), key=lambda kv: (kv[0][1], kv[0][0])):
         timed = [c["ts"] for c in group if c.get("ts") is not None]
         ev = dict(base)
-        ev.update({
-            "model": model, "source": source,
-            "input_tokens": sum(c["input"] for c in group),
-            "cached_input_tokens": sum(c["cache_read"] for c in group),
-            "cache_creation_tokens": sum(c["cache_creation"] for c in group),
-            "output_tokens": sum(c.get("output", 0) for c in group),
-            "requests": len(group),
-            "at": timed[0] if timed else (first_ts if first_ts is not None else base.get("at")),
-        })
-        ev["raw_tokens"] = (ev["input_tokens"] + ev["cached_input_tokens"]
-                            + ev["cache_creation_tokens"] + ev["output_tokens"])
+        ev.update({"model": model, "source": source, "requests": len(group),
+                   "at": min(timed) if timed else first_ts})
+        for key, field, absent in (("input_tokens", "input", "input"),
+                                   ("cached_input_tokens", "cache_read", "cache_read"),
+                                   ("cache_creation_tokens", "cache_creation", "cache_creation"),
+                                   ("output_tokens", "output", "output")):
+            total = _sum(group, field, absent)
+            if total is not None:
+                ev[key] = total
+        parts = [ev.get(k) for k in ("input_tokens", "cached_input_tokens",
+                                     "cache_creation_tokens", "output_tokens")]
+        if None not in parts:
+            ev["raw_tokens"] = sum(parts)
         main = [c["input"] + c["cache_read"] + c["cache_creation"]
-                for c in group if not c.get("sidechain")]
+                for c in group if not c.get("sidechain")
+                and not (set(c.get("absent") or ()) & {"input", "cache_read", "cache_creation"})]
         if main:
             ev["peak_context"] = max(main)
         if len(timed) > 1:
