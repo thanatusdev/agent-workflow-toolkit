@@ -8383,11 +8383,14 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 print(f"{tid}: its definition or inputs changed after it was launched; "
                       "it will run again on the next resume")
                 stale.add(tid)
-            elif ok and j.get("inputs") and j["inputs"] != now_inputs:
-                # the agent worked from an older definition: its work stands as that, but this
-                # task, as it is defined now, has not run
-                print(f"{tid}: its definition or inputs changed after it was launched; "
-                      "it will run again")
+            elif ok and (j.get("inputs") and j["inputs"] != now_inputs
+                         or any(sched.status[d] != "done" for d in sched.deps[tid])):
+                # the agent worked from an older definition, or on a dependency that runs again
+                # (a skip decided the other way): its work stands as that, but this task, as it
+                # is defined now, has not run
+                print(f"{tid}: " + ("its definition or inputs changed after it was launched"
+                                   if j.get("inputs") and j["inputs"] != now_inputs
+                                   else "a task it depends on runs again") + "; it will run again")
                 sched.defer(tid)  # running -> pending through the scheduler's own bookkeeping
                 sched.attempts[tid] = 0
                 state["tasks"][tid].pop("launch", None)
