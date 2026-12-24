@@ -6195,6 +6195,14 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
         wanted[f"env.{WORKFLOW_ENV}"] = str(Path(__file__).resolve())
         if args.model and args.model != "none":
             wanted["model"] = args.model
+        ttl = getattr(args, "prompt_cache_ttl", None)
+        if ttl is None and isinstance(owned.get("promptCacheTtl"), str):
+            wanted["promptCacheTtl"] = owned["promptCacheTtl"]  # a rerun keeps what it set
+        elif ttl not in (None, "none"):
+            try:
+                wanted[wfpcache.check_retention("claude", ttl)] = ttl
+            except ValueError as exc:
+                raise Refused(str(exc)) from None
     for key in sorted(set(wanted) | set(owned)):
         cur, want, mine = _get(new, key), wanted.get(key), owned.get(key)
         if cur is not None and mine is None and cur != want:
@@ -7936,6 +7944,10 @@ def build_parser() -> argparse.ArgumentParser:
                 p.add_argument("--adopt", action="store_true",
                                help="claim identical guard callbacks already in settings.json "
                                     "(profiles from the first installer, which recorded nothing)")
+            if name == "install-claude-settings":
+                p.add_argument("--prompt-cache-ttl", choices=["5m", "1h", "none"],
+                               help="opt in to Claude Code's promptCacheTtl (default: leave it "
+                                    "alone; a rerun keeps the value set before; none removes it)")
             p.add_argument("--compact-window", type=int, default=200_000,
                            help=f"{COMPACT_ENV} in tokens (default: 200000; 0 leaves it alone)")
     p = common(sub.add_parser("install-extras", help="add third-party skills the workflow "

@@ -271,6 +271,50 @@ class CommandTests(tw.Base):
         self.assertIn("ttl: promptCacheTtl 1h; env set: FORCE_PROMPT_CACHING_5M", out)
         self.assertNotIn("SECRET-VALUE", out)
 
+class TtlFlagTests(tw.Base):
+    def setUp(self):
+        super().setUp()
+        self.settings = self.home / ".claude" / "settings.json"
+        self.settings.write_text(json.dumps({"theme": "dark"}) + "\n")
+
+    def ttl(self):
+        return json.loads(self.settings.read_text()).get("promptCacheTtl")
+
+    def install(self, *flags):
+        code, out = self.cli("install-claude-settings", "--apply", *flags)
+        self.assertEqual(code, wf.OK, out)
+        return out
+
+    def test_default_writes_nothing(self):
+        self.install()
+        self.assertIsNone(self.ttl())
+
+    def test_set_keep_remove_uninstall(self):
+        self.install("--prompt-cache-ttl", "1h")
+        self.assertEqual(self.ttl(), "1h")
+        self.install()  # a rerun without the flag keeps it
+        self.assertEqual(self.ttl(), "1h")
+        self.install("--prompt-cache-ttl", "5m")
+        self.assertEqual(self.ttl(), "5m")
+        self.install("--prompt-cache-ttl", "none")
+        self.assertIsNone(self.ttl())
+        self.install("--prompt-cache-ttl", "1h")
+        self.cli("uninstall-claude-settings", "--apply")
+        self.assertIsNone(self.ttl())
+        self.assertEqual(json.loads(self.settings.read_text()), {"theme": "dark"})
+
+    def test_a_value_the_user_set_is_kept(self):
+        self.settings.write_text(json.dumps({"promptCacheTtl": "5m"}))
+        out = self.install("--prompt-cache-ttl", "1h")
+        self.assertEqual(self.ttl(), "5m")
+        self.assertIn("promptCacheTtl: kept your value '5m'", out)
+        self.cli("uninstall-claude-settings", "--apply")
+        self.assertEqual(self.ttl(), "5m")
+
+    def test_bad_value_is_refused(self):
+        with self.assertRaises(SystemExit):
+            self.cli("install-claude-settings", "--prompt-cache-ttl", "2h")
+
 
 if __name__ == "__main__":
     unittest.main()
