@@ -265,8 +265,10 @@ def _shape(spec) -> str:
     return spec
 
 
-def brief(contract: dict, body: str) -> str:
-    """A short block appended after the existing prompt, so the cacheable prefix is unchanged."""
+def brief(contract: dict, body: str, schema: bool = True) -> str:
+    """A short block appended after the existing prompt, so the cacheable prefix is unchanged.
+    `schema` false drops the role's output shape and done-when lines: the caller states the one
+    shape it accepts."""
     scope, bud = contract["scope"], contract["budget"]
     if contract["permissions"] == "read-only":
         perm = "read-only: change no repository file; write only your report"
@@ -280,8 +282,9 @@ def brief(contract: dict, body: str) -> str:
         f"Scope: read {scope['read']}, write {scope['write']}.",
         f"Budget (advisory): {bud['context_tokens']} context tokens, "
         f"{bud['launches']} launches.",
-        f"Done when: {done}.",
-        f"Output: end your report with one fenced json block shaped {shape}.",
+        *([f"Done when: {done}.",
+           f"Output: end your report with one fenced json block shaped {shape}."]
+          if schema else []),
         "",
         body,
     ])
