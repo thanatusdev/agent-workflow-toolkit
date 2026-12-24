@@ -3133,21 +3133,62 @@ def _budget_gate(args, env: dict, home: Path, scope: str, role: str, agent: str,
     return reserve
 
 
+def _fallback_gate(home: Path, env: dict, task: str, common,
+                   continuation: bool = False) -> tuple[bool, str]:
+    """May a task already routed to one provider move to another? Only a fresh task, or one whose
+    last writer released the lease with a handoff. Reads the owner record without its lock (the
+    launch fence re-checks under the lock). A record of another task is refused."""
+    if continuation:
+        return False, (f"task {task} is a continuation with no handoff (a retry or resumed "
+                       "attempt)")
+    if common is None:
+        return True, ""
+    doc = _read_task_owner(_owner_file(home, env, _owner_scope(task, common)), task, common)
+    cur = doc["current"] if doc else None
+    if cur is None:
+        return True, ""
+    if cur["status"] == "active":
+        return False, f"task {task} has an active writer"
+    if cur.get("handoff") is None or cur.get("forced"):
+        return False, f"task {task} has no verified handoff"
+    return True, ""
+
+
 def _prefer_agent(ctx: dict, agent: str, pinned: bool = False, selector: str | None = None,
-                  quiet: bool = False) -> str:
-    """A routed task's agent, or another authorized provider when its advisory quota is near.
-    Only for a launch not yet made. A task that pins a model or effort stays where it is: the
-    other provider could not take that model, so it is not compatible."""
+                  quiet: bool = False, gate=None) -> str:
+    """A routed task's agent, or another authorized provider when its advisory quota is near, its
+    quota is exhausted or it is not installed. Only for a launch not yet made. A task that pins a
+    model or effort stays where it is: the other provider could not take that model. `gate()`
+    returns (ok, reason); a task with an active writer or no verified handoff stays too."""
     installed = _orca_installed(ctx["env"], selector)  # None: unreadable, nothing is excluded
+    now = time.time()
     candidates = [p for p in wfgraph.providers.PROVIDERS if installed is None or p in installed]
-    alt = wfbudget.prefer_provider(agent, ctx["usage"], time.time(), candidates)
-    if alt != agent and pinned:
+    entries = ctx["usage"].get("providers", {})
+    unavailable = {p for p in wfgraph.providers.PROVIDERS
+                   if (installed is not None and p not in installed)
+                   or (p in entries and wfbudget.quota_exhausted(entries[p], now))}
+    alt = wfbudget.prefer_provider(agent, ctx["usage"], now, candidates, unavailable)
+    if alt == agent:
+        return agent
+    why = "is not installed" if agent in unavailable and (
+        installed is not None and agent not in installed) else (
+        "is exhausted" if agent in unavailable else "is near")
+    if pinned:
         if not quiet:
-            _PENDING_NOTES.append(f"note: advisory quota for {agent} is near, but the task pins "
+            _PENDING_NOTES.append(f"note: quota for {agent} {why}, but the task pins "
                                   "a model or effort another provider cannot take; it stays")
         return agent
-    if alt != agent and not quiet:
-        _PENDING_NOTES.append(f"note: advisory quota for {agent} is near; this task prefers {alt}")
+    if gate is not None:
+        ok, reason = gate()
+        if not ok:
+            if not quiet:
+                _PENDING_NOTES.append(
+                    f"note: quota for {agent} {why}, but {reason}; it stays on {agent}. A "
+                    "fallback needs a released lease with a handoff: aw release <task> "
+                    "--handoff <ref> --apply")
+            return agent
+    if not quiet:
+        _PENDING_NOTES.append(f"note: advisory quota for {agent} {why}; this task prefers {alt}")
     return alt
 
 
@@ -4006,8 +4047,9 @@ def cmd_start(args, env: dict, home: Path) -> int:
     if args.kind is not None:
         r = resolve_route(args.kind, args.agent, args.model, args.effort)
         if args.agent is None:  # routed, not chosen: a near advisory quota prefers another provider
+            gate = lambda: _fallback_gate(home, env, args.task_id, ck_here.common)
             alt = _prefer_agent(_budget_ctx(args, env, home, repo), r["agent"],
-                                pinned=bool(args.model or args.effort))
+                                pinned=bool(args.model or args.effort), gate=gate)
             if alt != r["agent"]:
                 r = resolve_route(args.kind, alt, args.model, args.effort)
         args.agent, args.model = r["agent"], r["model"]
@@ -4020,8 +4062,9 @@ def cmd_start(args, env: dict, home: Path) -> int:
         layers, _ = _routing_layers(top, home, env)
         r = _role_route(args.role, args.preset, layers, args.agent, args.model, args.effort)
         if args.agent is None:
+            gate = lambda: _fallback_gate(home, env, args.task_id, ck_here.common)
             alt = _prefer_agent(_budget_ctx(args, env, home, repo), r["agent"],
-                                pinned=bool(args.model or args.effort))
+                                pinned=bool(args.model or args.effort), gate=gate)
             if alt != r["agent"]:
                 r = _role_route(args.role, args.preset, layers, alt, args.model, args.effort)
         args.agent, args.model = r["agent"], r["model"]
@@ -6815,7 +6858,7 @@ def _task_prompt(t: dict, by_id: dict | None = None, worktree: str | None = None
 
 def _task_launch(t: dict, worktree: str | None, ctx: dict | None = None,
                  quiet: bool = False, by_id: dict | None = None,
-                 where: dict | None = None) -> dict:
+                 where: dict | None = None, continuation: bool = False) -> dict:
     """What to launch for one task: the route for its role, with the task's own choices over it.
     Effort reaches orca only where the route says it does; otherwise it is dropped and noted."""
     kind = ROLE_KINDS.get(t.get("role"), "feature")
@@ -6823,7 +6866,8 @@ def _task_launch(t: dict, worktree: str | None, ctx: dict | None = None,
     selector = worktree or f"name:{worktree_name(t['id'])}"
     if ctx and not t.get("provider"):  # routed, not chosen: a near quota prefers another provider
         alt = _prefer_agent(ctx, r["agent"], pinned=bool(t.get("model") or t.get("effort")),
-                            selector=selector, quiet=quiet)  # only one installed on that host
+                            selector=selector, quiet=quiet,
+                            gate=lambda: _fallback_gate(None, None, t["id"], None, continuation))  # only one installed on that host
         if alt != r["agent"]:
             r = resolve_route(kind, alt, t.get("model"), t.get("effort"))
     r["model"], _, notes = wfgraph.providers.launch_options(r["agent"], r["model"], None)
@@ -7430,12 +7474,15 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     # a resumed run's producers stay where they ran, whatever --worktree says now
     producers = {i: (e.get("launch") or {}).get("selector")
              for i, e in ((resumed or {}).get("tasks") or {}).items()}
-    launches = {t["id"]: _task_launch(t, args.worktree, ctx, by_id=by_id, where=producers)
+    launches = {t["id"]: _task_launch(t, args.worktree, ctx, by_id=by_id, where=producers,
+                                       continuation=bool(((resumed or {}).get("tasks") or {})
+                                                         .get(t["id"], {}).get("attempts")))
                 for t in data["tasks"] if t["id"] in launchable}
     for t in data["tasks"]:  # a recovered task may be retried; if it cannot be routed any more
         if t["id"] in (recover or {}):  # (its provider was removed) it is still settled, not retried
             try:
-                launches[t["id"]] = _task_launch(t, args.worktree, ctx, quiet=True, by_id=by_id, where=producers)
+                launches[t["id"]] = _task_launch(t, args.worktree, ctx, quiet=True, by_id=by_id,
+                                                 where=producers, continuation=True)
             except Refused:
                 pass
     selector = {i: launches[i]["cmd"][launches[i]["cmd"].index("--worktree") + 1] for i in launches}
@@ -7805,7 +7852,10 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                     persist()
                     print(f"note: {tid} waits: concurrency is now {ctx['eff']['concurrency']}")
                     continue
-                fresh = _task_launch(tasks[tid], args.worktree, ctx, quiet=True, by_id=tasks, where=producers)
+                # a retry never changes provider: its workflow task has no handoff
+                fresh = (ln if sched.attempts[tid] > 1 else
+                         _task_launch(tasks[tid], args.worktree, ctx, quiet=True, by_id=tasks,
+                                      where=producers))
                 if fresh["agent"] != ln["agent"]:
                     inst = _orca_installed(env, selector[tid])
                     if inst is not None and fresh["agent"] not in inst:

@@ -335,10 +335,12 @@ def quota_exhausted(q: dict, now: float) -> bool:
             and limit > 0 and used >= limit)
 
 
-def prefer_provider(agent: str, quotas: dict, now: float, providers) -> str:
-    """The agent for the next task: `agent`, unless its advisory quota is near, then the first
-    other authorized provider (quotas["authorized"]) that is not near. Never touches a running
-    session; the caller applies it to a new launch only."""
+def prefer_provider(agent: str, quotas: dict, now: float, providers,
+                    unavailable=frozenset()) -> str:
+    """The agent for the next task: `agent`, unless its advisory quota is near or it is in
+    `unavailable` (exhausted quota, not installed), then the first other authorized provider
+    (quotas["authorized"]) that is neither. Each provider is judged by its own entry only. Never
+    touches a running session; the caller applies it to a new launch only."""
     entries = quotas.get("providers", {})
 
     default = quotas.get("reserve_pct", RESERVE_PCT)
@@ -346,10 +348,11 @@ def prefer_provider(agent: str, quotas: dict, now: float, providers) -> str:
     def near(p):
         return p in entries and quota_state(entries[p], now, default) == "near"
 
-    if not near(agent):
+    if not near(agent) and agent not in unavailable:
         return agent
     for alt in providers:
-        if alt != agent and alt in quotas.get("authorized", []) and not near(alt):
+        if alt != agent and alt in quotas.get("authorized", []) and not near(alt) \
+                and alt not in unavailable:
             return alt
     return agent
 

@@ -6729,7 +6729,9 @@ class BudgetCommandTests(Base):
             code, out = self.run_two_step(
                 lambda: self.cli("usage", "--clear-quota", "codex", "--apply"))
         self.assertEqual(code, 0, out)
-        self.assertIn("b stays on claude: codex is not installed", out)
+        # codex is the routed default but not installed: b is routed to claude from the start
+        self.assertNotIn("--agent codex", out)
+        self.assertIn("--worktree name:b --agent claude", out)
 
     def test_a_refunded_first_launch_leaves_no_profile_behind(self):
         orca = (self.bin / "orca").read_text()
