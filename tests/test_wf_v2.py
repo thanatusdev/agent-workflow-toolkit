@@ -5,6 +5,8 @@ import copy
 import hashlib
 import re
 import json
+import shutil
+import subprocess
 import random
 import sys
 import unittest
@@ -896,6 +898,102 @@ class ReviewFixRunTests(tw.ProviderAdapterTests):
             code, out = self.run_apply(path, "done\ndone\n", None, "--concurrency", "1")
         self.assertEqual(code, 0, out)
         self.assertIn("skip: skipped", out)
+
+
+    def failing_show(self, name):
+        """A fake Orca whose `worktree show` fails for one task's name only."""
+        git_exe = shutil.which("git")
+        self.fake("orca", f'if [ "$2" = installed ]; then /bin/cat "{self.installed}"; exit 0; fi\n'
+                          f'if [ "$2" = show ]; then\n'
+                          f'  [ "${{4#*:}}" = "{wf.worktree_name(name)}" ] && {{ echo gone >&2; exit 1; }}\n'
+                          f'  d="$PWD/.wt/${{4#*:}}"\n'
+                          f'  [ -e "$d" ] || "{git_exe}" worktree add -q --detach "$d" >/dev/null 2>&1\n'
+                          f'  printf \'{{"result": {{"worktree": {{"path": "%s"}}}}}}\' "$d"; exit 0; fi\n'
+                          f'printf "LAUNCH %s\\n" "$*" >> "{self.log}"\n'
+                          f'/bin/cat "{self.reply}"')
+
+    def checkout_of(self, name):
+        d = self.tmp / ".wt" / wf.worktree_name(name)
+        if not d.exists():
+            subprocess.run(["git", "worktree", "add", "-q", "--detach", str(d)], cwd=self.tmp,
+                           check=True, capture_output=True)
+        return d
+
+    def test_unknown_producer_invalidates_a_retained_skip(self):  # round 2 P1-a
+        self.in_tmp()
+        self.linked_checkouts()
+        (self.checkout_of("aud") / "f.json").write_text('{"findings": []}', encoding="utf-8")
+        (self.tmp / "f.json").write_text('{"findings": []}', encoding="utf-8")  # same bytes in the runner CWD
+        path = self.write(v2(
+            tw.wf_task("aud", provider="codex", role="auditor", outputs=["f.json"], status="done"),
+            tw.wf_task("ver", ["aud"], provider="codex", role="verifier", when={"findings": True})))
+        with mock.patch.object(wf, "_verify_done", self.ok_verify):
+            code, out = self.run_apply(path, "done\n", None, "--concurrency", "1")
+        self.assertIn("ver: skipped", out)
+        before = len(self.launches())
+        self.failing_show("aud")
+        with mock.patch.object(wf, "_verify_done", self.ok_verify):
+            code, out = self.resume(path, "done\n", "--concurrency", "1")
+        self.assertNotIn("ver: skipped", out)
+        self.assertGreater(len(self.launches()), before, out)
+
+    def test_explicit_completion_drops_an_obsolete_skip(self):  # round 2 P1-b
+        self.in_tmp()
+        self.linked_checkouts()
+
+        def make(aud_extra):
+            return self.write(v2(
+                tw.wf_task("src", provider="codex", status="done"),
+                tw.wf_task("aud", ["src"], provider="codex", role="auditor", outputs=["f.json"], **aud_extra),
+                tw.wf_task("ver", ["aud"], provider="codex", role="verifier", when={"findings": True})))
+        path = make({"when": {"risk": "high"}})
+        with mock.patch.object(wf, "_verify_done", self.ok_verify):
+            code, out = self.run_apply(path, "done\n", None, "--concurrency", "1")
+        self.assertIn("ver: skipped", out)
+        make({"status": "done"})
+        (self.checkout_of("aud") / "f.json").write_text(json.dumps({"findings": [self.FINDING]}),
+                                                         encoding="utf-8")
+        before = len(self.launches())
+        with mock.patch.object(wf, "_verify_done", self.ok_verify):
+            code, out = self.resume(path, "done\n", "--concurrency", "1")
+        self.assertNotIn("ver: skipped", out)
+        self.assertGreater(len(self.launches()), before, out)
+
+    def test_reopened_task_loses_its_skip_label(self):  # round 2 P2-b
+        self.in_tmp()
+        self.linked_checkouts()
+
+        def make(**extra):
+            return self.write(v2(
+                tw.wf_task("src", provider="codex"),
+                tw.wf_task("ver", ["src"], provider="codex", role="verifier", **extra)))
+        path = make(when={"risk": "high"})
+        with mock.patch.object(wf, "_verify_done", self.ok_verify):
+            self.run_apply(path, "done\n", None, "--concurrency", "1")
+        make()
+        with mock.patch.object(wf, "_verify_done", self.ok_verify):
+            code, out = self.resume(path, "failed\n", "--concurrency", "1")
+        code, out = self.cli("workflow", "status", path)
+        self.assertNotIn("(skipped)", out)
+
+    def test_statically_skipped_task_needs_no_budget_target(self):  # round 2 P1-c
+        self.in_tmp()
+        self.linked_checkouts()
+        self.failing_show("skip")
+        path = self.write(v2(
+            tw.wf_task("src", provider="codex"),
+            tw.wf_task("skip", ["src"], provider="codex", role="verifier", when={"risk": "high"}),
+            tw.wf_task("after", ["skip"], provider="codex", role="reviewer")))
+        with mock.patch.object(wf, "_verify_done", self.ok_verify):
+            code, out = self.run_apply(path, "done\ndone\n", None, "--concurrency", "1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("skip: skipped", out)
+
+    def test_fan_out_with_an_unhashable_id_is_refused(self):  # round 2 P2-a
+        for bad in ([], {}):
+            data = v2(dict(tw.wf_task("a", provider="codex"), id=bad, fan_out=[shard("x", "a.py")]))
+            self.assertTrue(graph.validate(data))  # a refusal, not a TypeError
+
 
 
 for _name in [n for n in dir(tw.ProviderAdapterTests) if n.startswith("test_")]:

@@ -7890,6 +7890,12 @@ def _launch_order(data: dict, concurrency: int, launches: dict,
             sched.finish(tid, True)
 
 
+def _static_skips(data: dict) -> set:
+    """Ids of tasks whose `when` is statically false: they are skipped, never launched."""
+    by_id = {t["id"]: t for t in data["tasks"]}
+    return {i for i, t in by_id.items() if t.get("when") and wfgraph.conditions.static(t, by_id) is False}
+
+
 def _workflow_target(data: dict, args, env: dict) -> Path | None:
     """The repository whose budget a workflow uses: the one --worktree points into, else the one
     its tasks' own worktrees (name:<task>) resolve to. Tasks in two repositories are refused."""
@@ -7898,8 +7904,9 @@ def _workflow_target(data: dict, args, env: dict) -> Path | None:
     probe = wfgraph.Scheduler(data, 1)
     probe.propagate_blocked()
     roots, cache = {}, {}
+    never = _static_skips(data)  # a task that never launches names no checkout
     for t in data["tasks"]:
-        if probe.status[t["id"]] == "pending":
+        if probe.status[t["id"]] == "pending" and t["id"] not in never:
             found = _selector_repo(f"name:{worktree_name(t['id'])}", env, strict=args.apply,
                                    roots=cache)
             if found:
@@ -7985,8 +7992,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     probe = wfgraph.Scheduler(data, args.concurrency)
     probe.propagate_blocked()  # tasks behind an already-failed dependency never launch
     by_id = {t["id"]: t for t in data["tasks"]}
-    never = {i for i, t in by_id.items()  # a static `when` that is false: never launched, no route or budget
-             if t.get("when") and wfgraph.conditions.static(t, by_id) is False}
+    never = _static_skips(data)  # a static `when` that is false: never launched, no route or budget
     launchable = {i for i, st in probe.status.items() if st == "pending"} - never
     # only tasks that will launch are routed: a finished task's fields are never used
     # a resumed run's producers stay where they ran, whatever --worktree says now
@@ -8698,7 +8704,20 @@ def cmd_run(args, env: dict, home: Path) -> int:
                         and not (tid in bases
                                  and (not e["checkpoint"].get("commit")
                                       or _commit_in(e["checkpoint"]["commit"], bases[tid])))}
+                by_task = {t["id"]: t for t in data["tasks"]}
+                for tid, e in stored["tasks"].items():  # a skip decided on a report that can no
+                    t = by_task.get(tid)  # longer be located is not kept: the report is unknown
+                    if e.get("status") == "completed" and e.get("skipped") and t \
+                            and (t.get("when") or {}).get("findings") and any(
+                                by_task.get(d, {}).get("role") == "auditor" and d not in bases
+                                and not (stored["tasks"].get(d) or {}).get("skipped")
+                                for d in t.get("depends_on", [])):
+                        print(f"{_plain(tid)}: an auditor's checkout is gone, so the skip cannot "
+                              "be confirmed: it is decided again")
+                        lost.add(tid)
                 for tid in sorted(lost):
+                    if not isinstance(stored["tasks"][tid].get("checkpoint"), dict) or not stored["tasks"][tid].get("checkpoint", {}).get("commit") and stored["tasks"][tid].get("skipped"):
+                        continue
                     commit = stored["tasks"][tid]["checkpoint"].get("commit")
                     print(f"{_plain(tid)}: " + (
                         f"its checkpoint commit {commit[:12]} is not in its checkout any more"

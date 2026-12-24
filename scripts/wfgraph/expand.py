@@ -50,7 +50,8 @@ def _check_groups(data, errors: list[str]) -> None:
         if isinstance(t, dict) and isinstance(t.get("id"), str):
             counts[t["id"]] = counts.get(t["id"], 0) + 1
     for t in _tasks(data):
-        if isinstance(t, dict) and "fan_out" in t and counts.get(t.get("id"), 0) > 1:
+        if isinstance(t, dict) and "fan_out" in t and isinstance(t.get("id"), str) \
+                and counts.get(t["id"], 0) > 1:
             errors.append(f"task {graph._show(t['id'])}: duplicate id: a fan_out group id must be unique")
             counts[t["id"]] = 0  # once per id
 

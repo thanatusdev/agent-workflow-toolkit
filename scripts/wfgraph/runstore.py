@@ -410,6 +410,7 @@ def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None,
             status[tid] = "done"
             if e:  # a person confirmed the agent stopped: its hold ends
                 e.pop("unstopped", None)
+                e.pop("skipped", None)  # an explicit completion is not a retained skip
                 if (e.get("launch") or {}).get("state") in ("launching", "unknown"):
                     e["launch"]["state"] = "launched"
         elif st == "completed" and tid not in lost and e.get("inputs") == now[tid]["inputs"] \
@@ -432,6 +433,9 @@ def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None,
                     status[d] in ("pending", "running") for d in t.get("depends_on", [])):
                 status[tid] = "pending"
                 changed = True
+    for tid, e in doc["tasks"].items():  # a skip label belongs to a task that stays skipped
+        if e.get("skipped") and status.get(tid) != "done":
+            e.pop("skipped")
     for t in data["tasks"]:  # a task that starts over starts with a fresh attempt count; one
         e = doc["tasks"].get(t["id"])  # pending after a failed attempt keeps what it used
         if e and status[t["id"]] == "pending" and e["status"] != "pending":
