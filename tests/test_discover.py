@@ -557,6 +557,12 @@ class ReviewFixTests(DiscoverBase):
             self.assertIn(":(exclude,glob)**/vendor/**", argv)
             self.assertIn("--ignore-submodules=dirty", argv)
 
+    def json_floor(self, args) -> int:
+        """The smallest --json cap for this fixture, as the refusal names it."""
+        code, out = self.run_discover("--json", "--max-bytes", "100", *args)
+        self.assertEqual(code, 2, out)
+        return int(re.search(r"--json needs at least (\d+) bytes", out).group(1))
+
     def test_json_respects_the_cap_and_the_artifact_holds_every_cut(self):
         for i in range(6):
             write(self.repo, f"d{i}/AGENTS.md", "x\n")
@@ -564,8 +570,11 @@ class ReviewFixTests(DiscoverBase):
         write(self.repo, "AGENTS.md", "x\n")
         self.commit()
         args = [x for i in range(6) for x in ("--path", f"d{i}/m.py")]
-        full = self.as_json("--max-bytes", "100000", *args)
-        for cap in (900, 700, 560, 490):
+        code, whole = self.run_discover("--json", "--max-bytes", "100000", *args)
+        self.assertEqual(code, 0, whole)
+        full, floor = json.loads(whole), self.json_floor(args)
+        top = len(whole.strip().encode()) - 1  # one byte short of everything: the sizes follow the temp path
+        for cap in (top, (top + floor) // 2, floor):
             code, out = self.run_discover("--json", "--max-bytes", str(cap), *args)
             self.assertEqual(code, 0, out)
             self.assertLessEqual(len(out.strip().encode()), cap, cap)
@@ -585,7 +594,8 @@ class ReviewFixTests(DiscoverBase):
         keys = {"version", "repo", "head", "seeds", "docs", "files", "excluded", "lsp",
                 "truncated", "artifact", "cache", "reparsed", "not_found", "notes"}
         outcomes = set()
-        for cap in list(range(470, 500)) + [100]:  # the 429/430 boundary of the old fallback
+        floor = self.json_floor(args)
+        for cap in list(range(floor - 20, floor + 10)) + [100]:  # both sides of the fallback boundary
             code, out = self.run_discover("--json", "--max-bytes", str(cap), *args)
             if code == 0:
                 outcomes.add("ok")
