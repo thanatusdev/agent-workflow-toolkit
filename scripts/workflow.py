@@ -39,6 +39,7 @@ try:
     import wfbudget  # noqa: E402
     import wfcontext  # noqa: E402
     import wfowner  # noqa: E402
+    import wfpcache  # noqa: E402
     import wfreport  # noqa: E402
     import wfspill  # noqa: E402
     import wfgraph  # noqa: E402
