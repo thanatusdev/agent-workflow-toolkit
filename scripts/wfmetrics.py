@@ -177,13 +177,17 @@ def from_transcript(parsed: dict, base: dict, session_key: str) -> list:
     thread and subagents together. `base` holds the fields every event shares (v, task, provider,
     project...); `session_key` is the session id or the resolved path, hashed into `source` and
     never stored. A call without a time goes into a bucket of its own model on the day of the
-    transcript's first time (the first dated call, else `start`), which appended calls never
+    transcript's first time (`start`, else the first dated call), which appended calls never
     change, so a re-ingest replaces the same bucket instead of leaving the old one behind. A count some call did not
     report stays out of the event (not measured), and `raw_tokens` needs all four. Raises
     MetricsError when no time exists at all. Nothing here reads message text."""
     source = "claude:" + hashlib.sha256(session_key.encode("utf-8", "replace")).hexdigest()[:16]
     calls = parsed.get("calls") or []
-    first_ts = next((c["ts"] for c in calls if c.get("ts") is not None), parsed.get("start"))
+    # `start` (the first timestamp in the file) is fixed once set, whatever is appended; the
+    # first dated call is only the fallback, for a parse result without one.
+    first_ts = parsed.get("start")
+    if first_ts is None:
+        first_ts = next((c["ts"] for c in calls if c.get("ts") is not None), None)
     if first_ts is None:
         raise MetricsError("the transcript has no timestamps, so its calls cannot be placed in "
                            "a day")

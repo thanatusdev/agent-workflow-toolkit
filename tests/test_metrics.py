@@ -876,6 +876,29 @@ class UndatedCallTests(Base):
         self.assertEqual((rows["B"]["requests"]["value"], rows["B"]["input_tokens"]["value"]), (2, 41))
         self.assertEqual(rows["A"]["input_tokens"]["value"], 5)
 
+    def test_growing_transcript_with_an_early_user_timestamp_keeps_its_anchor(self):
+        tr = self.tmp / "t.jsonl"
+
+        def rec(kind, mid, model, when, inp=0):
+            r = {"type": kind, "sessionId": "s"}
+            if when:
+                r["timestamp"] = when
+            if kind == "assistant":
+                r["message"] = {"id": mid, "model": model, "usage": {
+                    "input_tokens": inp, "cache_read_input_tokens": 0,
+                    "cache_creation_input_tokens": 0, "output_tokens": 1}}
+            return json.dumps(r)
+        tr.write_text(rec("user", None, None, "2026-12-02T09:00:00Z") + "\n"
+                      + rec("assistant", "b", "B", None, 40) + "\n")
+        run = lambda: self.cli("metrics", "--task", "62", "--transcript", str(tr), "--apply")[0]
+        self.assertEqual(run(), 0)
+        with tr.open("a") as fh:
+            fh.write(rec("assistant", "c", "B", "2026-12-03T10:00:00Z", 1) + "\n")
+        self.assertEqual(run(), 0)
+        out = self.cli("report", "--by", "model", "--since", "2026-12-01", "--json")[1]
+        (row,) = json.loads(out)["rows"]
+        self.assertEqual((row["requests"]["value"], row["input_tokens"]["value"]), (2, 41))
+
     def test_no_time_anywhere_is_refused(self):
         with self.assertRaises(m.MetricsError):
             self.events([self.call("A", None)])
