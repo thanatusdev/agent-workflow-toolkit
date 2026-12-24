@@ -117,6 +117,54 @@ class VerdictTests(HookCase):
                                "'\\x1b[1m' (timeout 7s); not run in a dry run")
 
 
+class ReviewRegressionTests(HookCase):
+    def test_timeout_covers_a_payload_the_hook_never_reads(self):
+        big = {"version": 1, "model": "m" * 100000}
+        t = time.time()
+        out = self.run_hook("import time; time.sleep(2.5)", timeout=1, payload=big)
+        self.assertEqual(out.verdict, "block")
+        self.assertIn("timed out", out.line)
+        self.assertLess(time.time() - t, 2.4)
+
+    def test_interrupt_kills_the_hook_group(self):
+        path = self.script("import time; time.sleep(30)")
+        hook = {"name": "p", "event": "pre-launch", "argv": [path], "timeout_seconds": 60}
+        seen = []
+        real = h._kill_group
+        h._kill_group = lambda proc: (seen.append(proc), real(proc))[1]
+        self.addCleanup(setattr, h, "_kill_group", real)
+        import subprocess
+        real_wait = subprocess.Popen.wait
+
+        def wait(self, timeout=None):
+            if timeout == 60:  # the hook's own wait: Ctrl-C arrives here
+                raise KeyboardInterrupt
+            return real_wait(self, timeout)
+
+        with mock.patch("subprocess.Popen.wait", wait):
+            with self.assertRaises(KeyboardInterrupt):
+                h.run(hook, {"version": 1}, dict(os.environ), self.dir)
+        self.assertEqual(len(seen), 1)
+        self.assertIsNotNone(seen[0].poll())  # reaped: the process is gone
+
+    def test_dry_run_line_redacts_secret_shaped_arguments(self):
+        secrets = ["hunter2", "s3cr3tvalue", "ghp_" + "a" * 36, "x" * 40]
+        hook = {"name": "p", "event": "pre-launch", "timeout_seconds": 10,
+                "argv": ["/opt/policy", "--token=hunter2", "--password", "s3cr3tvalue",
+                         "ghp_" + "a" * 36, "--mode=strict", "API_KEY=" + "x" * 40, "plain"]}
+        line = h.describe_dry(hook)
+        for sec in secrets:
+            self.assertNotIn(sec, line)
+        for keep in ("/opt/policy", "--token=[redacted]", "--mode=strict", "plain"):
+            self.assertIn(keep, line)
+
+    def test_names_refuse_a_trailing_newline(self):
+        doc = {"version": 1, "hooks": [{"name": "pol\n", "event": "pre-launch",
+                                        "argv": ["/opt/policy"]}]}
+        with self.assertRaises(h.HookError):
+            h.validate(doc, "f")
+
+
 class ValidateTests(unittest.TestCase):
     def refuse(self, d, needle):
         with self.assertRaises(h.HookError) as cm:

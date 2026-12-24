@@ -179,8 +179,8 @@ def validate_adapters(doc, source: str, reserved: tuple = ()) -> dict:
     taken = set(BUILTINS) | set(reserved)
     out = {}
     for name, spec in adapters.items():
-        if not _NAME_RE.match(name):
-            bad(f"adapters.{visible(name)}", "name must match ^[a-z][a-z0-9-]{0,31}$")
+        if not _NAME_RE.fullmatch(name):
+            bad("adapters", "an adapter name must match ^[a-z][a-z0-9-]{0,31}$")
         if name in taken:
             bad(f"adapters.{name}", "name is a built-in or already declared")
         where = f"adapters.{name}"
@@ -191,7 +191,7 @@ def validate_adapters(doc, source: str, reserved: tuple = ()) -> dict:
                 bad(f"{where}.{visible(k)}", "unknown key")
         for k in ("executable", "orca_agent"):
             v = spec.get(k)
-            if not (isinstance(v, str) and _TOKEN_RE.match(v)):
+            if not (isinstance(v, str) and _TOKEN_RE.fullmatch(v)):
                 bad(f"{where}.{k}", "must be one token matching ^[A-Za-z0-9._-]{1,64}$")
         caps = spec.get("capabilities", {})
         if not isinstance(caps, dict):

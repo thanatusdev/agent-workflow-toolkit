@@ -1966,7 +1966,7 @@ def _policy_hooks(home: Path, env: dict) -> list | None:
 
 
 def _run_policy(event: str, payload: dict, home: Path, env: dict, dry_run: bool,
-                cwd: str | None, hooks: list | None = None) -> None:
+                cwd: str | None, hooks: list | None = None, out=None) -> None:
     """Run each hook for `event` in file order. A warn is printed (stderr) and goes on; a block
     raises Refused. A dry run prints what would run and runs nothing. No hooks.json: no output.
     Callers hold no ledger, launch or owner lock."""
@@ -1976,17 +1976,17 @@ def _run_policy(event: str, payload: dict, home: Path, env: dict, dry_run: bool,
         if hook["event"] != event:
             continue
         if dry_run:
-            print(wfhooks.describe_dry(hook))
+            print(wfhooks.describe_dry(hook), file=out or sys.stdout)
             continue
         full = dict(payload, version=1, event=event)
-        out = wfhooks.run(hook, full, env, cwd or str(home))
+        res = wfhooks.run(hook, full, env, cwd or str(home))
         shown = f"policy hook {event} {_visible(hook['name'])}"
-        if out.verdict == "block":
+        if res.verdict == "block":
             raise Refused(f"{shown}: block"
-                          + (f" (exit {out.code})" if out.code is not None else "")
-                          + (f": {out.line}" if out.line else "") + "; nothing was launched")
-        if out.verdict == "warn":
-            print(f"{shown}: warn (exit {out.code}): {out.line}", file=sys.stderr)
+                          + (f" (exit {res.code})" if res.code is not None else "")
+                          + (f": {res.line}" if res.line else "") + "; nothing was launched")
+        if res.verdict == "warn":
+            print(f"{shown}: warn (exit {res.code}): {res.line}", file=sys.stderr)
 
 
 def _cmd_opt(cmd: list, flag: str) -> str | None:
@@ -2192,8 +2192,14 @@ def routing_config_paths(top: Path | None, home: Path, env: dict,
                          name: str = "routing.json") -> list[Path]:
     """routing.json (or another config `name`) files, lowest precedence first: global, then the
     project's (if any)."""
-    base = Path(env["XDG_CONFIG_HOME"]).expanduser() if env.get("XDG_CONFIG_HOME") \
-        else home / ".config"
+    if name in ("hooks.json", "adapters.json"):
+        # as hooks/context_guard.py global_policy_path: an absolute XDG_CONFIG_HOME only; a
+        # relative one (or ~) would resolve inside whatever checkout is current
+        xdg = env.get("XDG_CONFIG_HOME")
+        base = Path(xdg) if xdg and os.path.isabs(xdg) else home / ".config"
+    else:
+        base = Path(env["XDG_CONFIG_HOME"]).expanduser() if env.get("XDG_CONFIG_HOME") \
+            else home / ".config"
     paths = [base / "agent-workflow" / name]
     if top is not None:
         paths.append(top / ".agent-workflow" / name)
@@ -5786,10 +5792,11 @@ def cmd_release(args, env: dict, home: Path) -> int:
                      "model": _lease["model"] if _lease else None,
                      "effort": _lease["effort"] if _lease else None,
                      "role": _lease["role"] if _lease else "release",
-                     "worktree": f"path:{top}", "repo": str(repo),
+                     "worktree": f"path:{top}", "repo": str(_main_checkout(repo)),
                      "handoff": {"kind": handoff["kind"], "ref": handoff["ref"]},
                      "head": stamp["head"]},
-                    home, env, not args.apply, top)
+                    home, env, not args.apply, top,
+                    out=sys.stderr if args.json else None)  # stdout stays pure JSON
     if args.apply and changed:
         with _owner_lock(home, env):
             again = _read_task_owner(path, task, repo)
@@ -8567,7 +8574,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                             "model": _cmd_opt(ln["cmd"], "--model"),
                             "effort": _cmd_opt(ln["cmd"], "--effort"), "role": ln["role"],
                             "worktree": f"path:{_pin.top}" if _pin else None,
-                            "repo": str(base)}, str(base), policy_hooks)
+                            "repo": _pin.top if _pin else str(base)},
+                           _pin.top if _pin else str(base), policy_hooks)
             except Refused as exc:  # the task stays pending, as for a metered gate
                 unlaunched(tid, exc)
             try:  # a retry (second attempt on) counts against the retry limit, keeps its role
@@ -8617,14 +8625,17 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 _run_policy("pre-launch",
                             {"task": tid, "agent": ln["agent"], "model": _cmd_opt(ln["cmd"], "--model"),
                              "effort": _cmd_opt(ln["cmd"], "--effort"), "role": ln["role"],
-                             "worktree": f"path:{pin.top}", "repo": str(base)},
-                            home, env, False, str(base), hooks=policy_hooks)
+                             "worktree": f"path:{pin.top}", "repo": pin.top},
+                            home, env, False, pin.top, hooks=policy_hooks)
             except Refused as exc:
                 print(f"{tid}: {exc}")
                 ledger = _release_slot(ctx, scope, ledger)  # the slot was reserved above
                 why[tid] = str(exc)
                 print(f"{tid}: {finish_task(tid, False, retry=False)}")
                 continue
+            except BaseException:  # Ctrl-C: the hook's group is killed; give the slot back
+                ledger = _release_slot(ctx, scope, ledger)
+                raise
             i = ln["cmd"].index("--worktree") + 1
             ln = launches[tid] = dict(ln, cmd=[*ln["cmd"][:i], f"path:{pin.top}",
                                                *ln["cmd"][i + 1:]])

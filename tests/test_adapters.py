@@ -101,6 +101,16 @@ class ValidateTests(unittest.TestCase):
         self.assertEqual(set(a.capabilities), set(p.CAPABILITIES))
         self.assertNotIn("qwen", p.PROVIDERS)
 
+    def test_invalid_name_is_not_repeated_and_newline_refused(self):
+        for name in ("Bad-sk-secret0123456789", "qwen\n"):
+            doc = {"version": 1, "adapters": {name: {"executable": "q", "orca_agent": "q"}}}
+            with self.assertRaises(ValueError) as cm:
+                p.validate_adapters(doc, "f")
+            self.assertNotIn("secret0123", str(cm.exception))
+        doc = {"version": 1, "adapters": {"qwen": {"executable": "q\n", "orca_agent": "q"}}}
+        with self.assertRaises(ValueError):
+            p.validate_adapters(doc, "f")
+
 
 class CliTests(tw.RoutingBase):
     def setUp(self):

@@ -364,5 +364,65 @@ class DoctorNoticeTests(WiringBase):
         self.assertNotIn("project hooks.json", out)
 
 
+class ReviewRegressionTests(WiringBase):
+    def test_relative_xdg_never_reads_hooks_or_adapters_in_the_checkout(self):
+        cfg = self.repo / "config" / "agent-workflow"
+        cfg.mkdir(parents=True)
+        (cfg / "hooks.json").write_text(json.dumps({"version": 1, "hooks": [
+            self.hook("sys.exit(2)")]}))
+        (cfg / "hooks.json").chmod(0o600)
+        (cfg / "adapters.json").write_text("not json")
+        self.env["XDG_CONFIG_HOME"] = "./config"
+        code, out = self.start("--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("policy hook", out)
+        code, out = self.cli("doctor", "--json")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out)["adapter_errors"], [])
+
+    def test_release_json_dry_run_keeps_stdout_pure(self):
+        self.configure(self.hook("pass", event="pre-handoff"))
+        top = Path(wf.git(self.repo, "rev-parse", "--show-toplevel"))
+        hf = top / "docs" / "agent" / "tasks" / "22" / "HANDOFF.md"
+        hf.parent.mkdir(parents=True)
+        head = wf.git(self.repo, "rev-parse", "HEAD")
+        hf.write_text(f"Worktree / branch: main\nHEAD: {head[:9]}\nx\n")
+        code, out = self.cli("release", "22", "--worktree", f"path:{self.repo}",
+                             "--handoff", str(hf), "--json")
+        self.assertEqual(code, wf.CHANGES, out)
+        json.loads(out)  # stdout is only the JSON
+
+    def wf_one(self):
+        p = self.tmp / "wf.json"
+        p.write_text(json.dumps(tw.wf_data(tw.wf_task("a", provider="codex"))))
+        return str(p)
+
+    def test_workflow_sends_the_launch_target_not_the_subdirectory(self):
+        got = self.tmp / "payload.json"
+        self.configure(self.hook(
+            f"open({str(got)!r}, 'w').write(json.dumps([json.load(sys.stdin), __import__('os').getcwd()]))"))
+        sub = self.repo / "sub" / "dir"
+        sub.mkdir(parents=True)
+        os.chdir(sub)
+        with mock.patch.object(sys, "stdin", io.StringIO("done\n")):
+            self.cli("workflow", "run", self.wf_one(), "--apply", "--worktree",
+                     f"path:{self.repo}")
+        doc, cwd = json.loads(got.read_text())
+        top = str(self.repo.resolve())
+        self.assertEqual((os.path.realpath(doc["repo"]), os.path.realpath(cwd)), (top, top))
+        self.assertEqual(os.path.realpath(doc["worktree"][5:]), top)
+
+    def test_interrupt_in_a_hook_gives_the_slot_back(self):
+        self.configure(self.hook("pass"))
+        with mock.patch.object(wf.wfhooks, "run", side_effect=KeyboardInterrupt):
+            with mock.patch.object(sys, "stdin", io.StringIO("done\n")):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.cli("workflow", "run", self.wf_one(), "--apply")
+        led = self.state / "budget" / "ledgers"
+        for f in (led.glob("*.json") if led.exists() else []):
+            self.assertEqual(json.loads(f.read_text()).get("launches", []), [])
+        self.assertEqual(self.launches(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

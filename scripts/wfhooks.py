@@ -22,6 +22,7 @@ from typing import NamedTuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from wfgraph import providers  # noqa: E402
+import wfmetrics  # noqa: E402
 
 EVENTS = ("pre-launch", "post-check", "pre-handoff", "on-budget")
 SHELLS = frozenset({"sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "csh", "tcsh", "pwsh",
@@ -73,7 +74,7 @@ def validate(doc, path: str) -> list:
         if extra:
             bad(f"{where}.{extra[0]}", "unknown key")
         name = h.get("name")
-        if not isinstance(name, str) or not NAME_RE.match(name):
+        if not isinstance(name, str) or not NAME_RE.fullmatch(name):
             bad(f"{where}.name", "must match ^[a-z][a-z0-9-]{0,31}$")
         if name in seen:
             bad(f"{where}.name", f"duplicate name {name}")
@@ -141,9 +142,40 @@ def load(path: str):
     return validate(doc, path)
 
 
+_SECRET_KEY = re.compile(r"token|secret|passw|passwd|pwd|api[-_]?key|auth|credential|bearer|"
+                         r"private[-_]?key|cookie", re.I)
+REDACTED = "[redacted]"
+
+
+def _looks_secret(s: str) -> bool:
+    return any(m in s for m in wfmetrics.SECRET_MARKERS) or bool(wfmetrics._LONG_RUN.search(s))
+
+
+def redact_argv(argv: list) -> list:
+    """argv with secret-shaped arguments replaced: a value that looks like a credential, the value
+    of `--token=VALUE` or `KEY=VALUE` when the key names a secret (or the value looks like one),
+    and the argument after a bare `--token` flag. argv is shown in a dry run, so a secret put there
+    would otherwise reach the terminal and logs."""
+    out, hide_next = list(argv[:1]), False  # argv[0] is a path, shown as is
+    for a in argv[1:]:
+        if hide_next:
+            out.append(REDACTED)
+            hide_next = False
+        elif "=" in a and not a.startswith("="):
+            key, _, val = a.partition("=")
+            out.append(f"{key}={REDACTED}" if _SECRET_KEY.search(key) or _looks_secret(val) else a)
+        elif _looks_secret(a):
+            out.append(REDACTED)
+        else:
+            out.append(a)
+            hide_next = a.startswith("-") and bool(_SECRET_KEY.search(a))
+    return out
+
+
 def describe_dry(hook: dict) -> str:
-    """The line a dry run prints instead of running the hook."""
-    argv = providers.visible(shlex.join(hook["argv"]))
+    """The line a dry run prints instead of running the hook. Secret-shaped arguments are
+    replaced; put no secret in argv."""
+    argv = providers.visible(shlex.join(redact_argv(hook["argv"])))
     return (f"policy hook {hook['event']} {hook['name']}: would run {argv} "
             f"(timeout {hook['timeout_seconds']}s); not run in a dry run")
 
@@ -201,20 +233,19 @@ def run(hook: dict, payload: dict, env: dict, cwd: str) -> Outcome:
     child_env = dict(env)
     child_env["AW_HOOK_EVENT"] = hook["event"]
     data = json.dumps(payload).encode("utf-8")
-    with tempfile.TemporaryFile() as out:  # a file, not a pipe: a leftover daemon cannot hold us
+    # the payload is a file, not a pipe: a hook that never reads stdin cannot block aw on a write
+    # before the timer starts, and the timeout below covers the whole run
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as stdin:
+        stdin.write(data)
+        stdin.seek(0)
         try:
-            proc = subprocess.Popen(hook["argv"], shell=False, stdin=subprocess.PIPE, stdout=out,
+            proc = subprocess.Popen(hook["argv"], shell=False, stdin=stdin, stdout=out,
                                     stderr=subprocess.STDOUT, start_new_session=True, cwd=cwd,
                                     env=child_env)
         except (OSError, ValueError) as exc:
             return Outcome("block", None,
                            providers.visible(f"cannot start: {exc.strerror or exc}")[:LINE_CHARS])
         try:
-            try:
-                proc.stdin.write(data)
-                proc.stdin.close()
-            except (BrokenPipeError, OSError):
-                pass  # the hook did not read its payload; its exit code still decides
             try:
                 code = proc.wait(timeout=hook["timeout_seconds"])
             except subprocess.TimeoutExpired:
