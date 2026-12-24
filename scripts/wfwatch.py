@@ -12,6 +12,7 @@ import stat
 import tempfile
 from pathlib import Path
 
+import wfreview
 import wfspill
 
 VERSION = 1
@@ -377,3 +378,106 @@ def render(rep: dict) -> str:
     for s in rep["skipped"]:
         lines.append(f"skipped: {s}")
     return "\n".join(lines) + "\n"
+
+
+# ---- finding screen ------------------------------------------------------------------------
+
+ACTIONABLE = ("P0", "P1", "P2")
+MAX_NOTES_PER_BOUNDARY = 5     # non-blocking findings kept per boundary; blockers are never capped
+MIN_WORDS = 4
+NOISE = ("lgtm", "looks good", "no issues", "nit", "consider adding tests", "could be improved",
+         "consider refactoring", "minor style")
+_KEEP = ("severity", "confidence", "file", "line", "category", "description", "evidence",
+         "violates_gate", "regression_of")
+
+
+def _noise(sev: str, desc: str) -> bool:
+    norm = wfreview.core._norm(desc)
+    if len(norm.split()) < MIN_WORDS:
+        return True
+    padded = f" {norm} "
+    return sev == "P3" and any(f" {wfreview.core._norm(n)} " in padded for n in NOISE)
+
+
+def _reject_reason(f, known) -> str | None:
+    if not isinstance(f, dict):
+        return "not an object"
+    sev = f.get("severity")
+    if sev not in wfreview.SEVERITIES:
+        return f"severity must be one of {wfreview.SEVERITIES}"
+    for key in ("file", "description"):
+        if not isinstance(f.get(key), str) or not f[key].strip():
+            return f"missing {key}"
+    if type(f.get("violates_gate", False)) is not bool:
+        return "violates_gate must be true or false"
+    line = f.get("line")
+    if sev in ACTIONABLE:
+        if type(line) is not int or line < 1:
+            return "missing line (an integer >= 1)"
+        for key in ("failure_scenario", "evidence"):
+            if not isinstance(f.get(key), str) or not f[key].strip():
+                return f"missing {key}"
+    elif line is not None and (type(line) is not int or line < 1):
+        return "line must be a positive integer"
+    path = re.sub(r"^(?:\./)+", "", f["file"].strip().replace("\\", "/"))
+    if path not in known:
+        return f"file {path} is not tracked at HEAD or changed"
+    return None
+
+
+def _shape(f: dict) -> dict:
+    out = {k: f[k] for k in _KEEP if k in f}
+    out["file"] = re.sub(r"^(?:\./)+", "", f["file"].strip().replace("\\", "/"))
+    ev = str(f.get("evidence") or "").strip()
+    fs = str(f.get("failure_scenario") or "").strip()
+    out["evidence"] = f"{ev}\nFailure scenario: {fs}" if ev and fs else ev or fs
+    return out
+
+
+def _rank(f: dict):
+    return (f["severity"], f["file"], f.get("line") or 0)
+
+
+def screen(findings, known, other_fps=(), cap: int = MAX_NOTES_PER_BOUNDARY):
+    """Filter one advisor report. Returns (accepted, rejected, dropped); the last two are lists
+    of (finding, reason). Rejected: no usable evidence or an unknown file. Dropped: noise,
+    duplicates of this batch or of `other_fps` (never of the advisor's own earlier findings:
+    Review re-opens those), and non-blocking findings beyond `cap`. Blockers are never capped.
+    Accepted findings are in `Review.report` shape (failure_scenario folded into evidence)."""
+    known, other = set(known), set(other_fps)
+    rejected, dropped, kept = [], [], []
+    for raw in findings:
+        why = _reject_reason(raw, known)
+        if why:
+            rejected.append((raw, why))
+            continue
+        f = _shape(raw)
+        if _noise(f["severity"], f["description"]):
+            dropped.append((raw, "noise"))
+            continue
+        kept.append((raw, f))
+    # Blocking first, so a batch duplicate never hides a blocker behind a note.
+    kept.sort(key=lambda p: (not wfreview.is_blocking(p[1]["severity"], p[1].get("violates_gate", False)),
+                             _rank(p[1])))
+    seen, accepted = set(), []
+    for raw, f in kept:
+        fp = wfreview.fingerprint(f["file"], f.get("category") or "", f["description"])
+        if fp in other:
+            dropped.append((raw, "duplicate of a reviewer finding"))
+        elif fp in seen:
+            dropped.append((raw, "duplicate in this report"))
+        else:
+            seen.add(fp)
+            accepted.append((raw, f))
+    notes = 0
+    out = []
+    for raw, f in accepted:
+        if wfreview.is_blocking(f["severity"], f.get("violates_gate", False)):
+            out.append(f)
+        elif notes < cap:
+            notes += 1
+            out.append(f)
+        else:
+            dropped.append((raw, f"over the cap of {cap} notes per boundary"))
+    out.sort(key=_rank)
+    return out, rejected, dropped

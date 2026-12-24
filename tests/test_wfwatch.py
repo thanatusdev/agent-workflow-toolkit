@@ -300,3 +300,93 @@ class ReportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def fnd(sev="P1", **kw):
+    f = {"severity": sev, "file": "src/a.py", "line": 10, "category": "bug",
+         "description": "the parser drops the last record on empty input",
+         "evidence": "run it with empty input", "failure_scenario": "data loss on empty file"}
+    f.update(kw)
+    return f
+
+
+KNOWN = {"src/a.py", "src/b.py", "src/c.py"}
+
+
+class ScreenTests(unittest.TestCase):
+    def screen(self, findings, other=(), cap=5):
+        return wfwatch.screen(findings, KNOWN, other, cap)
+
+    def test_accepts_and_folds_scenario(self):
+        acc, rej, drp = self.screen([fnd(extra="x")])
+        self.assertEqual((len(acc), rej, drp), (1, [], []))
+        self.assertEqual(acc[0]["evidence"], "run it with empty input\nFailure scenario: data loss on empty file")
+        self.assertNotIn("failure_scenario", acc[0])
+        self.assertNotIn("extra", acc[0])
+
+    def test_missing_fields_rejected(self):
+        for key in ("line", "failure_scenario", "evidence", "file"):
+            bad = fnd()
+            del bad[key]
+            acc, rej, _ = self.screen([bad])
+            self.assertEqual((acc, len(rej)), ([], 1), key)
+        self.assertEqual(len(self.screen([fnd(line=0)])[1]), 1)
+        self.assertEqual(len(self.screen([fnd(line="3")])[1]), 1)
+
+    def test_bad_shape_and_severity_rejected(self):
+        acc, rej, _ = self.screen(["x", fnd(sev="P9"), fnd(violates_gate="yes")])
+        self.assertEqual((acc, len(rej)), ([], 3))
+
+    def test_unknown_file_rejected_and_dot_slash_ok(self):
+        self.assertEqual(len(self.screen([fnd(file="nope.py")])[1]), 1)
+        acc, rej, _ = self.screen([fnd(file="./src/a.py")])
+        self.assertEqual((acc[0]["file"], rej), ("src/a.py", []))
+
+    def test_p3_needs_no_evidence_or_line(self):
+        acc, rej, _ = self.screen([fnd("P3", line=None, evidence="", failure_scenario="")])
+        self.assertEqual((len(acc), rej), (1, []))
+
+    def test_noise_dropped(self):
+        acc, _, drp = self.screen([fnd("P3", description="too short"),
+                                   fnd("P3", description="Looks good to me overall, nothing else"),
+                                   fnd("P2", description="minor style thing in the loop body")])
+        self.assertEqual([r for _, r in drp], ["noise", "noise"])
+        self.assertEqual(len(acc), 1)  # the P2 mentioning "minor style" is not P3 noise
+
+    def test_duplicates(self):
+        acc, _, drp = self.screen([fnd(), fnd(line=99), fnd(file="src/b.py")])
+        self.assertEqual(len(acc), 2)
+        self.assertEqual([r for _, r in drp], ["duplicate in this report"])
+        fp = wfwatch.wfreview.fingerprint("src/a.py", "bug", fnd()["description"])
+        acc, _, drp = self.screen([fnd(), fnd(file="src/b.py")], other=[fp])
+        self.assertEqual(len(acc), 1)
+        self.assertEqual(drp[0][1], "duplicate of a reviewer finding")
+
+    def test_blocker_beats_batch_duplicate_note(self):
+        acc, _, drp = self.screen([fnd("P3", line=None), fnd("P1")])
+        self.assertEqual([f["severity"] for f in acc], ["P1"])
+        self.assertEqual(len(drp), 1)
+
+    def test_cap_notes_only(self):
+        notes = [fnd("P3", file="src/a.py", line=i + 1, category=f"c{i}") for i in range(8)]
+        acc, _, drp = self.screen(notes)
+        self.assertEqual((len(acc), len(drp)), (5, 3))
+        blockers = [fnd("P1", category=f"c{i}") for i in range(8)]
+        acc, _, drp = self.screen(blockers)
+        self.assertEqual((len(acc), drp), (8, []))
+
+    def test_cap_keeps_highest_severity_notes(self):
+        mixed = [fnd("P3", category=f"c{i}") for i in range(5)] + [fnd("P2", category="z", line=1)]
+        acc, _, drp = self.screen(mixed)
+        self.assertEqual(len(acc), 5)
+        self.assertIn("P2", [f["severity"] for f in acc])
+        self.assertEqual(drp[0][0]["severity"], "P3")
+
+    def test_gate_p2_is_never_capped(self):
+        gated = [fnd("P2", violates_gate=True, category=f"g{i}") for i in range(7)]
+        self.assertEqual(len(self.screen(gated)[0]), 7)
+
+    def test_output_loads_into_review(self):
+        rev = wfwatch.wfreview.Review("complex")
+        acc, _, _ = self.screen([fnd(), fnd("P3", category="n", line=None)])
+        rev.report(acc, "c" * 40)
