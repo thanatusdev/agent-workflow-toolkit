@@ -1,6 +1,9 @@
 """Tests for scripts/wfspecialist.py and the roles/ files (P1 of #64)."""
+import contextlib
 import copy
+import io
 import json
+import os
 import re
 import sys
 import tempfile
@@ -12,6 +15,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import wfroles  # noqa: E402
 import wfspecialist as ws  # noqa: E402
 from wfgraph import providers  # noqa: E402
+import workflow as wf  # noqa: E402
 
 
 def sample(spec):
@@ -252,6 +256,102 @@ class Permissions(unittest.TestCase):
         c, _ = ws.load("scout")
         with self.assertRaises(ws.SpecialistError):
             ws.permission("nope", c)
+
+
+class RolesCommandTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        self.env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "")}
+
+    def cli(self, *argv, stdin=None):
+        buf = io.StringIO()
+        old = sys.stdin
+        if stdin is not None:
+            sys.stdin = io.StringIO(stdin)
+        try:
+            with contextlib.redirect_stdout(buf):
+                code = wf.main(["roles", "--home", str(self.home), *argv], env=self.env)
+        finally:
+            sys.stdin = old
+        return code, buf.getvalue()
+
+    def file(self, text):
+        path = Path(self.tmp.name) / "r.json"
+        path.write_text(text, encoding="utf-8")
+        return str(path)
+
+    def test_list_names_every_role(self):
+        code, out = self.cli()
+        self.assertEqual(code, 0)
+        for name in ws.BUILTIN:
+            self.assertIn(f"{name}: ", out)
+
+    def test_list_reads_all_files_but_other_commands_read_none(self):
+        calls = []
+        real = ws.load
+        ws.load = lambda name, *a, **k: (calls.append(name), real(name, *a, **k))[1]
+        self.addCleanup(setattr, ws, "load", real)
+        self.cli()
+        self.assertEqual(sorted(calls), sorted(ws.BUILTIN))
+        del calls[:]
+        self.cli("show", "scout")
+        self.assertEqual(calls, ["scout"])
+
+    def test_show_has_contract_route_permissions_and_brief(self):
+        for name in ws.BUILTIN:
+            code, out = self.cli("show", name)
+            self.assertEqual(code, 0, out)
+            self.assertIn(f'"name": "{name}"', out)
+            self.assertIn("route: role ", out)
+            self.assertIn(f"Role: {name}.", out)
+            for prov in providers.PROVIDERS:
+                self.assertIn(f"permission {prov}: ", out)
+        _, out = self.cli("show", "reviewer", "--agent", "codex")
+        self.assertIn("through orca advisory; direct launch supported (flags: --sandbox read-only)",
+                      out)
+        _, out = self.cli("show", "reviewer", "--agent", "gemini")
+        self.assertIn("through orca unavailable", out)
+        _, out = self.cli("show", "implementer", "--agent", "claude")
+        self.assertIn("through orca supported", out)
+        self.assertNotIn("advisory", out.split("---")[0])
+
+    def test_unknown_role_or_action_exits_2(self):
+        for argv in (("show", "nope"), ("check", "nope", "-"), ("bogus",), ("show",),
+                     ("check", "scout"), ("show", "scout", "--agent", "nope")):
+            self.assertEqual(self.cli(*argv, stdin="{}")[0], 2, argv)
+
+    def test_check_valid_invalid_and_strict(self):
+        c, _ = ws.load("verifier")
+        good = json.dumps(payload(c))
+        self.assertEqual(self.cli("check", "verifier", self.file(good))[0], 0)
+        code, out = self.cli("check", "verifier", self.file('{"verdict": "maybe"}'))
+        self.assertEqual(code, 1)
+        self.assertIn("invalid: verdict: must be one of pass, fail", out)
+        self.assertIn("invalid: checks: missing", out)
+        code, _ = self.cli("check", "verifier", self.file('{"verdict": "maybe"}'), "--strict")
+        self.assertEqual(code, 2)
+        self.assertEqual(self.cli("check", "verifier", "-", "--strict", stdin=good)[0], 0)
+        self.assertEqual(self.cli("check", "verifier", "-", stdin=good)[0], 0)
+
+    def test_check_refuses_unreadable_payloads(self):
+        bad = ('{"a": 1, "a": 2}', '{"a": NaN}', "[1]", "not json", "x" * (1 << 20 + 1))
+        for text in bad:
+            self.assertEqual(self.cli("check", "scout", self.file(text))[0], 2, text[:20])
+        self.assertEqual(self.cli("check", "scout", "/nonexistent/r.json")[0], 2)
+
+    def test_broken_role_file_refuses(self):
+        orig = ws.ROLES_DIR
+        empty = Path(self.tmp.name) / "roles"
+        empty.mkdir()
+        real = ws.load
+        ws.load = lambda name, root=empty: real(name, root)
+        self.addCleanup(setattr, ws, "load", real)
+        code, out = self.cli("show", "scout")
+        self.assertEqual(code, 2)
+        self.assertIn("roles/scout.md", out)
 
 
 if __name__ == "__main__":

@@ -45,6 +45,7 @@ try:
     import wfmetrics  # noqa: E402
     import wfmstore  # noqa: E402
     import wfreport  # noqa: E402
+    import wfspecialist  # noqa: E402
     import wfspill  # noqa: E402
     import wfgraph  # noqa: E402
     import wfreview  # noqa: E402
@@ -1673,6 +1674,75 @@ def cmd_prompt(args, env: dict, home: Path) -> int:
         return REFUSED
     print(fill_prompt(prompts[args.role], args.task_id))
     return OK
+
+
+def _load_role(name: str) -> tuple[dict, str]:
+    """One role file, loaded only when a role is invoked; a problem is a refusal."""
+    try:
+        return wfspecialist.load(name)
+    except wfspecialist.SpecialistError as exc:
+        raise Refused(str(exc)) from None
+
+
+def cmd_roles(args, env: dict, home: Path) -> int:
+    """Specialist roles (#64): list, show, or check a result payload. Read-only."""
+    act = args.action or "list"
+    if act == "list":
+        if args.rest:
+            raise Refused("usage: aw roles [list | show ROLE [--agent P] | check ROLE FILE|- "
+                          "[--strict]]")
+        for name in wfspecialist.BUILTIN:
+            c, _ = _load_role(name)
+            print(f"{name}: {c['purpose']} (permissions: {c['permissions']}; "
+                  f"model role: {c['model_role']})")
+        return OK
+    if act not in ("show", "check"):
+        raise Refused(f"unknown roles action '{act}'; choose list, show or check")
+    want = 1 if act == "show" else 2
+    if len(args.rest) != want:
+        raise Refused("usage: aw roles show ROLE [--agent P]" if act == "show" else
+                      "usage: aw roles check ROLE FILE|- [--strict]")
+    name = args.rest[0]
+    if name not in wfspecialist.BUILTIN:
+        raise Refused(f"unknown role '{name}'; choose from {', '.join(wfspecialist.BUILTIN)}")
+    contract, body = _load_role(name)
+    if act == "show":
+        print(json.dumps(contract, indent=2))
+        layers, _ = _routing_layers(_cwd_top(), home, env)
+        r = _role_route(contract["model_role"], None, layers, args.agent, None, None)
+        print(f"route: role {r['role']}, preset {r['preset']}, agent {r['agent']}, "
+              f"model {r['model'] or 'provider default'}, effort {r['effort'] or 'provider default'}")
+        for prov in ([args.agent] if args.agent else list(wfspecialist.READ_ONLY_FLAGS)):
+            try:
+                pm = wfspecialist.permission(prov, contract, via_orca=True)
+                direct = wfspecialist.permission(prov, contract, via_orca=False)
+            except wfspecialist.SpecialistError as exc:
+                raise Refused(str(exc)) from None
+            flags = " ".join(direct["flags"]) or "none"
+            print(f"permission {prov}: through orca {pm['level']}; direct launch "
+                  f"{direct['level']} (flags: {flags})")
+        print("---")
+        print(wfspecialist.brief(contract, body))
+        return OK
+    try:
+        if args.rest[1] == "-":
+            text = sys.stdin.read()
+        else:
+            text = Path(args.rest[1]).read_text(encoding="utf-8")
+        doc = wfspecialist.load_result(text)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise Refused(f"cannot read result: {exc.__class__.__name__}") from None
+    except wfspecialist.SpecialistError as exc:
+        raise Refused(str(exc)) from None
+    errs = wfspecialist.check_result(contract, doc)
+    if not errs:
+        print(f"valid: {name} result")
+        return OK
+    for e in errs:
+        print(f"invalid: {e}")
+    if args.strict:
+        raise Refused(f"{name} result has {len(errs)} problem(s)")
+    return CHANGES
 
 
 # --------------------------------------------------------------------------- orca shortcuts
@@ -8705,6 +8775,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("task_id")
     p.add_argument("--home", help=argparse.SUPPRESS)
 
+    p = sub.add_parser("roles", help="list the specialist roles, show one (contract, route, "
+                                     "permissions, brief), or check a result payload")
+    p.add_argument("action", nargs="?", help="list (default), show or check")
+    p.add_argument("rest", nargs="*", help="show: ROLE; check: ROLE FILE|-")
+    p.add_argument("--agent", help="show: only this provider's permission line")
+    p.add_argument("--strict", action="store_true", help="check: refuse (exit 2) an invalid payload")
+    p.add_argument("--home", help=argparse.SUPPRESS)
+
     p = sub.add_parser("route", help="print the recommended agent, model and effort for a task "
                                      "kind (no model calls)")
     p.add_argument("kind", nargs="?", help=f"one of: {', '.join(ROUTES)} (or use --role, or the "
@@ -9154,7 +9232,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "discover": cmd_discover,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "metrics": cmd_metrics, "exec": cmd_exec, "inspect": cmd_inspect, "prune-artifacts": cmd_prune_artifacts, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
+                   "prompt": cmd_prompt, "roles": cmd_roles, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "metrics": cmd_metrics, "exec": cmd_exec, "inspect": cmd_inspect, "prune-artifacts": cmd_prune_artifacts, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
                    "review": cmd_review, "review-gate": cmd_review_gate,
                    "review-record": cmd_review_record, "install-extras": cmd_install_extras,
                    "prompt-cache": cmd_prompt_cache,
