@@ -897,7 +897,7 @@ class SkillContentTests(unittest.TestCase):
         # so every word costs tokens. Raise a budget only deliberately.
         budgets = {wf.RULES_FILE: 650,
                    wf.SKILLS_DIR / "task-sizing" / "SKILL.md": 900,
-                   wf.SKILLS_DIR / "task-handoff" / "SKILL.md": 750}
+                   wf.SKILLS_DIR / "task-handoff" / "SKILL.md": 650}
         for path, budget in budgets.items():
             words = len(path.read_text(encoding="utf-8").split())
             self.assertLessEqual(words, budget, f"{path.name}: {words} words")
