@@ -6201,6 +6201,8 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
             wanted["model"] = args.model
         ttl = getattr(args, "prompt_cache_ttl", None)
         kept = owned.get("promptCacheTtl")
+        if "promptCacheTtl" in owned and kept not in wfpcache.RETENTION["claude"][1]:
+            owned.pop("promptCacheTtl")  # an invalid record claims nothing: the value is the user's
         if ttl is None and isinstance(kept, str) and kept in wfpcache.RETENTION["claude"][1]:
             wanted["promptCacheTtl"] = kept  # a rerun keeps what it set (a bad record is dropped)
         elif ttl not in (None, "none"):

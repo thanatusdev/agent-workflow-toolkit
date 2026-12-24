@@ -351,6 +351,19 @@ class TtlFlagTests(tw.Base):
         self.install()
         self.assertIsNone(self.ttl())
 
+    def test_an_invalid_owned_record_does_not_claim_a_matching_value(self):
+        self.install("--prompt-cache-ttl", "1h")
+        owned = self.home / ".claude" / "agent-workflow" / "settings-owned.json"
+        doc = json.loads(owned.read_text())
+        doc["promptCacheTtl"] = "2h"
+        owned.write_text(json.dumps(doc))
+        s = json.loads(self.settings.read_text())
+        s["promptCacheTtl"] = "2h"
+        self.settings.write_text(json.dumps(s))
+        self.install()
+        self.assertEqual(self.ttl(), "2h")
+        self.assertNotIn("promptCacheTtl", json.loads(owned.read_text()))
+
     def test_a_value_the_user_set_is_kept(self):
         self.settings.write_text(json.dumps({"promptCacheTtl": "5m"}))
         out = self.install("--prompt-cache-ttl", "1h")
