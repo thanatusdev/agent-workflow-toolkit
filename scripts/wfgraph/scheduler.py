@@ -10,13 +10,14 @@ DEAD = ("failed", "blocked")
 
 
 class Scheduler:
-    """Tracks task status. Ready tasks come back in sorted ID order, never more than `cap`
-    running at once. A task with a failed or blocked dependency becomes blocked, never started."""
+    """Tracks task status. Ready tasks come back in sorted ID order (or lowest `priority` value
+    first, then ID, when a priority dict is set), never more than `cap` running at once. A task with a failed or blocked dependency becomes blocked, never started."""
 
-    def __init__(self, data: dict, cap: int):
+    def __init__(self, data: dict, cap: int, priority: dict | None = None):
         if cap < 1:
             raise ValueError("concurrency cap must be at least 1")
         self.cap = cap
+        self.priority = priority  # tid -> rank (lower starts first, default 0); None: ID order
         self.tasks = {t["id"]: t for t in data["tasks"]}
         self.deps = {i: list(t.get("depends_on", [])) for i, t in self.tasks.items()}
         self.status = {i: t.get("status", "pending") for i, t in self.tasks.items()}
@@ -88,16 +89,19 @@ class Scheduler:
 
     def _ready_within(self, skip: frozenset | set) -> list[str]:
         cand = self._ready - skip if skip else self._ready
-        return heapq.nsmallest(self._free(), cand)
+        prio = self.priority
+        if not prio:
+            return heapq.nsmallest(self._free(), cand)
+        return heapq.nsmallest(self._free(), cand, key=lambda i: (prio.get(i, 0), i))
 
     def ready(self, skip: frozenset | set = frozenset()) -> list[str]:
-        """Pending tasks whose dependencies are all done, sorted, within the free capacity
-        (held slots count as busy). Tasks in `skip` are passed over."""
+        """Pending tasks whose dependencies are all done, in priority then ID order, within the
+        free capacity (held slots count as busy). Tasks in `skip` are passed over."""
         self.propagate_blocked()
         return self._ready_within(skip)
 
     def start(self, tid: str, skip: frozenset | set = frozenset()) -> None:
-        """Start a task `ready(skip)` returned; pass the same `skip`."""
+        """Start a task `ready(skip)` returned; pass the same `skip` (and priority)."""
         self.propagate_blocked()
         cand = self._ready - skip if skip else self._ready
         if tid not in cand or (self._free() < len(cand) and tid not in self._ready_within(skip)):

@@ -7821,10 +7821,21 @@ def _release_slot(ctx: dict, scope: str, ledger: dict) -> dict:
     return ledger
 
 
-def _launch_order(data: dict, concurrency: int, launches: dict) -> list[str]:
+def _priority(data: dict, mode: str) -> dict | None:
+    """Start order inside a batch under the budget modes that ration launches: checkers (0)
+    before everything else (1). None in other modes, which keeps plain ID order."""
+    if mode not in ("reserve", "protective"):
+        return None
+    return {t["id"]: 0 if TASK_BUDGET_ROLES.get(t.get("role"), "implementer") in wfbudget.CHECKERS
+            else 1 for t in data["tasks"]}
+
+
+def _launch_order(data: dict, concurrency: int, launches: dict,
+                  priority: dict | None = None) -> list[str]:
     """The tasks in the order the scheduler starts them when every launch succeeds (the order a
-    dry run prints), so the budget preflight spends slots exactly as the run will."""
-    sched, order = wfgraph.Scheduler(data, concurrency), []
+    dry run prints), so the budget preflight spends slots exactly as the run will. `priority` is
+    the run's (`_priority`)."""
+    sched, order = wfgraph.Scheduler(data, concurrency, priority), []
     sched.propagate_blocked()
     while True:
         sched.bypass_false()  # a task whose static `when` is false never launches: no slot
@@ -8010,7 +8021,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             _metered_check(ctx, a, warned)  # a gate refusal comes before anything launches
         resolved = dict(data, tasks=[dict(t, status="done") if t.get("status") == "running" else t
                                      for t in data["tasks"]])  # recovered before new launches
-        for tid in _launch_order(resolved, args.concurrency, launches):
+        for tid in _launch_order(resolved, args.concurrency, launches,
+                                 _priority(resolved, ctx["mode"])):
             sim = _budget_check(ctx, scope, launches[tid]["role"], launches[tid]["agent"], tid,
                                 record=False, ledger=sim)
     except wfbudget.BudgetError as exc:
@@ -8054,7 +8066,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         """The task whose unknown launch holds the checkout `sel` names. A hold whose checkout
         could not be identified may be any checkout, so it holds them all."""
         return held.get(spot(sel)) or held.get(UNIDENTIFIED)
-    sched = wfgraph.Scheduler(data, args.concurrency)
+    sched = wfgraph.Scheduler(data, args.concurrency, _priority(data, ctx["mode"]))
     tasks = {t["id"]: t for t in data["tasks"]}
     stopped = False
     timedout: set = set()  # answered by the clock: never retried
@@ -8345,6 +8357,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             ctx = _budget_ctx(args, env, home, target)
             ctx["scope"] = scope
             sched.cap = min(args.concurrency, ctx["eff"]["concurrency"])
+            sched.priority = _priority(data, ctx["mode"])  # the mode may have changed
         skip = {i for i in launches if held and holder(selector[i])
                 or stale.intersection(tasks[i].get("depends_on", []))}  # never on stale work
         for tid, why_not in sched.bypass_false(findings_of).items():

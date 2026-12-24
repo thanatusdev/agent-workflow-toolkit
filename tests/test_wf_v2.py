@@ -437,5 +437,93 @@ for _name in [n for n in dir(tw.ProviderAdapterTests) if n.startswith("test_")]:
     setattr(ConditionRunTests, _name, None)
 
 
+class PriorityTests(unittest.TestCase):
+    """P3: budget-aware priority is a scheduler ordering; no priority is today's ID order."""
+
+    def graph(self, n, rng):
+        return tw.wf_data(*[tw.wf_task(f"t{i:02d}", [f"t{j:02d}" for j in range(i) if rng.random() < 0.25])
+                            for i in range(n)])
+
+    def drain(self, data, cap, prio):
+        sched, order = wf.wfgraph.Scheduler(data, cap, prio), []
+        while True:
+            batch = sched.ready()
+            if not batch:
+                return order
+            for t in batch:
+                sched.start(t)
+            order += batch
+            for t in batch:
+                sched.finish(t, True)
+
+    def test_no_priority_is_id_order_on_random_graphs(self):
+        rng = random.Random(65)
+        for _ in range(50):
+            data = self.graph(rng.randint(3, 12), rng)
+            cap = rng.randint(1, 4)
+            self.assertEqual(self.drain(data, cap, None), self.drain(data, cap, {}))
+
+    def test_checkers_start_first_within_the_cap(self):
+        data = tw.wf_data(tw.wf_task("a"), tw.wf_task("b"), tw.wf_task("c"), tw.wf_task("d"))
+        sched = wf.wfgraph.Scheduler(data, 2, {"a": 1, "b": 1, "c": 0, "d": 0})
+        got = sched.ready()
+        self.assertEqual(got, ["c", "d"])
+        for t in got:
+            sched.start(t)  # start accepts exactly what ready returned
+        with self.assertRaises(ValueError):
+            sched.start("a")
+
+    def test_priority_helper_by_mode(self):
+        data = tw.wf_data(tw.wf_task("w"), tw.wf_task("r", role="reviewer"),
+                          tw.wf_task("x", role="reconciler"), tw.wf_task("v", role="verifier"))
+        self.assertIsNone(wf._priority(data, "normal"))
+        for mode in ("reserve", "protective"):
+            self.assertEqual(wf._priority(data, mode), {"w": 1, "r": 0, "x": 0, "v": 0})
+
+    def test_launch_order_matches_the_runs_priority(self):
+        data = tw.wf_data(tw.wf_task("a-impl"), tw.wf_task("m-impl"), tw.wf_task("z-rev", role="reviewer"))
+        self.assertEqual(wf._launch_order(data, 1, {}), ["a-impl", "m-impl", "z-rev"])
+        prio = wf._priority(data, "reserve")
+        self.assertEqual(wf._launch_order(data, 1, {}, prio), ["z-rev", "a-impl", "m-impl"])
+        self.assertEqual(wf._launch_order(data, 2, {}, prio), ["z-rev", "a-impl", "m-impl"])
+
+
+class PriorityRunTests(tw.ProviderAdapterTests):
+    def wf_pri(self):
+        return self.write(tw.wf_data(
+            tw.wf_task("a-impl", provider="codex"),
+            tw.wf_task("z-rev", provider="codex", role="reviewer")))
+
+    def run_mode(self, mode):
+        self.in_tmp()
+        self.linked_checkouts()
+        if mode:
+            self.cli("usage", "--set-mode", mode, "--apply")
+        with mock.patch.object(wf, "_verify_done", lambda *a, **k: {"ok": True, "checks": []}):
+            return self.run_apply(self.wf_pri(), "done\n" * 2, None, "--concurrency", "1")
+
+    def test_reserve_launches_the_reviewer_first(self):
+        code, out = self.run_mode("reserve")
+        self.assertEqual(code, 0, out)
+        launches = self.launches()
+        self.assertIn("task z-rev", launches[0], out)
+        self.assertIn("task a-impl", launches[1], out)
+
+    def test_normal_mode_keeps_id_order(self):
+        code, out = self.run_mode(None)
+        self.assertEqual(code, 0, out)
+        self.assertIn("task a-impl", self.launches()[0], out)
+
+    def test_protective_still_refuses_non_checkers(self):
+        code, out = self.run_mode("protective")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("protective", out)
+        self.assertEqual(self.launches(), [])
+
+
+for _name in [n for n in dir(tw.ProviderAdapterTests) if n.startswith("test_")]:
+    setattr(PriorityRunTests, _name, None)
+
+
 if __name__ == "__main__":
     unittest.main()
