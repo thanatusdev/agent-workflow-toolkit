@@ -445,3 +445,138 @@ class AggregateTests(unittest.TestCase):
     def test_legacy_summarize_untouched(self):
         import wfreport
         self.assertEqual(wfreport.summarize([]), {"profiles": {}, "skipped": 0})
+
+
+class TranscriptTests(Base):
+    """`aw metrics --transcript` (issue #62, Part 3)."""
+
+    TEXT = "please use " + SECRET + " and ghp_" + "Z9y8" * 10
+
+    def setUp(self):
+        super().setUp()
+        self.state = self.tmp / "state"
+        self.file = self.state / "metrics" / "events.jsonl"
+        self.tr = self.tmp / "t.jsonl"
+
+    @staticmethod
+    def line(mid, model, when, inp=1, read=0, creation=0, out=0, side=False, sid="sess-1",
+             text=""):
+        return json.dumps({
+            "type": "assistant", "sessionId": sid, "timestamp": when, "isSidechain": side,
+            "message": {"id": mid, "model": model, "content": [{"type": "text", "text": text}],
+                        "usage": {"input_tokens": inp, "cache_read_input_tokens": read,
+                                  "cache_creation_input_tokens": creation,
+                                  "output_tokens": out}}})
+
+    def write(self, *lines):
+        self.tr.write_text("\n".join(lines) + "\n")
+
+    def ingest(self, *extra, apply=True):
+        return self.cli("metrics", "--task", "62", "--transcript", str(self.tr),
+                        *(("--apply",) if apply else ()), *extra)
+
+    def events(self):
+        return wfmstore.read(self.state, __import__("time").time())
+
+    def test_secret_text_never_stored(self):
+        self.write(self.line("a", "m-a", "2026-12-07T10:00:00Z", out=4, text=self.TEXT),
+                   json.dumps({"type": "user", "sessionId": "sess-1",
+                               "message": {"content": self.TEXT}}))
+        code, out = self.ingest()
+        self.assertEqual(code, 0, out)
+        raw = self.file.read_bytes()
+        self.assertNotIn(b"sk-ant", raw)
+        self.assertNotIn(b"ghp_", raw)
+        self.assertNotIn(b"sess-1", raw)
+        (ev,) = self.events()
+        self.assertLessEqual(set(ev), m.ALLOWED)
+        self.assertRegex(ev["source"], r"^claude:[0-9a-f]{16}$")
+
+    def test_duplicate_ids_keep_max_output(self):
+        self.write(self.line("a", "m", "2026-12-07T10:00:00Z", out=2),
+                   self.line("a", "m", "2026-12-07T10:00:00Z", out=9),
+                   self.line("a", "m", "2026-12-07T10:00:00Z", out=5))
+        self.ingest()
+        (ev,) = self.events()
+        self.assertEqual((ev["output_tokens"], ev["requests"], ev["raw_tokens"]), (9, 1, 10))
+
+    def test_two_models_and_midnight_give_four_events(self):
+        self.write(self.line("a", "m-a", "2026-12-07T23:59:00Z", inp=1, out=1),
+                   self.line("b", "m-b", "2026-12-07T23:59:30Z", inp=2, out=1),
+                   self.line("c", "m-a", "2026-12-08T00:01:00Z", inp=3, out=1),
+                   self.line("d", "m-b", "2026-12-08T00:02:00Z", inp=4, out=1))
+        code, out = self.ingest(apply=False)
+        self.assertEqual(code, 1, out)
+        self.assertIn("4 event(s)", out)
+        self.assertFalse(self.file.exists())
+        self.ingest()
+        evs = self.events()
+        self.assertEqual(len(evs), 4)
+        self.assertEqual(sum(e["raw_tokens"] for e in evs), 1 + 1 + 2 + 1 + 3 + 1 + 4 + 1)
+
+    def test_reingest_replaces_buckets_in_report(self):
+        self.write(self.line("a", "m", "2026-12-07T10:00:00Z", inp=10, out=1))
+        self.ingest()
+        self.write(self.line("a", "m", "2026-12-07T10:00:00Z", inp=10, out=1),
+                   self.line("b", "m", "2026-12-07T11:00:00Z", inp=20, out=2))
+        self.ingest()
+        self.assertEqual(len(self.events()), 2)
+        code, out = self.cli("report", "--by", "model", "--json")
+        self.assertEqual(code, 0, out)
+        (row,) = json.loads(out)["rows"]
+        self.assertEqual(row["raw_tokens"]["value"], 33)
+        self.assertEqual(row["requests"]["value"], 2)
+
+    def test_subagents_count_in_tokens_not_peak(self):
+        self.write(self.line("a", "m", "2026-12-07T10:00:00Z", inp=10, read=5, out=1),
+                   self.line("b", "m", "2026-12-07T10:01:00Z", inp=1000, side=True, out=1))
+        self.ingest()
+        (ev,) = self.events()
+        self.assertEqual((ev["input_tokens"], ev["peak_context"], ev["requests"]), (1010, 15, 2))
+        self.assertEqual(ev["duration_s"], 60)
+        self.assertNotIn("reasoning_tokens", ev)
+
+    def test_pure_no_sidechain_peak_and_single_call(self):
+        parsed = {"calls": [{"model": "m", "input": 1, "cache_read": 0, "cache_creation": 0,
+                             "output": 1, "ts": ts("2026-12-07"), "sidechain": True}],
+                  "session": None}
+        (ev,) = m.from_transcript(parsed, {"v": 1, "task": "t", "provider": "claude", "at": NOW},
+                                  "/some/path")
+        self.assertNotIn("peak_context", ev)
+        self.assertNotIn("duration_s", ev)
+
+    def test_calls_without_ts_join_first_bucket(self):
+        parsed = {"calls": [
+            {"model": "m", "input": 1, "cache_read": 0, "cache_creation": 0, "output": 0,
+             "ts": None, "sidechain": False},
+            {"model": "m", "input": 2, "cache_read": 0, "cache_creation": 0, "output": 0,
+             "ts": ts("2026-12-07"), "sidechain": False}], "session": "s"}
+        (ev,) = m.from_transcript(parsed, {"v": 1, "task": "t", "provider": "claude", "at": NOW},
+                                  "s")
+        self.assertEqual((ev["requests"], ev["input_tokens"]), (2, 3))
+
+    def test_flags_on_first_event_only(self):
+        self.write(self.line("a", "m-a", "2026-12-07T10:00:00Z"),
+                   self.line("b", "m-b", "2026-12-07T11:00:00Z"))
+        code, out = self.ingest("--role", "planner", "--validation", "pass", "--rework", "1")
+        self.assertEqual(code, 0, out)
+        evs = self.events()
+        self.assertEqual([("role" in e, "rework" in e) for e in evs], [(True, True), (False, False)])
+
+    def test_refusals(self):
+        self.write(self.line("a", "m", "2026-12-07T10:00:00Z"))
+        for extra in (("--provider", "codex"), ("--input-tokens", "5"), ("--requests", "1"),
+                      ("--peak-context", "1"), ("--duration-min", "1")):
+            code, out = self.ingest(*extra)
+            self.assertEqual(code, 2, (extra, out))
+        self.assertEqual(self.cli("metrics", "--transcript", str(self.tr), "--apply")[0], 2)
+        self.assertEqual(self.cli("metrics", "--task", "1", "--transcript",
+                                  str(self.tmp / "missing"), "--apply")[0], 2)
+        self.assertFalse(self.file.exists())
+
+    def test_session_parse(self):
+        import wfpcache
+        p = wfpcache.parse([self.line("a", "m", "2026-12-07T10:00:00Z", sid="S").encode()])
+        self.assertEqual(p["session"], "S")
+        self.assertEqual(p["calls"][0]["output"], 0)
+        self.assertIsNone(wfpcache.parse([])["session"])

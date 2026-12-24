@@ -106,6 +106,8 @@ run report --home "$H"
 echo; echo "### Local metrics: record one event (fake numbers), then a per-model view"
 run metrics --task 42 --provider codex --model gpt-demo --input-tokens 1200 --output-tokens 300 --raw-tokens 1500 --billable 0.4 --billable-unit usd --home "$H" --apply
 run report --by model --home "$H"
+printf '%s\n' '{"type":"assistant","sessionId":"demo","timestamp":"2026-12-07T10:00:00Z","message":{"id":"m1","model":"claude-demo","usage":{"input_tokens":50,"cache_read_input_tokens":900,"cache_creation_input_tokens":100,"output_tokens":40}}}' > "$T/demo-transcript.jsonl"
+run metrics --task 42 --transcript "$T/demo-transcript.jsonl" --home "$H"
 
 echo; echo "### exec and inspect: small output verbatim, big output as an excerpt plus an artifact"
 (cd "$T" && run exec -- echo "short output is shown as it is")

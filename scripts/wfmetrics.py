@@ -7,6 +7,8 @@ messages name the field and never echo the value.
 """
 from __future__ import annotations
 
+import datetime as dt
+import hashlib
 import json
 import math
 import re
@@ -138,4 +140,50 @@ def parse_lines(data: bytes, now: float) -> list:
             out.append(check_event(ev, now))
         except MetricsError as exc:
             raise MetricsError(f"line {n}: {exc}") from None
+    return out
+
+
+def from_transcript(parsed: dict, base: dict, session_key: str) -> list:
+    """One event per (model, UTC day) of a parsed Claude transcript (`wfpcache.parse`), main
+    thread and subagents together. `base` holds the fields every event shares (v, task, provider,
+    project...); `session_key` is the session id or the resolved path, hashed into `source` and
+    never stored. Calls without a time go into the first bucket. Nothing here reads message text."""
+    source = "claude:" + hashlib.sha256(session_key.encode("utf-8", "replace")).hexdigest()[:16]
+    calls = parsed.get("calls") or []
+    first_ts = next((c["ts"] for c in calls if c.get("ts") is not None), None)
+    buckets: dict = {}
+    for c in calls:
+        ts = c.get("ts")
+        day = (dt.datetime.fromtimestamp(ts, dt.timezone.utc).date().isoformat()
+               if ts is not None else None)
+        buckets.setdefault((c["model"], day), []).append(c)
+    if None in {d for _, d in buckets}:  # calls without ts join the first bucket
+        keys = sorted(buckets, key=lambda k: (k[1] is None, k[1] or "", k[0]))
+        dated = [k for k in keys if k[1] is not None]
+        for k in [k for k in keys if k[1] is None]:
+            target = next((d for d in dated if d[0] == k[0]), dated[0] if dated else None)
+            if target is not None:
+                buckets[target] = buckets[target] + buckets.pop(k)
+    out = []
+    for (model, day), group in sorted(buckets.items(), key=lambda kv: (kv[0][1] or "", kv[0][0])):
+        timed = [c["ts"] for c in group if c.get("ts") is not None]
+        ev = dict(base)
+        ev.update({
+            "model": model, "source": source,
+            "input_tokens": sum(c["input"] for c in group),
+            "cached_input_tokens": sum(c["cache_read"] for c in group),
+            "cache_creation_tokens": sum(c["cache_creation"] for c in group),
+            "output_tokens": sum(c.get("output", 0) for c in group),
+            "requests": len(group),
+            "at": timed[0] if timed else (first_ts if first_ts is not None else base.get("at")),
+        })
+        ev["raw_tokens"] = (ev["input_tokens"] + ev["cached_input_tokens"]
+                            + ev["cache_creation_tokens"] + ev["output_tokens"])
+        main = [c["input"] + c["cache_read"] + c["cache_creation"]
+                for c in group if not c.get("sidechain")]
+        if main:
+            ev["peak_context"] = max(main)
+        if len(timed) > 1:
+            ev["duration_s"] = max(timed) - min(timed)
+        out.append(ev)
     return out

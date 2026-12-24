@@ -4127,13 +4127,15 @@ def cmd_metrics(args, env: dict, home: Path) -> int:
                  "billable", "usage_unit", "billable_unit", "validation", "model", "role",
                  "profile", "at") if getattr(args, k, None) is not None}
         if not args.task:
-            if flags or args.provider or args.repo or args.apply:
+            if flags or args.provider or args.repo or args.apply or args.transcript:
                 raise Refused("--task is required to record an event")
             events = wfmstore.read(state, now)
             print(f"metrics store: {_visible(str(state.joinpath(*wfmstore.PATH_PARTS)))}")
             print(f"events: {len(events)}")
             print(f"schema v{wfmetrics.VERSION}")
             return OK
+        if args.transcript:
+            return _metrics_transcript(args, flags, state, now)
         if not args.provider:
             raise Refused("--provider is required to record an event")
         ev = {"v": wfmetrics.VERSION, "task": worktree_name(args.task), "provider": args.provider}
@@ -4172,6 +4174,63 @@ def cmd_metrics(args, env: dict, home: Path) -> int:
         return OK
     except (wfmetrics.MetricsError, wfmstore.StoreError) as exc:
         raise Refused(str(exc)) from None
+
+
+def _metrics_transcript(args, flags: dict, state: Path, now: float) -> int:
+    """`aw metrics --transcript PATH`: one event per (model, UTC day) from a Claude transcript.
+    Only counts, model names and times are read; message text never is."""
+    if args.provider not in (None, "claude"):
+        raise Refused("--transcript reads a Claude Code transcript: use --provider claude")
+    banned = [k for k in flags if k in wfmetrics.COUNTS and k != "rework"] + [
+        k for k in ("duration_min", "usage_delta", "billable", "usage_unit", "billable_unit",
+                    "model", "at") if k in flags]
+    if banned:
+        raise Refused("--transcript measures tokens, requests, peak context, duration, model and "
+                      "time itself: drop " + ", ".join("--" + k.replace("_", "-")
+                                                        for k in banned))
+    path = Path(args.transcript).expanduser()
+    try:
+        with open(path, "rb") as fh:
+            parsed = wfpcache.parse(fh)
+    except OSError as exc:
+        raise Refused(f"cannot read the transcript {_visible(str(path))}: "
+                      f"{_visible(exc.strerror or 'error')}") from None
+    if not parsed["calls"]:
+        raise Refused("the transcript has no usage records to ingest")
+    base = {"v": wfmetrics.VERSION, "task": worktree_name(args.task), "provider": "claude",
+            "at": now}
+    root = _repo_root(Path(args.repo) if args.repo else None)
+    base["project"] = _repo_tag(root)
+    if root is not None:
+        name = re.sub(r"[^A-Za-z0-9._-]", "_", root.name)[:64]
+        if name:
+            base["project_name"] = name
+    try:
+        key = parsed["session"] or str(path.resolve())
+    except OSError:
+        key = str(path)
+    events = wfmetrics.from_transcript(parsed, base, key)
+    extra = {k: flags[k] for k in ("role", "profile", "validation") if k in flags}
+    if "rework" in flags:
+        extra["rework"] = _metrics_number("--rework", flags["rework"], True)
+    events[0].update(extra)  # on the first event only, so they are not counted per model or day
+    for ev in events:
+        wfmetrics.check_event(ev, now)
+    totals: dict = {}
+    for ev in events:
+        t = totals.setdefault(ev["model"], [0, 0])
+        t[0] += ev["raw_tokens"]
+        t[1] += ev["requests"]
+    print(f"transcript: {len(events)} event(s) from {sum(t[1] for t in totals.values())} call(s)")
+    for model in sorted(totals):
+        print(_visible(f"  {model}: {totals[model][0]} raw tokens in {totals[model][1]} calls"))
+    if not args.apply:
+        print("dry run: nothing written (rerun with --apply)")
+        return CHANGES
+    dest = wfmstore.append(state, events, now)
+    print(f"recorded {len(events)} event(s) in {_visible(str(dest))}; ingesting the same "
+          "transcript again replaces these buckets in reports")
+    return OK
 
 
 START_MODELS = {"claude": "opusplan"}  # start's default when no --model: plan on Opus, build on Sonnet
@@ -8864,6 +8923,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--billable", metavar="X", help="billed amount; needs --billable-unit")
     p.add_argument("--billable-unit", dest="billable_unit", metavar="U")
     p.add_argument("--validation", help="pass or fail")
+    p.add_argument("--transcript", metavar="PATH", help="ingest a Claude Code transcript: one "
+                   "event per model and UTC day (needs --task; implies --provider claude)")
     p.add_argument("--apply", action="store_true", help="record the event (default: dry run)")
     p = common(sub.add_parser("usage", help="show launch budgets, ledgers and advisory provider "
                                             "quotas; set mode and quotas with --apply"),

@@ -67,17 +67,19 @@ def _epoch(text) -> float | None:
 
 
 def parse(lines: Iterable[bytes]) -> dict:
-    """{"calls", "compactions", "start", "skipped"}; see the issue's interface."""
+    """{"calls", "compactions", "start", "skipped", "session"}; see the issue's interface."""
     calls: list[dict] = []
     compactions: list[int] = []
-    seen: set = set()
+    seen: dict = {}  # message id -> index into calls
+    session = None
     start = None
     skipped = 0
     for raw in lines:
         want_ts = start is None and b'"timestamp"' in raw
         has_usage = b'"usage"' in raw
         boundary = b"compact_boundary" in raw
-        if not (want_ts or has_usage or boundary):
+        want_sid = session is None and b'"sessionId"' in raw
+        if not (want_ts or has_usage or boundary or want_sid):
             continue
         if len(raw) > MAX_LINE:
             skipped += 1
@@ -92,6 +94,8 @@ def parse(lines: Iterable[bytes]) -> dict:
             continue
         if want_ts:
             start = _epoch(rec.get("timestamp"))
+        if session is None and isinstance(rec.get("sessionId"), str) and rec["sessionId"]:
+            session = rec["sessionId"]
         if rec.get("type") == "system" and rec.get("subtype") == "compact_boundary":
             compactions.append(len(calls))
             continue
@@ -110,17 +114,25 @@ def parse(lines: Iterable[bytes]) -> dict:
         except ValueError:
             skipped += 1
             continue
+        try:
+            out = _count(usage.get("output_tokens"))
+        except ValueError:
+            out = 0
         if inp + read + creation == 0:
             continue
         ident = msg.get("id") or rec.get("requestId")
         if isinstance(ident, str) and ident:
-            if ident in seen:
-                continue  # one line per content block repeats the same usage
-            seen.add(ident)
+            if ident in seen:  # one line per content block repeats the same usage
+                call = calls[seen[ident]]
+                call["output"] = max(call["output"], out)  # output grows: keep the max, never sum
+                continue
+            seen[ident] = len(calls)
         calls.append({"model": model, "input": inp, "cache_read": read,
-                      "cache_creation": creation, "ts": _epoch(rec.get("timestamp")),
+                      "cache_creation": creation, "output": out,
+                      "ts": _epoch(rec.get("timestamp")),
                       "sidechain": rec.get("isSidechain") is True})
-    return {"calls": calls, "compactions": compactions, "start": start, "skipped": skipped}
+    return {"calls": calls, "compactions": compactions, "start": start, "skipped": skipped,
+            "session": session}
 
 
 def _totals(calls: list[dict]) -> dict:
