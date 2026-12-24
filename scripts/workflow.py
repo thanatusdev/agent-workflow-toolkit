@@ -42,6 +42,8 @@ try:
     import wfdiscover  # noqa: E402
     import wfowner  # noqa: E402
     import wfpcache  # noqa: E402
+    import wfmetrics  # noqa: E402
+    import wfmstore  # noqa: E402
     import wfreport  # noqa: E402
     import wfspill  # noqa: E402
     import wfgraph  # noqa: E402
@@ -4030,6 +4032,71 @@ def cmd_report(args, env: dict, home: Path) -> int:
             docs.append(None)
     print("\n".join(wfreport.render(wfreport.summarize(docs))))
     return OK
+
+
+def _metrics_number(flag: str, text: str, integer: bool):
+    """A numeric flag value; a bad one is refused by flag name, never echoed."""
+    try:
+        return int(text) if integer else float(text)
+    except ValueError:
+        raise Refused(f"{flag} must be {'an integer' if integer else 'a number'}")
+
+
+def cmd_metrics(args, env: dict, home: Path) -> int:
+    """Record one local metrics event entered by a person (nothing is estimated or read from a
+    provider). A dry run without --apply; the event is refused whole by wfmetrics.check_event."""
+    state = state_dir(home, env)
+    now = time.time()
+    try:
+        flags = {k: getattr(args, k) for k in (*wfmetrics.COUNTS, "duration_min", "usage_delta",
+                 "billable", "usage_unit", "billable_unit", "validation", "model", "role",
+                 "profile", "at") if getattr(args, k, None) is not None}
+        if not args.task:
+            if flags or args.provider or args.repo or args.apply:
+                raise Refused("--task is required to record an event")
+            events = wfmstore.read(state, now)
+            print(f"metrics store: {_visible(str(state.joinpath(*wfmstore.PATH_PARTS)))}")
+            print(f"events: {len(events)}")
+            print(f"schema v{wfmetrics.VERSION}")
+            return OK
+        if not args.provider:
+            raise Refused("--provider is required to record an event")
+        ev = {"v": wfmetrics.VERSION, "task": worktree_name(args.task), "provider": args.provider}
+        if args.at is not None:
+            at = wfbudget._parse_time(args.at)
+            if at is None:
+                raise Refused("--at is not an ISO 8601 time")
+            ev["at"] = at
+        else:
+            ev["at"] = now
+        root = _repo_root(Path(args.repo) if args.repo else None)
+        ev["project"] = _repo_tag(root)
+        if root is not None:
+            name = re.sub(r"[^A-Za-z0-9._-]", "_", root.name)[:64]
+            if name:
+                ev["project_name"] = name
+        for k in ("model", "role", "profile", "validation", "usage_unit", "billable_unit"):
+            if flags.get(k) is not None:
+                ev[k] = flags[k]
+        for k in wfmetrics.COUNTS:
+            if k in flags:
+                ev[k] = _metrics_number("--" + k.replace("_", "-"), flags[k], True)
+        for k in ("usage_delta", "billable"):
+            if k in flags:
+                ev[k] = _metrics_number("--" + k.replace("_", "-"), flags[k], False)
+        if "duration_min" in flags:
+            mins = _metrics_number("--duration-min", flags["duration_min"], False)
+            ev["duration_s"] = mins * 60
+        wfmetrics.check_event(ev, now)
+        if not args.apply:
+            print("event: " + _visible(" ".join(f"{k}={ev[k]}" for k in sorted(ev))))
+            print("dry run: nothing written (rerun with --apply)")
+            return CHANGES
+        path = wfmstore.append(state, [ev], now)
+        print(f"recorded 1 event in {_visible(str(path))}")
+        return OK
+    except (wfmetrics.MetricsError, wfmstore.StoreError) as exc:
+        raise Refused(str(exc)) from None
 
 
 START_MODELS = {"claude": "opusplan"}  # start's default when no --model: plan on Opus, build on Sonnet
@@ -8692,6 +8759,26 @@ def build_parser() -> argparse.ArgumentParser:
     common(sub.add_parser("report", help="launch counts per budget profile from the local "
                                          "ledgers; tokens and cost print as not measured"),
            targets=False)
+    p = common(sub.add_parser("metrics", allow_abbrev=False, help="record one local metrics "
+                              "event typed in by a person (dry run without --apply); no "
+                              "--task shows the store"), targets=False)
+    p.add_argument("--task", help="task id, e.g. 62 or #62")
+    p.add_argument("--provider", help="claude, codex, antigravity or gemini")
+    p.add_argument("--model")
+    p.add_argument("--role")
+    p.add_argument("--profile")
+    p.add_argument("--repo", help="repository whose id and name label the event (default: cwd)")
+    p.add_argument("--at", metavar="ISO8601", help="event time (default: now; naive is UTC)")
+    for key in wfmetrics.COUNTS:
+        p.add_argument("--" + key.replace("_", "-"), dest=key, metavar="N", help=f"{key} (integer)")
+    p.add_argument("--duration-min", dest="duration_min", metavar="X")
+    p.add_argument("--usage-delta", dest="usage_delta", metavar="X",
+                   help="advisory subscription usage change; needs --usage-unit")
+    p.add_argument("--usage-unit", dest="usage_unit", metavar="U")
+    p.add_argument("--billable", metavar="X", help="billed amount; needs --billable-unit")
+    p.add_argument("--billable-unit", dest="billable_unit", metavar="U")
+    p.add_argument("--validation", help="pass or fail")
+    p.add_argument("--apply", action="store_true", help="record the event (default: dry run)")
     p = common(sub.add_parser("usage", help="show launch budgets, ledgers and advisory provider "
                                             "quotas; set mode and quotas with --apply"),
                targets=False)
@@ -8859,7 +8946,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "discover": cmd_discover,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "prune-artifacts": cmd_prune_artifacts, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
+                   "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "metrics": cmd_metrics, "exec": cmd_exec, "inspect": cmd_inspect, "prune-artifacts": cmd_prune_artifacts, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
                    "review": cmd_review, "review-gate": cmd_review_gate,
                    "review-record": cmd_review_record, "install-extras": cmd_install_extras,
                    "prompt-cache": cmd_prompt_cache,
