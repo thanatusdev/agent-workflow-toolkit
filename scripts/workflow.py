@@ -2917,7 +2917,8 @@ BUDGET_CONFIG = Path("docs") / "agent" / "budget.json"  # optional repo override
 KIND_ROLES = {"plan": "planner", "plan-complex": "planner", "review": "reviewer"}
 TASK_BUDGET_ROLES = {"planner": "planner", "implementer": "implementer", "docs": "implementer",
                      "reviewer": "reviewer", "reconciler": "reconciler",
-                     "auditor": "reviewer"}
+                     "auditor": "reviewer", "scout": "planner", "verifier": "reviewer",
+                     "security-reviewer": "reviewer", "integration": "reconciler"}
 
 
 def _budget_dir(home: Path, env: dict) -> Path:
@@ -7238,7 +7239,8 @@ def cmd_validate(args, env: dict, home: Path) -> int:
 
 
 ROLE_KINDS = {"planner": "plan", "implementer": "feature", "reviewer": "review", "docs": "docs",
-              "reconciler": "feature"}
+              "reconciler": "feature", "scout": "docs", "verifier": "review",
+              "security-reviewer": "review", "integration": "feature"}
 LAUNCH_TIMEOUT_SECONDS = 120
 DOCTOR_SCHEMA_VERSION = 1  # bump when a key of `doctor --json` changes meaning or goes away
 
@@ -7269,6 +7271,8 @@ def _task_prompt(t: dict, by_id: dict | None = None, worktree: str | None = None
              if by_id and d in by_id and by_id[d].get("outputs")]
     if given:
         lines.append("Outputs of your dependencies: " + "; ".join(given))
+    if t.get("role") in wfspecialist.BUILTIN:
+        lines.append("\n" + _specialist(t["role"])[1])  # the role brief goes last (#64)
     return "\n".join(lines)
 
 
@@ -7297,7 +7301,12 @@ def _task_launch(t: dict, worktree: str | None, ctx: dict | None = None,
         effort = None
         if r["effort"]:
             notes.append("effort " + status.replace("not passed, ", "not passed: "))
-    cmd = _launch_cmd(selector, r["agent"], r["model"], effort, _task_prompt(t, by_id, worktree, where), json_out=True)
+    prompt = _task_prompt(t, by_id, worktree, where)
+    if t.get("role") in wfspecialist.READ_ONLY:
+        note = _specialist_note(_specialist(t["role"])[0], r["agent"])
+        if note:
+            notes.append(note)
+    cmd = _launch_cmd(selector, r["agent"], r["model"], effort, prompt, json_out=True)
     return {"id": t["id"], "agent": r["agent"], "cmd": cmd, "notes": notes,
             "role": TASK_BUDGET_ROLES.get(t.get("role"), "implementer"),
             # the model orca was told to use for a task that pins one; none when it was dropped
