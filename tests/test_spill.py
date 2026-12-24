@@ -1006,3 +1006,137 @@ class Prune(SpillBase):
         code, out = self.exec(script)
         self.assertEqual(code, 3, out)
         self.assertIn("WARNING: full output was NOT saved", out)
+
+    # --- review findings on 134650a ---
+    def old_log(self, root, tag="eeeeee", age=9):
+        d = Path(root) / "artifacts"
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / (self.aid(tag) + ".log")
+        f.write_text("x")
+        t = __import__("time").time() - age * 86400
+        os.utime(f, (t, t))
+        return f
+
+    def test_state_dir_path_is_derived_lexically_like_exec(self):
+        sub = self.tmp / "elsewhere" / "subdir"
+        sub.mkdir(parents=True)
+        (self.tmp / "link").symlink_to(sub)
+        foreign = self.old_log(self.tmp / "elsewhere" / "state")
+        own = self.old_log(self.tmp / "state", "aaaaaa")
+        self.env["AGENT_WORKFLOW_STATE_DIR"] = f"{self.tmp}/link/../state"
+        code, out = self.run_aw("prune-artifacts", "--older-than", "1", "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(foreign.exists())
+        self.assertFalse(own.exists())
+
+    def test_state_dir_swapped_before_open_is_refused(self):
+        self.old_log(self.state, "aaaaaa")
+        foreign = self.old_log(self.tmp / "foreign2")
+        real, done = os.open, []
+
+        def swap(path, *a, **kw):
+            if not done and "dir_fd" not in kw and Path(path) in (self.state, self.art):
+                done.append(1)
+                self.state.rename(self.tmp / "moved")
+                self.state.symlink_to(self.tmp / "foreign2")
+            return real(path, *a, **kw)
+
+        with mock.patch("os.open", swap):
+            code, out = self.run_aw("prune-artifacts", "--older-than", "1", "--apply")
+        self.assertEqual(code, 2, out)
+        self.assertTrue(foreign.exists())
+
+    def test_state_dir_swapped_after_open_deletes_nothing_foreign(self):
+        own = self.old_log(self.state, "aaaaaa")
+        foreign = self.old_log(self.tmp / "foreign2")
+        real, done = os.listdir, []
+
+        def swap(path=".", *a):
+            r = real(path, *a)
+            if not done:
+                done.append(1)
+                self.state.rename(self.tmp / "moved")
+                self.state.symlink_to(self.tmp / "foreign2")
+            return r
+
+        with mock.patch("os.listdir", swap):
+            code, out = self.run_aw("prune-artifacts", "--older-than", "1", "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(foreign.exists())
+        self.assertFalse((self.tmp / "moved" / "artifacts" / own.name).exists())
+
+    def test_without_descriptor_support_apply_refuses_and_dry_run_lists(self):
+        f = self.old_log(self.state)
+        with mock.patch.object(wf, "_PRUNE_FD", False):
+            code, out = self.run_aw("prune-artifacts", "--older-than", "1", "--apply")
+            self.assertEqual(code, 2, out)
+            self.assertTrue(f.exists())
+            code, out = self.run_aw("prune-artifacts", "--older-than", "1")
+            self.assertEqual(code, 1)
+            self.assertIn(f.name, out)
+
+    def test_entry_replaced_after_listing_is_not_removed(self):
+        for how in ("file", "fifo", "symlink", "refresh"):
+            with self.subTest(how):
+                shutil.rmtree(self.art, ignore_errors=True)
+                f = self.old_log(self.state)
+                outside = self.tmp / f"out-{how}"
+                outside.write_text("keep")
+                real, done = os.stat, []
+
+                def swap(path, *a, **kw):
+                    r = real(path, *a, **kw)
+                    if path == f.name and not done:
+                        done.append(1)
+                        if how == "refresh":
+                            os.utime(f)
+                        else:
+                            f.unlink()
+                            if how == "file":
+                                f.write_text("new")
+                            elif how == "fifo":
+                                os.mkfifo(f)
+                            else:
+                                f.symlink_to(outside)
+                    return r
+
+                with mock.patch("os.stat", swap):
+                    code, out = self.run_aw("prune-artifacts", "--older-than", "1", "--apply")
+                self.assertEqual(code, 0, out)
+                self.assertTrue(os.path.lexists(f))
+                self.assertEqual(outside.read_text(), "keep")
+                self.assertIn("kept 1 files", out)
+
+    def test_lookalike_names_do_not_qualify(self):
+        for n in ("２０２６0101T000000Z-cmd-abcdef.log", "20269999T000000Z-cmd-abcdef.log",
+                  "20260101T246000Z-cmd-abcdef.log", ".20260230T000000Z-cmd-abcdef.tmp"):
+            self.assertIsNone(wfspill.artifact_file_kind(n), n)
+        f = self.mk("20269999T000000Z-cmd-abcdef.log", 30)
+        code, out = self.run_aw("prune-artifacts", "--older-than", "1", "--apply")
+        self.assertEqual(code, 0)
+        self.assertTrue(f.exists())
+
+    def test_stat_error_is_reported_and_exit_1(self):
+        f = self.mk(self.aid("aaaaaa") + ".log", 30)
+        g = self.mk(self.aid("bbbbbb") + ".log", 30)
+        real = os.stat
+
+        def deny(path, *a, **kw):
+            if path == f.name:
+                raise PermissionError(errno.EACCES, "denied")
+            return real(path, *a, **kw)
+
+        with mock.patch("os.stat", deny):
+            code, out = self.run_aw("prune-artifacts", "--older-than", "1", "--apply")
+        self.assertEqual(code, 1)
+        self.assertIn("could not stat " + f.name, out)
+        self.assertTrue(f.exists())
+        self.assertFalse(g.exists())
+
+    def test_apply_must_be_spelled_out(self):
+        f = self.mk(self.aid("aaaaaa") + ".log", 30)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                self.run_aw("prune-artifacts", "--older-than", "1", "--a")
+        self.assertEqual(cm.exception.code, 2)
+        self.assertTrue(f.exists())
