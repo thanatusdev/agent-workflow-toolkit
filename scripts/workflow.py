@@ -6531,9 +6531,20 @@ def review_config_paths(top: Path, home: Path, env: dict) -> list[Path]:
     return [base / "agent-workflow" / "review.json", top / ".agent-workflow" / "review.json"]
 
 
-def _review_store(args, home: Path, env: dict):
+# The advisor's review is a separate Review instance with a fixed policy: 1 initial round and 2
+# follow-ups, and it never reads review.json.
+ADVISOR_COMPLEXITY = "complex"
+ADVISOR_STAGNATION = 2
+
+
+def _review_store(args, home: Path, env: dict, advisor: bool | None = None):
+    """The task's review store; the advisor's (`<state dir>/advisor/`) when `advisor` is true,
+    or when it is None and `--advisor` was given."""
+    if advisor is None:
+        advisor = bool(getattr(args, "advisor", False))
     try:
-        return wfreview.Store(state_dir(home, env), args.task_id)
+        return wfreview.Store(state_dir(home, env), args.task_id,
+                              dirname="advisor" if advisor else "reviews")
     except wfreview.ReviewError as exc:
         raise Refused(str(exc))
 
@@ -6575,10 +6586,13 @@ def _review_state(args, home: Path, env: dict, top: Path):
                           "run `git fetch` first)")
         scope = args.scope if args.scope is not None else (existing.scope if existing else "")
         cfg = {"overrides": {}, "stagnation": None, "sources": []}
-        if not existing:  # a stored review keeps the limits it started with
+        advisor = bool(getattr(args, "advisor", False))
+        if not existing and not advisor:  # a stored review keeps the limits it started with
             cfg = wfreview.load_config(review_config_paths(top, home, env))
 
         def new():
+            if advisor:  # fixed policy: no review.json, no --complexity
+                return wfreview.Review(ADVISOR_COMPLEXITY, stagnation=ADVISOR_STAGNATION)
             kw = {} if cfg["stagnation"] is None else {"stagnation": cfg["stagnation"]}
             return wfreview.Review(args.complexity, cfg["overrides"], **kw)
 
@@ -6674,6 +6688,39 @@ def _pairs(items: list[str], what: str) -> list[tuple]:
     return out
 
 
+def _screen_advisor(args, home: Path, env: dict, top: Path, state, findings: list,
+                    other_answers: bool) -> list:
+    """Run the advisor finding screen; print what it rejected or dropped. Refuses when every
+    finding was rejected and nothing else is being recorded (a round must not be spent on it)."""
+    try:
+        run, _ = _watch_git(top)
+        mb = run("merge-base", "HEAD", state.base).decode("utf-8", "replace").strip()
+        names = run("diff", "--name-status", "-z", "--no-renames", "--no-ext-diff",
+                    "--no-textconv", mb, "--", ".")
+        untracked = run("ls-files", "--others", "--exclude-standard", "-z")
+        tracked = run("ls-files", "-z", cap=wfdiscover.LISTING_BYTES)
+        if getattr(tracked, "truncated", False):
+            raise Refused("the tracked-file listing passed "
+                          f"{wfdiscover.LISTING_BYTES >> 20} MiB; the findings could not be "
+                          "checked, so nothing was recorded")
+        known = {p.decode("utf-8", "replace") for p in wfwatch.split_z(bytes(tracked))} | set(
+            wfwatch.changed(bytes(names), bytes(untracked)))
+        theirs = _review_store(args, home, env, advisor=False).peek()
+        other = [f["fingerprint"] for f in theirs.review.findings] if theirs else []
+        accepted, rejected, dropped = wfwatch.screen(findings, known, other)
+    except wfwatch.WatchError as exc:
+        raise Refused(str(exc)) from None
+    except wfreview.ReviewError as exc:
+        raise Refused(str(exc))
+    for label, items in (("rejected", rejected), ("dropped", dropped)):
+        for raw, why in items:
+            desc = raw.get("description") if isinstance(raw, dict) else raw
+            print(f"advisor finding {label} ({why}): {_visible(str(desc))[:120]}")
+    if rejected and not accepted and not other_answers:
+        raise Refused("every advisor finding was rejected; nothing recorded and no round spent")
+    return accepted
+
+
 def cmd_review_record(args, env: dict, home: Path) -> int:
     """Record a reviewer round and the implementer's answers. Dry run unless --apply."""
     top = Path(git_toplevel(Path.cwd()) or "")
@@ -6699,6 +6746,10 @@ def cmd_review_record(args, env: dict, home: Path) -> int:
             if state.lookup(wfreview.request_key(state, sha)):
                 raise Refused(f"a round for commit {sha[:9]} is already recorded; "
                               "recording it again would spend another round")
+            if getattr(args, "advisor", False):
+                data = dict(data, findings=_screen_advisor(
+                    args, home, env, top, state, data.get("findings", []),
+                    bool(resolves or rejects or settles)))
             out = rev.report(data.get("findings", []), sha=sha, verdicts=data.get("verdicts"))
             print(f"Round {rev.round}: " + ", ".join(f"{len(v)} {k}" for k, v in out.items() if v)
                   if any(out.values()) else f"Round {rev.round}: no findings")
@@ -6841,14 +6892,18 @@ def _watch_git(top):
 
 
 def _watch_base(args, home: Path, env: dict, top: Path) -> str:
-    """The base commit: --base, else the base stored in the task's review state."""
+    """The base commit: --base, else the base stored in the advisor state, else the one stored
+    in the task's review state."""
     base = args.base
     if not base:
         try:
-            existing = _review_store(args, home, env).peek()
+            for advisor in (True, False):
+                existing = _review_store(args, home, env, advisor=advisor).peek()
+                base = existing.base if existing else None
+                if base:
+                    break
         except wfreview.ReviewError as exc:
             raise Refused(str(exc))
-        base = existing.base if existing else None
     if not base:
         raise Refused("give --base REF, the commit the task started from")
     if base.startswith("-") or any(c.isspace() or not c.isprintable() for c in base):
@@ -9282,6 +9337,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--resolve", action="append", default=[], metavar="ID=COMMIT")
     p.add_argument("--reject", action="append", default=[], metavar="ID=WHY")
     p.add_argument("--settle", action="append", default=[], metavar="ID=accept|reopen")
+    p.add_argument("--advisor", action="store_true", help="record into the advisor's own state "
+                   "(fixed 3-round policy), after screening the findings for evidence")
     p.add_argument("--apply", action="store_true", help="write the state (default: dry run)")
     p = sub.add_parser("watchdog", help="run the deterministic risk detectors; no AI call "
                        "(writes the failure history only with --apply)")
