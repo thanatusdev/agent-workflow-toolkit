@@ -180,6 +180,18 @@ class ReviewRegressionTests(HookCase):
         self.assertIn("--password", line)
         self.assertIn("next", line)
 
+    def test_a_secret_flag_after_a_flag_with_auth_in_its_value_still_hides_its_value(self):
+        for argv, secrets in ((["--mode=auth", "--password", "fixture", "next"], ["fixture"]),
+                              (["--password", "--token", "fixture1", "next"], ["fixture1"]),
+                              (["--password", "fixture2", "--token", "fixture3", "next"],
+                               ["fixture2", "fixture3"])):
+            line = h.describe_dry({"name": "p", "event": "pre-launch", "timeout_seconds": 10,
+                                   "argv": ["/opt/policy", *argv]})
+            for sec in secrets:
+                self.assertNotIn(sec, line)
+            self.assertIn("--mode=auth" if "--mode=auth" in argv else "next", line)
+            self.assertTrue(line.split("would run ")[1].split(" (timeout")[0].endswith("next"))
+
     def test_names_refuse_a_trailing_newline(self):
         doc = {"version": 1, "hooks": [{"name": "pol\n", "event": "pre-launch",
                                         "argv": ["/opt/policy"]}]}

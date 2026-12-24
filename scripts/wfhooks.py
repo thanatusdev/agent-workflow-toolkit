@@ -160,15 +160,15 @@ def redact_argv(argv: list) -> list:
     out, hide_next = list(argv[:1]), False  # argv[0] is a path, shown as is
     for a in argv[1:]:
         key, eq, val = a.partition("=")
-        if hide_next:
-            out.append(REDACTED)
-            hide_next = False
-        elif _looks_secret(a) or (eq and (_looks_secret(key) or _looks_secret(val)
-                                          or (_SECRET_KEY.search(key) and not a.startswith("=")))):
+        if hide_next or _looks_secret(a) or (eq and (_looks_secret(key) or _looks_secret(val)
+                                                     or (_SECRET_KEY.search(key)
+                                                         and not a.startswith("=")))):
             out.append(REDACTED)
         else:
             out.append(a)
-            hide_next = a.startswith("-") and bool(_SECRET_KEY.search(a))
+        # only a bare flag (no `=`) that names a secret takes the next argument as its value,
+        # whether or not the flag itself was shown, so a redaction never cancels the next one
+        hide_next = a.startswith("-") and not eq and bool(_SECRET_KEY.search(a))
     return out
 
 
