@@ -5,6 +5,11 @@ anywhere the toolkit can read, so they are always "not measured"; nothing here e
 a saving. No task id, repo path or prompt text is returned, only counts."""
 from __future__ import annotations
 
+import datetime
+import re
+
+import wfmetrics
+
 NOT_MEASURED = "not measured"
 PROFILES = ("eco", "balanced", "deep")
 ROLES = ("planner", "implementer", "reviewer", "reconciler", "retry")
@@ -63,3 +68,196 @@ def render(summary: dict) -> list[str]:
               "  Providers do not expose these to the toolkit, so no saving is claimed. "
               "See README, Measuring."]
     return lines
+
+
+# ---- metrics view (issue #62, Part 2): events from the local store plus ledger launches ----
+SUM_COUNTS = tuple(k for k in wfmetrics.COUNTS if k != "peak_context")
+
+
+def _pat(key: str, value) -> bool:
+    return isinstance(value, str) and bool(wfmetrics.PATTERNS[key].fullmatch(value))
+
+
+def _sanitize_name(name) -> str | None:
+    out = re.sub(r"[^A-Za-z0-9._-]", "_", name if isinstance(name, str) else "")[:64]
+    return out or None
+
+
+def ledger_launches(ledgers: list, task_name) -> list:
+    """Row inputs from the ledgers, `[(file name, doc)]`: one per launch entry. Nothing is
+    read that the legacy view does not read; values outside their patterns become `other`.
+    `task_name` is workflow.worktree_name, passed in to keep this module pure."""
+    out = []
+    for fname, doc in ledgers:
+        if not isinstance(doc, dict) or not isinstance(doc.get("launches"), list):
+            continue
+        m = re.search(r"@([0-9a-f]{8})\.json$", fname if isinstance(fname, str) else "")
+        project = m.group(1) if m else "norepo"
+        repo = doc.get("repo")
+        name = _sanitize_name(re.split(r"[\\/]", repo.rstrip("/\\"))[-1]) \
+            if isinstance(repo, str) and repo else None
+        for e in doc["launches"]:
+            if not isinstance(e, dict):
+                continue
+            try:
+                task = task_name(str(e.get("task")))
+            except Exception:  # an unusable task name is not worth failing a read-only report
+                task = None
+            prof = e.get("profile", doc.get("profile"))
+            row = {"task": task if _pat("task", task) else "other",
+                   "provider": e.get("agent") if e.get("agent") in wfmetrics.PROVIDERS else "other",
+                   "role": e.get("role") if e.get("role") in wfmetrics.ROLES else "other",
+                   "profile": prof if prof in wfmetrics.PROFILES else "other",
+                   "model": "unknown", "project": project, "launches": 1}
+            if name:
+                row["project_name"] = name
+            at = e.get("at")
+            if isinstance(at, (int, float)) and not isinstance(at, bool) and at == at \
+                    and abs(at) < 4e9:
+                row["at"] = at
+            out.append(row)
+    return out
+
+
+def _day(at) -> str:
+    if at is None:
+        return "unknown"
+    return datetime.datetime.fromtimestamp(at, datetime.timezone.utc).strftime("%Y-%m-%d")
+
+
+def _week(at) -> str:
+    if at is None:
+        return "unknown"
+    iso = datetime.datetime.fromtimestamp(at, datetime.timezone.utc).isocalendar()
+    return f"{iso[0]}-W{iso[1]:02d}"
+
+
+def aggregate(events: list, launches: list, by: list, filters: dict, since: str | None,
+              until: str | None) -> list:
+    """Rows keyed by `by` (provider is always a key, so nothing is summed across providers).
+    `since`/`until` are UTC `YYYY-MM-DD`, inclusive. A source-tagged event (Part 3) counts only
+    as the last line for its (source, model, day)."""
+    by = list(by) + (["provider"] if "provider" not in by else [])
+    last = {}
+    for i, ev in enumerate(events):
+        if "source" in ev:
+            last[(ev["source"], ev.get("model"), _day(ev.get("at")))] = i
+    items = [(ev, True) for i, ev in enumerate(events)
+             if "source" not in ev or last[(ev["source"], ev.get("model"), _day(ev.get("at")))] == i]
+    items += [(la, False) for la in launches]
+    names, groups = {}, {}
+    for it, is_event in items:
+        at = it.get("at")
+        day = _day(at)
+        if since and (day == "unknown" or day < since) or until and (day == "unknown" or day > until):
+            continue
+        vals = {k: it.get(k) or "unknown" for k in wfmetrics.DIMS}
+        vals["day"], vals["week"] = day, _week(at)
+        if any(vals.get(k) != v for k, v in filters.items() if k != "project") or (
+                "project" in filters and filters["project"] not in
+                (it.get("project"), it.get("project_name"))):
+            continue
+        if it.get("project_name"):
+            names[it.get("project")] = it["project_name"]
+        key = tuple(vals[k] for k in by)
+        g = groups.setdefault(key, {"events": [], "launches": 0})
+        if is_event:
+            g["events"].append(it)
+        else:
+            g["launches"] += it.get("launches", 1)
+    rows = []
+    for key in sorted(groups):
+        g = groups[key]
+        evs = g["events"]
+        row = {"key": dict(zip(by, key)), "events": len(evs),
+               "launches": g["launches"] or None}
+        if "project" in row["key"] and row["key"]["project"] in names:
+            row["project_name"] = names[row["key"]["project"]]
+        for k in (*SUM_COUNTS, "duration_s"):
+            vs = [e[k] for e in evs if k in e]
+            row[k] = {"value": sum(vs), "observed": len(vs)} if vs else None
+        vs = [e["peak_context"] for e in evs if "peak_context" in e]
+        row["peak_context"] = {"value": max(vs), "observed": len(vs)} if vs else None
+        passed = sum(1 for e in evs if e.get("validation") == "pass")
+        failed = sum(1 for e in evs if e.get("validation") == "fail")
+        row["validation"] = {"pass": passed, "fail": failed} if passed + failed else None
+        for amount, unit in wfmetrics.UNIT_OF.items():
+            per = {}
+            for e in evs:
+                if amount in e:
+                    d = per.setdefault(e[unit], {"unit": e[unit], "value": 0, "observed": 0})
+                    d["value"] += e[amount]
+                    d["observed"] += 1
+            row["usage" if amount == "usage_delta" else "billable"] = \
+                [per[u] for u in sorted(per)] or None
+        rows.append(row)
+    return rows
+
+
+def _fmt(x) -> str:
+    return str(x) if isinstance(x, int) else format(x, ".10g")
+
+
+def _cov(d: dict, n: int) -> str:
+    return f" ({d['observed']} of {n} events)" if d["observed"] < n else ""
+
+
+def _line(label: str, d, n: int) -> str:
+    return f"{label}: {wfmetrics.NOT_MEASURED}" if d is None else \
+        f"{label}: {_fmt(d['value'])}{_cov(d, n)}"
+
+
+def _period_text(period: dict) -> str:
+    if not period or not (period.get("since") or period.get("until")):
+        return ""
+    return f"; {period.get('since') or 'start'} to {period.get('until') or 'now'}"
+
+
+def render_metrics(rows: list, by: list, period: dict) -> list:
+    keys = list(by) + (["provider"] if "provider" not in by else [])
+    out = [f"Metrics by {', '.join(keys)} (UTC; local store and launch ledgers; per provider, "
+           f"never summed across providers{_period_text(period)}):"]
+    if not rows:
+        return out + ["  no events recorded"]
+    for r in rows:
+        title = ", ".join(f"{k} {v}" for k, v in r["key"].items())
+        if r.get("project_name"):
+            title += f" ({r['project_name']})"
+        n = r["events"]
+        out.append(f"  {title}")
+        out.append(f"    events: {n}")
+        out.append("    launches: " + (_fmt(r["launches"]) if r["launches"]
+                                       else wfmetrics.NOT_MEASURED + " (aw sees only its own launches)"))
+        out.append("    " + _line("raw processed tokens", r["raw_tokens"], n))
+        parts = (("input", "input_tokens"), ("cached input", "cached_input_tokens"),
+                 ("cache creation", "cache_creation_tokens"), ("output", "output_tokens"),
+                 ("reasoning", "reasoning_tokens"))
+        out.append("    input / cached input / cache creation / output / reasoning: " + " / ".join(
+            wfmetrics.NOT_MEASURED if r[k] is None else _fmt(r[k]["value"]) + (
+                f" ({r[k]['observed']} of {n})" if r[k]["observed"] < n else "")
+            for _, k in parts))
+        for label, k in (("peak context", "peak_context"), ("requests", "requests"),
+                         ("duration (s)", "duration_s"), ("rework", "rework")):
+            out.append("    " + _line(label, r[k], n))
+        v = r["validation"]
+        out.append("    validation: " + (wfmetrics.NOT_MEASURED if v is None
+                                         else f"{v['pass']} pass, {v['fail']} fail"))
+        for label, k in (("billable", "billable"), ("usage delta (advisory)", "usage")):
+            if r[k] is None:
+                out.append(f"    {label}: {wfmetrics.NOT_MEASURED}")
+            for d in r[k] or []:
+                out.append(f"    {label}: {_fmt(d['value'])} {d['unit']}{_cov(d, n)}")
+    return out
+
+
+def metrics_json(rows: list, by: list, period: dict) -> dict:
+    def clean(x):
+        if isinstance(x, float):
+            return round(x, 6)
+        if isinstance(x, dict):
+            return {k: clean(v) for k, v in x.items()}
+        if isinstance(x, list):
+            return [clean(v) for v in x]
+        return x
+    keys = list(by) + (["provider"] if "provider" not in by else [])
+    return {"version": 1, "by": keys, "period": dict(period or {}), "rows": clean(rows)}

@@ -263,3 +263,185 @@ class CliTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def ts(day, hour=12):
+    import datetime
+    y, mo, d = (int(x) for x in day.split("-"))
+    return datetime.datetime(y, mo, d, hour, tzinfo=datetime.timezone.utc).timestamp()
+
+
+class ReportViewTests(Base):
+    """`aw report` with a metrics flag (issue #62, Part 2): events plus ledger launches."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = self.tmp / "state"
+        self.file = self.state / "metrics" / "events.jsonl"
+        def ev(at, **kw):
+            e = {"v": 1, "at": at, "task": "issue-1", "provider": "claude", "project": "01234567",
+                 "project_name": "proj"}
+            e.update(kw)
+            return e
+        self.events = [
+            ev(ts("2026-12-07"), model="m-a", input_tokens=10, cached_input_tokens=5,
+               raw_tokens=100, peak_context=50, billable=2, billable_unit="usd",
+               validation="pass", requests=3),
+            ev(ts("2026-12-08"), model="m-a", input_tokens=20, raw_tokens=200, peak_context=80,
+               billable=1.5, billable_unit="eur"),
+            ev(ts("2026-12-15", 9), provider="codex", model="m-b", raw_tokens=40,
+               usage_delta=30, usage_unit="pct-5h"),
+            ev(ts("2026-12-15", 10), model="m-b", raw_tokens=7, validation="fail",
+               project="89abcdef", project_name="other", task="issue-2"),
+        ]
+        wfmstore.append(self.state, self.events, NOW + 10 ** 9)
+        d = self.state / "budget" / "ledgers"
+        d.mkdir(parents=True)
+        (d / "issue-1@01234567.json").write_text(json.dumps({
+            "profile": "eco", "repo": "/secret/place/proj",
+            "launches": [{"role": "implementer", "agent": "claude", "task": "1",
+                          "at": ts("2026-12-07")},
+                         {"role": "reviewer", "agent": "codex", "task": "1", "at": 5},
+                         "junk", {"role": "x", "agent": "weird", "task": "1"}]}))
+
+    def rep(self, *a):
+        code, out = self.cli("report", *a)
+        return code, out
+
+    def rows(self, *a):
+        code, out = self.rep(*a, "--json")
+        self.assertEqual(code, 0, out)
+        return json.loads(out)["rows"]
+
+    def test_weekly_sums_and_peak(self):
+        rows = {(r["key"]["week"], r["key"]["provider"]): r for r in self.rows("--weekly", "--since", "2026-12-01")}
+        w50 = rows[("2026-W50", "claude")]
+        self.assertEqual(w50["raw_tokens"], {"value": 300, "observed": 2})
+        self.assertEqual(w50["input_tokens"], {"value": 30, "observed": 2})
+        self.assertEqual(w50["peak_context"], {"value": 80, "observed": 2})
+        self.assertEqual(w50["requests"], {"value": 3, "observed": 1})
+        self.assertEqual(w50["input_tokens"]["observed"], 2)
+        self.assertEqual(w50["launches"], 1)
+        self.assertEqual(rows[("2026-W51", "claude")]["raw_tokens"]["value"], 7)
+        self.assertEqual(rows[("2026-W51", "codex")]["raw_tokens"]["value"], 40)
+        self.assertEqual(rows[("2026-W51", "codex")]["usage"],
+                         [{"unit": "pct-5h", "value": 30, "observed": 1}])
+
+    def test_daily_buckets(self):
+        rows = {(r["key"]["day"], r["key"]["provider"]): r for r in self.rows("--daily", "--since", "2026-12-01")}
+        self.assertEqual(rows[("2026-12-07", "claude")]["raw_tokens"]["value"], 100)
+        self.assertEqual(rows[("2026-12-08", "claude")]["raw_tokens"]["value"], 200)
+        self.assertEqual(rows[("2026-12-15", "claude")]["raw_tokens"]["value"], 7)
+
+    def test_by_project_keeps_providers_apart(self):
+        rows = self.rows("--by", "project")
+        self.assertTrue(all("provider" in r["key"] for r in rows))
+        p1 = [r for r in rows if r["key"]["project"] == "01234567"]
+        self.assertEqual({r["key"]["provider"] for r in p1}, {"claude", "codex", "other"})
+        claude = [r for r in p1 if r["key"]["provider"] == "claude"][0]
+        self.assertEqual(claude["raw_tokens"]["value"], 300)
+        code, out = self.rep("--by", "project")
+        self.assertNotRegex(out, r"claude.*codex|codex.*claude")
+
+    def test_units_never_merge(self):
+        code, out = self.rep("--by", "project", "--project", "proj", "--provider", "claude")
+        self.assertEqual(code, 0, out)
+        self.assertIn("billable: 2 usd (1 of 2 events)", out)
+        self.assertIn("billable: 1.5 eur (1 of 2 events)", out)
+        self.assertNotIn("3.5", out)
+
+    def test_coverage_and_not_measured(self):
+        code, out = self.rep("--by", "project", "--provider", "claude", "--project", "proj")
+        self.assertIn("requests: 3 (1 of 2 events)", out)
+        self.assertIn("5 (1 of 2) / not measured / not measured / not measured", out)
+        self.assertIn("rework: not measured", out)
+        self.assertIn("usage delta (advisory): not measured", out)
+        # a launch count of 0 is not measured, never 0
+        code, out = self.rep("--by", "task", "--task", "2")
+        self.assertIn("launches: not measured", out)
+        self.assertNotIn("launches: 0", out)
+
+    def test_filters_narrow(self):
+        self.assertEqual({r["key"]["provider"] for r in self.rows("--provider", "codex")}, {"codex"})
+        self.assertEqual({r["key"]["provider"] for r in self.rows("--by", "model", "--model", "m-b")}, {"claude", "codex"})
+        rows = self.rows("--by", "task", "--task", "issue-2")
+        self.assertEqual([r["key"]["task"] for r in rows], ["issue-2"])
+        self.assertEqual(self.rows("--role", "reviewer", "--by", "role")[0]["launches"], 1)
+        rows = self.rows("--by", "day", "--since", "2026-12-08", "--until", "2026-12-08")
+        self.assertEqual([r["key"]["day"] for r in rows], ["2026-12-08"])
+
+    def test_launches_from_ledgers(self):
+        rows = self.rows("--by", "role,profile")
+        keys = {(r["key"]["role"], r["key"]["profile"], r["key"]["provider"]): r["launches"] for r in rows}
+        self.assertEqual(keys[("implementer", "eco", "claude")], 1)
+        self.assertEqual(keys[("reviewer", "eco", "codex")], 1)
+        self.assertEqual(keys[("other", "eco", "other")], 1)
+        code, out = self.rep("--by", "day")
+        self.assertIn("day unknown", out)  # a launch with no time still counts
+
+    def test_json_round_trips_and_is_versioned(self):
+        code, out = self.rep("--weekly", "--json")
+        doc = json.loads(out)
+        self.assertEqual((doc["version"], doc["by"][:2]), (1, ["week", "provider"]))
+        self.assertEqual(json.loads(json.dumps(doc)), doc)
+        self.assertIsNone(doc["rows"][0]["reasoning_tokens"])
+
+    def test_empty(self):
+        code, out = self.rep("--by", "task", "--task", "nothing-here")
+        self.assertEqual(code, 0)
+        self.assertIn("no events recorded", out)
+
+    def test_bad_input_exits_2_without_echo(self):
+        for args in (("--by", "bogus"), ("--provider", SECRET), ("--model", SECRET),
+                     ("--since", "2026-13-40"), ("--since", "yesterday"), ("--role", "zzz"),
+                     ("--since", "2026-12-09", "--until", "2026-12-01")):
+            code, out = self.rep(*args)
+            self.assertEqual(code, 2, args)
+            self.assertNotIn(SECRET, out)
+        with self.assertRaises(SystemExit):
+            self.cli("report", "--daily", "--weekly")
+
+    def test_bad_store_refuses_metrics_but_not_plain_report(self):
+        self.file.write_bytes(self.file.read_bytes() + b"{torn")
+        code, out = self.rep("--weekly")
+        self.assertEqual(code, 2, out)
+        code, out = self.rep()
+        self.assertEqual(code, 0, out)
+        self.assertIn("Launches per budget profile", out)
+        self.file.unlink()
+        target = self.tmp / "elsewhere"
+        target.write_text("x")
+        self.file.symlink_to(target)
+        self.assertEqual(self.rep("--weekly")[0], 2)
+        self.assertEqual(self.rep()[0], 0)
+        self.assertEqual(target.read_text(), "x")
+
+    def test_writes_nothing_and_hides_paths(self):
+        before = sorted((str(p), p.stat().st_mtime_ns) for p in self.state.rglob("*"))
+        for a in (("--weekly",), ("--by", "task"), ("--json",)):
+            code, out = self.rep(*a)
+            self.assertEqual(code, 0, out)
+            self.assertNotIn("/secret", out)
+        self.assertEqual(before, sorted((str(p), p.stat().st_mtime_ns) for p in self.state.rglob("*")))
+
+    def test_plain_report_has_no_task_ids(self):
+        code, out = self.rep()
+        self.assertNotIn("issue-1", out)
+        self.assertNotIn("proj", out)
+
+
+class AggregateTests(unittest.TestCase):
+    def test_source_dedupe_keeps_the_last_line_per_bucket(self):
+        import wfreport
+        src = "claude:0123456789abcdef"
+        evs = [good(source=src, model="m", at=ts("2026-12-07"), raw_tokens=10),
+               good(source=src, model="m", at=ts("2026-12-07", 13), raw_tokens=25),
+               good(source=src, model="m", at=ts("2026-12-08"), raw_tokens=5),
+               {k: v for k, v in good(model="m", at=ts("2026-12-07"), raw_tokens=1).items()
+                if k != "source"}]
+        (row,) = wfreport.aggregate(evs, [], ["model"], {}, None, None)
+        self.assertEqual(row["raw_tokens"], {"value": 31, "observed": 3})
+
+    def test_legacy_summarize_untouched(self):
+        import wfreport
+        self.assertEqual(wfreport.summarize([]), {"profiles": {}, "skipped": 0})

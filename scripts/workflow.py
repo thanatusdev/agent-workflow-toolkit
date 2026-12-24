@@ -4021,15 +4021,90 @@ def cmd_discover(args, env: dict, home: Path) -> int:
     return OK
 
 
+REPORT_FILTERS = ("project", "task", "provider", "model", "role", "profile")
+REPORT_METRICS_FLAGS = (*REPORT_FILTERS, "by", "since", "until")
+
+
+def _report_date(flag: str, text: str) -> str:
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        raise Refused(f"{flag} must be a date as YYYY-MM-DD")
+    try:
+        return dt.date.fromisoformat(text).isoformat()
+    except ValueError:
+        raise Refused(f"{flag} must be a date as YYYY-MM-DD")
+
+
+def _report_metrics(args, env: dict, home: Path, ledgers: list) -> int:
+    """The metrics view: events from the local store plus launches from the ledgers. Read-only."""
+    keys = [k for part in (args.by or "").split(",") for k in [part.strip()] if part]
+    if args.by is not None and not keys:
+        raise Refused("--by needs at least one key")
+    for k in keys:
+        if k not in wfmetrics.GROUP_KEYS:
+            raise Refused(f"--by key must be one of {', '.join(wfmetrics.GROUP_KEYS)}")
+    lead = "day" if args.daily else "week" if args.weekly else None
+    if lead and lead not in keys:
+        keys.insert(0, lead)
+    if len(set(keys)) != len(keys):
+        raise Refused("--by repeats a key")
+    filters = {}
+    for k in REPORT_FILTERS:
+        v = getattr(args, k)
+        if v is None:
+            continue
+        if k == "task":
+            v = worktree_name(v)
+        if k == "provider":
+            ok = v in wfmetrics.PROVIDERS
+        elif k == "role":
+            ok = v in wfmetrics.ROLES
+        elif k == "profile":
+            ok = v in wfmetrics.PROFILES
+        elif k == "project":
+            ok = any(wfmetrics.PATTERNS[n].fullmatch(v) for n in ("project", "project_name"))
+        else:
+            ok = bool(wfmetrics.PATTERNS[k].fullmatch(v))
+        if not ok or wfmetrics._secret(v):
+            raise Refused(f"--{k} does not match its pattern or known values")
+        filters[k] = v
+    since = _report_date("--since", args.since) if args.since else None
+    until = _report_date("--until", args.until) if args.until else None
+    today = dt.datetime.now(dt.timezone.utc).date()
+    if since is None and lead == "day":
+        since = (today - dt.timedelta(days=14)).isoformat()
+    elif since is None and lead == "week":
+        since = (today - dt.timedelta(days=today.weekday() + 49)).isoformat()
+    if since and until and since > until:
+        raise Refused("--since is after --until")
+    try:
+        events = wfmstore.read(state_dir(home, env), time.time())
+    except (wfmetrics.MetricsError, wfmstore.StoreError) as exc:
+        raise Refused(str(exc)) from None
+    launches = wfreport.ledger_launches(ledgers, worktree_name)
+    rows = wfreport.aggregate(events, launches, keys, filters, since, until)
+    period = {"since": since, "until": until}
+    if args.json:
+        print(json.dumps(wfreport.metrics_json(rows, keys, period), indent=2, sort_keys=True))
+    else:
+        print("\n".join(_visible(x) for x in wfreport.render_metrics(rows, keys, period)))
+    return OK
+
+
 def cmd_report(args, env: dict, home: Path) -> int:
-    """Read-only: launch counts per profile from the ledgers; nothing is estimated."""
+    """Read-only: launch counts per profile from the ledgers (the legacy view, byte-identical
+    without flags), or with any metrics flag the local metrics store plus the ledgers."""
     ledgers_dir = _budget_dir(home, env) / "ledgers"
-    docs = []
+    docs, named = [], []
     for f in sorted(ledgers_dir.glob("*.json")) if ledgers_dir.is_dir() else []:
         try:
-            docs.append(json.loads(f.read_text(encoding="utf-8")))
+            doc = json.loads(f.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            docs.append(None)
+            doc = None
+        docs.append(doc)
+        named.append((f.name, doc))
+    if args.daily or args.weekly or args.json or any(
+            getattr(args, k) is not None for k in REPORT_METRICS_FLAGS):
+        return _report_metrics(args, env, home, named)
     print("\n".join(wfreport.render(wfreport.summarize(docs))))
     return OK
 
@@ -8756,9 +8831,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--older-than", type=int, required=True, metavar="DAYS",
                    help="whole days, at least 1; compared with the file's mtime")
     p.add_argument("--apply", action="store_true", help="remove them (default: dry run)")
-    common(sub.add_parser("report", help="launch counts per budget profile from the local "
-                                         "ledgers; tokens and cost print as not measured"),
-           targets=False)
+    p = common(sub.add_parser("report", allow_abbrev=False, help="launch counts per budget "
+                              "profile from the local ledgers; tokens and cost print as not "
+                              "measured. --daily, --weekly, --by or a filter: the metrics view"),
+               targets=False)
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--daily", action="store_true", help="metrics per UTC day (last 14 days)")
+    g.add_argument("--weekly", action="store_true", help="metrics per ISO week (last 8 weeks)")
+    p.add_argument("--by", help="comma list of: " + ", ".join(wfmetrics.GROUP_KEYS))
+    for k in REPORT_FILTERS:
+        p.add_argument("--" + k, help=f"only this {k}" + (" (8 hex digits or name)"
+                                                          if k == "project" else ""))
+    p.add_argument("--since", help="first UTC day, YYYY-MM-DD")
+    p.add_argument("--until", help="last UTC day, YYYY-MM-DD (inclusive)")
+    p.add_argument("--json", action="store_true", help="the metrics view as JSON")
     p = common(sub.add_parser("metrics", allow_abbrev=False, help="record one local metrics "
                               "event typed in by a person (dry run without --apply); no "
                               "--task shows the store"), targets=False)
