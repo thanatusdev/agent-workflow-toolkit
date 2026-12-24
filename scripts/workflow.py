@@ -1806,6 +1806,11 @@ def _launch_identity(text: str) -> str | None:
     P = wfgraph.providers
     result = doc.get("result") if isinstance(doc, dict) else None
     outcome = result.get("outcome") if isinstance(result, dict) else None
+    if not isinstance(outcome, dict) and isinstance(result, dict):
+        # `worktree create` reports its launch under result.launch: the same outcome and receipt
+        launch = result.get("launch")
+        if isinstance(launch, dict) and isinstance(launch.get("outcome"), dict):
+            result, outcome = launch, launch["outcome"]
     if isinstance(outcome, dict) and outcome.get("kind") in P.LAUNCH_KINDS:
         # the same choice as parse_launch: a terminal is its own handle, never an unrelated chat id
         if outcome["kind"] == "terminal":
@@ -3055,10 +3060,12 @@ def _metered(ctx: dict, agents: list[str]) -> dict:
                           for a in agents}}
 
 
-def _metered_check(ctx: dict, agent: str, warn: bool = True) -> bool:
+def _metered_check(ctx: dict, agent: str, warned: set | None = None) -> bool:
     """Warn about, or under policy `gate` refuse, each metered limit the measurement entered for
     this launch's own provider has crossed. An unsupported limit is never checked. Read-only
-    and before anything is counted. True when a limit is crossed. Raises wfbudget.BudgetError."""
+    and before anything is counted. True when a limit is crossed. `warned` holds the (provider,
+    limit) pairs already warned about: each is warned once, a new limit still warns.
+    Raises wfbudget.BudgetError."""
     rows = _metered(ctx, [agent])["providers"][agent]
     hit = False
     for key, limit, label, value, crossed in rows:
@@ -3068,8 +3075,10 @@ def _metered_check(ctx: dict, agent: str, warn: bool = True) -> bool:
         what = f"{key} {limit} crossed for {agent} ({label}: {wfbudget._num(value)} entered"
         if ctx.get("policy") == "gate":
             raise wfbudget.BudgetError(f"{what}; policy gate)")
-        if warn:
+        if warned is None or (agent, key) not in warned:
             print(f"budget warning: {what}; policy warn)")
+        if warned is not None:
+            warned.add((agent, key))
     return hit
 
 
@@ -3138,11 +3147,15 @@ def _budget_gate(args, env: dict, home: Path, scope: str, role: str, agent: str,
     """The gate of a single-launch command: print profile, provider and limits and refuse past
     any enforced limit. Returns `reserve`, which _run_orca calls just before it starts orca:
     the launch is counted then, never for a launch that fails before orca runs."""
+    # where this launch's measurements are kept: where `usage --task` puts them, which for a
+    # task named like a workflow scope is the bare name
+    mscope = _measure_scope(task, repo) if scope == _task_scope(task, repo) else scope
     if ctx is None:
         ctx = _budget_ctx(args, env, home, repo)
+        ctx["scope"] = mscope  # before the header, which lists the limits against it
         _budget_header(ctx, [agent])
     try:
-        ctx["scope"] = scope  # where this launch's measurements are kept
+        ctx["scope"] = mscope
         args.child_depth = _budget_depth(ctx)[0]  # what the launched agent's depth is recorded as
         _budget_check(ctx, scope, role, agent, task, record=False)
         _metered_check(ctx, agent)
@@ -3236,10 +3249,10 @@ def _reserve_arg(pct: int) -> int:
     return pct
 
 
-def _measure_scope(task: str) -> str:
+def _measure_scope(task: str, repo: Path | None = None) -> str:
     """Where a task's measurements live: a workflow's own scope name, else the task in this
     repository (the ledger's key)."""
-    return task if re.fullmatch(r"wf-\w{0,30}-[0-9a-f]{8}", task) else _task_scope(task)
+    return task if re.fullmatch(r"wf-\w{0,30}-[0-9a-f]{8}", task) else _task_scope(task, repo)
 
 
 def cmd_usage(args, env: dict, home: Path) -> int:
@@ -3296,14 +3309,13 @@ def cmd_usage(args, env: dict, home: Path) -> int:
                     raise Refused("measurements must be >= 0")
                 source = "estimated" if args.estimated else "reported"
                 old = by_prov.get(args.measure) or {}
-                if old and old.get("source") != source:
-                    # one label covers the whole entry: values entered under the other label
-                    # are not carried over, or they would be relabelled
-                    for k in [k for k in ("requests", "tokens", "cost") if k in old and k not in given]:
-                        changes.append(f"measurement {args.measure} for task {args.task}: earlier "
-                                       f"{old['source']} {k} dropped (a {source} entry cannot keep it)")
-                    old = {}
                 entry = dict(old, **given)
+                # provenance is kept per metric: a partial update never relabels or drops
+                # another metric's value
+                per = {k: (old.get("sources") or {}).get(k, old.get("source")) for k in old
+                       if k in ("requests", "tokens", "cost")}
+                per.update({k: source for k in given})
+                entry["sources"] = per
                 entry["source"] = source
                 entry["at"] = dt.datetime.now(dt.timezone.utc).strftime(
                     "%Y-%m-%dT%H:%M:%SZ")
@@ -3362,11 +3374,17 @@ def cmd_usage(args, env: dict, home: Path) -> int:
         if args.task and mscope != _measure_scope(args.task):
             continue
         for prov, m in sorted(by_prov.items()):  # one provider at a time: no totals
-            vals = ", ".join(f"{k} {wfbudget._num(m[k])}" for k in ("requests", "tokens", "cost")
-                             if k in m)
-            print(_visible(f"measured {mscope.rsplit('@', 1)[0]} {prov}: {vals} "
-                           f"({'soft' if m['source'] == 'reported' else 'estimated'}, "
-                           f"entered {m['at']})"))
+            def lab(k):
+                return "soft" if (m.get("sources") or {}).get(k, m["source"]) == "reported" \
+                    else "estimated"
+            ks = [k for k in ("requests", "tokens", "cost") if k in m]
+            if len({lab(k) for k in ks}) > 1:  # mixed provenance: label each value
+                vals = ", ".join(f"{k} {wfbudget._num(m[k])} ({lab(k)})" for k in ks)
+                tail = f"(entered {m['at']})"
+            else:
+                vals = ", ".join(f"{k} {wfbudget._num(m[k])}" for k in ks)
+                tail = f"({lab(ks[0]) if ks else 'soft'}, entered {m['at']})"
+            print(_visible(f"measured {mscope.rsplit('@', 1)[0]} {prov}: {vals} {tail}"))
     ledgers = _budget_dir(home, env) / "ledgers"
     names = [_ledger_file(home, env, args.task).name] if args.task else (
         sorted(f.name for f in ledgers.glob("*.json")) if ledgers.is_dir() else [])
@@ -7511,7 +7529,9 @@ def _prior_launch(resumed: dict | None, tid: str) -> tuple[bool, str | None]:
     agent = None
     if isinstance(cmd, list) and "--agent" in cmd and cmd.index("--agent") + 1 < len(cmd):
         agent = cmd[cmd.index("--agent") + 1]
-    return bool(e.get("attempts") or lj), agent
+    if e.get("agent") in wfgraph.providers.PROVIDERS:  # kept apart from the journal, which
+        agent = e["agent"]  # every new attempt clears
+    return bool(e.get("attempts") or lj or agent), agent
 
 
 def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict | None = None,
@@ -7613,11 +7633,10 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     _budget_header(ctx, sorted({ln["agent"] for ln in launches.values()}), concurrency=True)
     ledger = _read_budget_json(_scope_file(home, env, scope), "budget ledger")
     sim = ledger
-    warned: set = set()  # providers whose crossed metered limit the preflight already warned about
+    warned: set = set()  # (provider, limit) pairs already warned about
     try:  # every first launch must fit before any starts, in the order they will run
         for a in sorted({ln["agent"] for ln in launches.values()}):
-            if _metered_check(ctx, a):  # a gate refusal comes before anything launches
-                warned.add(a)
+            _metered_check(ctx, a, warned)  # a gate refusal comes before anything launches
         resolved = dict(data, tasks=[dict(t, status="done") if t.get("status") == "running" else t
                                      for t in data["tasks"]])  # recovered before new launches
         for tid in _launch_order(resolved, args.concurrency, launches):
@@ -7756,6 +7775,15 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             why[tid] = "no valid answer"
         unstop(tid, sel)
         return False
+
+    def unlaunched(tid: str, exc) -> None:
+        """A budget refusal of a start that never launched: the task stays pending, exit 2."""
+        sched.defer(tid)
+        persist()
+        left = sorted(t for t in sessions if t != tid)
+        raise Refused(f"budget: {exc}; {_plain(tid)} was not launched"
+                      + (f" (already launched, settle with `aw workflow resume`: "
+                         f"{', '.join(map(_plain, left))})" if left else ""))
 
     def journal(tid: str, **fields) -> None:
         if store:
@@ -7966,20 +7994,16 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 pause_run(reason)
                 break
             try:  # measurements may have been entered since the preflight: a gate stops the run
-                if _metered_check(ctx, ln["agent"], warn=ln["agent"] not in warned):
-                    warned.add(ln["agent"])
+                _metered_check(ctx, ln["agent"], warned)
             except wfbudget.BudgetError as exc:  # nothing of this task started: it stays pending
-                sched.defer(tid)
-                persist()
-                left = sorted(t for t in sessions if t != tid)
-                raise Refused(f"budget: {exc}; {_plain(tid)} was not launched"
-                              + (f" (already launched, settle with `aw workflow resume`: "
-                                 f"{', '.join(map(_plain, left))})" if left else ""))
+                unlaunched(tid, exc)
             try:  # a retry (second attempt on) counts against the retry limit, keeps its role
                 ledger = _budget_check(ctx, scope, ln["role"], ln["agent"], tid,
                                        record=args.apply, ledger=ledger,
                                        retry=sched.attempts[tid] > 1)
             except wfbudget.BudgetError as exc:
+                if str(exc).startswith("max_depth"):  # a lowered cap is a refusal, not a task failure
+                    unlaunched(tid, exc)
                 print(f"{tid}: budget refused the launch: {exc}")
                 why[tid] = f"budget refused the launch: {exc}"
                 print(f"{tid}: {finish_task(tid, False, retry=False)}")
@@ -8020,6 +8044,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                                                *ln["cmd"][i + 1:]])
             bases[tid] = pin.top
             launched_in[tid] = f"path:{Path(pin.top).resolve()}"
+            if store:  # the provider outlives the journal: a retry, pause or resume stays on it
+                state["tasks"][tid]["agent"] = ln["agent"]
             journal(tid, state="launching", cmd=ln["cmd"], selector=launched_in[tid],
                     cwd=str(base), depth=_budget_depth(ctx)[0],
                     host=_host_key(env), attempt=sched.attempts[tid], operation_id=None,

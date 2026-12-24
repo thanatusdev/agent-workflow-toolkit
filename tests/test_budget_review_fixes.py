@@ -121,6 +121,26 @@ class IdentityTests(unittest.TestCase):
         chat = '{"ok": true, "result": {"outcome": {"kind": "structured", "sessionId": "s-9"}}}'
         self.assertEqual(wf._launch_identity(chat), "s-9")
 
+    def test_1_the_same_choice_under_result_launch(self):
+        """`worktree create` reports its launch under result.launch, with its own receipt."""
+        def reply(outcome, **rest):
+            return json.dumps({"ok": True, "result": {"worktree": {"id": "w"},
+                                                      "launch": dict(outcome=outcome, **rest)}})
+        term = {"kind": "terminal", "handle": "term-4"}
+        self.assertEqual(wf._launch_identity(
+            reply(term, receipt={"orca_session_id": "other-chat"})), "term-4")
+        self.assertEqual(wf._launch_identity(reply(
+            {"kind": "terminal"}, receipt={"orca_session_id": "other-chat"})), None)
+        self.assertEqual(wf._launch_identity(reply(
+            {"kind": "structured", "sessionId": "s-9", "handle": "h"},
+            receipt={"orca_session_id": "other-chat"})), "s-9")
+        self.assertEqual(wf._launch_identity(reply(
+            {"kind": "structured"}, receipt={"orca_session_id": "r-1"})), "r-1")
+        # a sibling chat id elsewhere in the reply never wins over the launch's own handle
+        doc = json.loads(reply(term))
+        doc["result"]["sessionId"] = "unrelated"
+        self.assertEqual(wf._launch_identity(json.dumps(doc)), "term-4")
+
 
 class WorkflowFallbackTests(Repo):
     def setUp(self):
@@ -154,6 +174,30 @@ class WorkflowFallbackTests(Repo):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.agents(), ["codex", "codex"])  # a restart is not a handoff
 
+    def test_2_a_retry_paused_by_the_exhausted_provider_resumes_on_it(self):
+        path = self.write(tw.wf_data(tw.wf_task("a", retry={"max_attempts": 2})))
+        budget = self.budget
+
+        class Stdin(io.StringIO):
+            done = False
+
+            def readline(self, *a):  # the first answer is `failed`; claude is then exhausted
+                if not self.done:
+                    self.done = True
+                    doc = json.loads((budget / "usage.json").read_text())
+                    doc["providers"]["claude"] = {"limit": 10, "used": 10}
+                    (budget / "usage.json").write_text(json.dumps(doc))
+                return super().readline(*a)
+        code, out = self.run_apply(path, "", stdin=Stdin("failed\n"))
+        self.assertIn("pausing the run", out)
+        self.assertEqual(self.agents(), ["claude"])
+        self.assertNotIn("launch", self.state()["tasks"]["a"])  # the journal is gone ...
+        self.assertEqual(self.state()["tasks"]["a"]["agent"], "claude")  # ... the provider is not
+        self.usage("--quota", "claude", "--limit", "10", "--used", "1")
+        code, out = self.resume(path, "done\n", verb="resume")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.agents(), ["claude", "claude"])  # never codex without a handoff
+
     def test_a_fresh_task_still_falls_back_on_its_first_attempt(self):
         path = self.write(tw.wf_data(tw.wf_task("a")))
         self.run_apply(path, "done\n")
@@ -167,7 +211,7 @@ class MeteredWorkflowTests(Repo):
         self.path = self.write(tw.wf_data(tw.wf_task("a", provider="codex"),
                                           tw.wf_task("b", ["a"], provider="codex")))
 
-    def enter_during_the_first_task(self):
+    def enter_during_the_first_task(self, more=None):
         """stdin whose first read (the answer for `a`) enters 9 tokens, as a person would."""
         scope = scope_of(self.path)
         budget = self.budget
@@ -180,7 +224,8 @@ class MeteredWorkflowTests(Repo):
                     self.done = True
                     budget.mkdir(parents=True, exist_ok=True)
                     (budget / "usage.json").write_text(json.dumps({"measured": {scope: {"codex": {
-                        "tokens": 9, "source": "reported", "at": "2026-01-01T00:00:00Z"}}}}))
+                        "tokens": 9, "source": "reported", "at": "2026-01-01T00:00:00Z",
+                        **(more or {})}}}}))
                 return super().readline(*a)
         return Stdin("done\ndone\n")
 
@@ -190,6 +235,36 @@ class MeteredWorkflowTests(Repo):
         self.assertEqual(code, 0, out)
         self.assertEqual(len(self.launches()), 2)
         self.assertEqual(out.count("budget warning: max_tokens 5 crossed for codex"), 1, out)
+
+    def test_4_a_new_limit_crossed_between_tasks_still_warns(self):
+        self.config(policy="warn", profiles={"eco": {"max_tokens": 5, "max_requests": 2}})
+        scope = scope_of(self.path)
+        self.usage("--measure", "codex", "--task", scope, "--requests", "4")
+        code, out = self.run_apply(self.path, "", stdin=self.enter_during_the_first_task(
+            {"requests": 4}))
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("budget warning: max_requests 2 crossed for codex"), 1, out)
+        self.assertEqual(out.count("budget warning: max_tokens 5 crossed for codex"), 1, out)
+
+    def test_6_a_depth_cap_lowered_during_the_run_refuses_with_exit_2(self):
+        self.env["ORCA_AGENT_SESSION_ID"] = "not-launched-by-aw"  # depth 2, estimated
+        self.config(profiles={"eco": {"max_depth": 3}})
+        cfg = self.env["AW_BUDGET_CONFIG"]
+
+        class Stdin(io.StringIO):
+            done = False
+
+            def readline(self, *a):
+                if not self.done:
+                    self.done = True
+                    Path(cfg).write_text(json.dumps({"profiles": {"eco": {"max_depth": 1}}}))
+                return super().readline(*a)
+        code, out = self.run_apply(self.path, "", stdin=Stdin("done\ndone\n"))
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("max_depth 1 reached", out)
+        self.assertEqual(len(self.launches()), 1)
+        self.assertEqual(self.state()["tasks"]["b"]["status"], "pending")
+        self.assertNotIn("b: failed", out)
 
     def test_3_under_gate_it_stops_with_exit_2_and_the_task_stays_pending(self):
         self.config(policy="gate", profiles={"eco": {"max_tokens": 5}})
@@ -273,6 +348,16 @@ class StartFixesTests(Repo):
         self.assertNotIn("unsupported", out)
         self.assertIn("measured wf-test codex: tokens 9", self.cli("usage", "--task", "wf-test")[1])
 
+    def test_5_an_ordinary_task_named_like_a_workflow_scope_is_gated_on_its_measurement(self):
+        self.config(policy="gate", profiles={"eco": {"max_tokens": 5}})
+        self.usage("--measure", "codex", "--task", "wf-test-12345678", "--tokens", "9")
+        shown = self.cli("usage", "--task", "wf-test-12345678")[1]
+        self.assertIn("max_tokens: 5 (soft: codex 9 entered", shown)
+        code, out = self.cli("start", "wf-test-12345678", "codex", "do it", "--dry-run")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("max_tokens 5 crossed for codex", out)
+        self.assertNotIn("unsupported", out)
+
     def test_7_a_release_after_the_fallback_decision_stops_the_launch(self):
         self.owner("released", HANDOFF)
         real = wf._fallback_gate
@@ -293,21 +378,31 @@ class StartFixesTests(Repo):
         self.assertEqual(code, 0, out)
         self.assertIn("--agent claude", out)
 
-    def test_10_a_requests_update_does_not_relabel_estimated_tokens(self):
+    def test_10_a_partial_update_keeps_each_metrics_value_and_label(self):
+        self.config(policy="gate", profiles={"eco": {"max_tokens": 5, "max_requests": 9}})
         self.usage("--measure", "codex", "--task", "22", "--tokens", "9", "--estimated")
+        self.assertEqual(self.cli("start", "22", "codex", "--dry-run")[0], wf.REFUSED)
         out = self.usage("--measure", "codex", "--task", "22", "--requests", "3")
-        self.assertIn("earlier estimated tokens dropped", out)
-        entry = json.loads((self.budget / "usage.json").read_text())["measured"]
-        (by_prov,) = entry.values()
-        self.assertEqual(by_prov["codex"]["requests"], 3)
-        self.assertNotIn("tokens", by_prov["codex"])
-        self.assertEqual(by_prov["codex"]["source"], "reported")
-        self.usage("--measure", "codex", "--task", "22", "--tokens", "9", "--estimated")
-        shown = self.cli("usage", "--task", "22")[1]  # a same-label update keeps its siblings
-        self.usage("--measure", "codex", "--task", "22", "--cost", "1.5", "--estimated")
+        self.assertNotIn("dropped", out)
         (by_prov,) = json.loads((self.budget / "usage.json").read_text())["measured"].values()
-        self.assertEqual((by_prov["codex"]["tokens"], by_prov["codex"]["cost"]), (9, 1.5))
-        self.assertIn("estimated", shown)
+        e = by_prov["codex"]
+        self.assertEqual((e["tokens"], e["requests"]), (9, 3))
+        self.assertEqual(e["sources"], {"tokens": "estimated", "requests": "reported"})
+        code, out = self.cli("start", "22", "codex", "--dry-run")  # still gated on the tokens
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("max_tokens 5 crossed for codex (estimated: 9 entered", out)
+        shown = self.cli("usage", "--task", "22")[1]
+        self.assertIn("requests 3 (soft), tokens 9 (estimated)", shown)
+        self.assertIn("max_requests: 9 (soft: codex 3 entered", shown)
+        self.assertIn("max_tokens: 5 (estimated: codex 9 entered", shown)
+        # a same-label update keeps its siblings, and replacing a value relabels only it
+        self.usage("--measure", "codex", "--task", "22", "--cost", "1.5", "--estimated")
+        self.usage("--measure", "codex", "--task", "22", "--tokens", "2")
+        (by_prov,) = json.loads((self.budget / "usage.json").read_text())["measured"].values()
+        e = by_prov["codex"]
+        self.assertEqual((e["tokens"], e["requests"], e["cost"]), (2, 3, 1.5))
+        self.assertEqual(e["sources"], {"tokens": "reported", "requests": "reported",
+                                        "cost": "estimated"})
 
     def test_10_usage_for_a_task_reads_its_own_measurements(self):
         self.config(policy="gate", profiles={"eco": {"max_tokens": 5}})

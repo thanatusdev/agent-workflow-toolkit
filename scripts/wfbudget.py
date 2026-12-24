@@ -100,6 +100,10 @@ def _check_measured(measured) -> None:
             if not isinstance(m, dict) or m.get("source") not in SOURCES \
                     or _parse_time(m.get("at")) is None or not isinstance(m.get("at"), str):
                 raise bad
+            per = m.get("sources", {})
+            if not isinstance(per, dict) or any(k not in ("requests", "tokens", "cost")
+                                                or v not in SOURCES for k, v in per.items()):
+                raise bad
             for k in ("requests", "tokens"):
                 if k in m and (isinstance(m[k], bool) or not isinstance(m[k], int) or m[k] < 0):
                     raise bad
@@ -178,7 +182,9 @@ def metered_status(eff: dict, measured: dict | None) -> list[tuple]:
         if val is None:
             out.append((key, eff[key], "unsupported", None, False))
             continue
-        label = "estimated" if (measured or {}).get("source") == "estimated" else "soft"
+        src = ((measured or {}).get("sources") or {}).get(_METRIC[key]) \
+            or (measured or {}).get("source")
+        label = "estimated" if src == "estimated" else "soft"
         out.append((key, eff[key], label, val, val >= eff[key]))
     return out
 
