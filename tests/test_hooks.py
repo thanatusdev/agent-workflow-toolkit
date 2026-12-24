@@ -155,19 +155,30 @@ class ReviewRegressionTests(HookCase):
         line = h.describe_dry(hook)
         for sec in secrets:
             self.assertNotIn(sec, line)
-        for keep in ("/opt/policy", "--token=[redacted]", "--mode=strict", "plain"):
+        for keep in ("/opt/policy", "[redacted]", "--mode=strict", "plain"):
             self.assertIn(keep, line)
 
     def test_no_part_of_a_secret_shaped_argument_is_printed(self):
-        stem = "A" * 20 + "pwd" + "B" * 19  # 'pwd' inside a long run: the key part is secret too
-        args = [stem + "==", "--x=" + stem + "==", "K=" + stem, "--k=" + stem + "==",
-                "short=" + "C" * 28 + "==", stem + "=v"]
+        secrets = ["A" * 30 + "==", "A" * 12 + "pwd" + "B" * 15 + "==",
+                   "A" * 20 + "pwd" + "B" * 19 + "==", "C" * 32, "C" * 31 + "==",
+                   "D" * 40, "--token=" + "E" * 9, "API_KEY=" + "F" * 12, "--x=" + "G" * 40 + "==",
+                   "K=" + "A" * 20 + "pwd" + "B" * 19, "name=" + "H" * 30 + "==", "ghp_" + "I" * 36]
         line = h.describe_dry({"name": "p", "event": "pre-launch", "timeout_seconds": 10,
-                               "argv": ["/opt/policy", *args, "plain"]})
-        for frag in ("A" * 6, "B" * 6, "C" * 6):
-            self.assertNotIn(frag, line)
-        self.assertIn("K=[redacted]", line)
-        self.assertIn("plain", line)
+                               "argv": ["/opt/policy", *secrets, "--mode=strict", "plain",
+                                        "Z" * 30 + "="]})  # 31 characters: under the limit
+        for sec in secrets:
+            for i in range(len(sec) - 7):
+                self.assertNotIn(sec[i:i + 8], line, sec)
+        self.assertEqual(line.count("[redacted]"), len(secrets))
+        for keep in ("/opt/policy", "--mode=strict", "plain", "Z" * 30 + "="):
+            self.assertIn(keep, line)
+
+    def test_a_value_after_a_separate_secret_flag_is_redacted(self):
+        line = h.describe_dry({"name": "p", "event": "pre-launch", "timeout_seconds": 10,
+                               "argv": ["/opt/policy", "--password", "hunter2xyz", "next"]})
+        self.assertNotIn("hunter2", line)
+        self.assertIn("--password", line)
+        self.assertIn("next", line)
 
     def test_names_refuse_a_trailing_newline(self):
         doc = {"version": 1, "hooks": [{"name": "pol\n", "event": "pre-launch",
