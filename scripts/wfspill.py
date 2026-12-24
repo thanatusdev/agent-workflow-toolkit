@@ -25,9 +25,18 @@ INSPECT_MAX_BYTES = 64 * 1024
 INSPECT_LINE = 2000
 READ_CHUNK = 65536  # exec reads the child's output in pieces of this size
 
-_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|(?=\x1b)|\Z)|\x1b[@-Z\\-_]?")
-_OSC_END = re.compile(rb"[\x07\x1b\n]")
-_CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+# One terminal control sequence per match, on decoded text (a C1 control is the character
+# U+0080-U+009F). The final byte or terminator is optional, so an unterminated or interrupted
+# sequence is removed as far as it goes; a match is open when it reaches the end of the text
+# with no terminator (m.lastgroup is None). OSC ends at BEL or ST; DCS, SOS, PM and APC end
+# at ST only, a BEL inside them is payload; every string also ends before an ESC.
+_OPENER = re.compile(r"[\x1b\x90\x98\x9b-\x9f]")  # checked first: the scan below is slower
+_SEQ = re.compile(
+    r"(?=[\x1b\x90\x98\x9b-\x9f])(?:(?:\x1b\[|\x9b)[\x20-\x3f]*(?P<csi>[\x40-\x7e])?"
+    r"|(?:\x1b\]|\x9d)[^\x07\x1b\x9c]*(?P<osc>[\x07\x9c])?"
+    r"|(?:\x1b[PX^_]|[\x90\x98\x9e\x9f])[^\x1b\x9c]*(?P<st>\x9c)?"
+    r"|\x1b[\x20-\x2f]*(?P<esc>[\x30-\x7e])?)")
+_CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _BARE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 PRESETS = {
@@ -79,11 +88,12 @@ def detect_mode(argv: list[str]) -> str:
 
 
 def sanitize(raw: bytes) -> str:
-    """One output line as clean text ending in a newline: UTF-8 repaired, ANSI/OSC sequences
-    and control characters (except tab) removed, CRLF normalized, a carriage-return
+    """One output line as clean text ending in a newline: UTF-8 repaired, terminal control
+    sequences (7-bit and C1) and control characters (except tab) removed, CRLF normalized, a carriage-return
     overwrite (progress bar) reduced to its last segment."""
     text = raw.decode("utf-8", errors="replace").rstrip("\n")
-    text = _ANSI.sub("", text)  # first: a CR inside an OSC must not hide its opener
+    if _OPENER.search(text):
+        text = _SEQ.sub("", text)  # first: a CR inside an OSC must not hide its opener
     if text.endswith("\r"):
         text = text[:-1]
     if "\r" in text:
@@ -136,19 +146,31 @@ class Sanitizer:
 
     def __init__(self):
         self._buf = bytearray()
-        self._skip = False  # inside an OSC payload too long to hold: dropped up to its end
+
+    @staticmethod
+    def _split(text: str) -> tuple[int, int]:
+        """(cut, keep): emit text[:cut], then hold text[:keep] (the opener of a sequence
+        that fills the whole hold) in place of the rest. The cut never falls inside a
+        sequence; one that fills the whole hold is reduced to its opener, which is all
+        the grammar remembers of it, and is removed whole when it ends."""
+        k = len(text) - HOLD_BACK
+        if _OPENER.search(text) is None:
+            return k, 0
+        for m in _SEQ.finditer(text):
+            if m.start() >= k:
+                break
+            if m.end() <= k:
+                continue
+            if m.lastgroup is not None or m.end() < len(text):  # closed
+                return (m.end() if m.start() == 0 else m.start()), 0
+            if m.start() > 0:
+                return m.start(), 0
+            return 0, 1 if text[0] != "\x1b" else 2
+        return k, 0
 
     def feed(self, chunk: bytes) -> bytes:
         out, start = [], 0
         while start < len(chunk):
-            if self._skip:
-                m = _OSC_END.search(chunk, start)
-                self._skip = False
-                if m is None:
-                    self._skip, start = True, len(chunk)
-                else:  # a BEL ends the sequence; an ESC or newline is handled as usual
-                    start = m.end() if m.group() == b"\x07" else m.start()
-                continue
             end = min(len(chunk), start + LINE_HOLD - len(self._buf))
             i = chunk.find(b"\n", start, end)
             if i >= 0:
@@ -160,26 +182,18 @@ class Sanitizer:
             self._buf += chunk[start:end]
             start = end
             if len(self._buf) >= LINE_HOLD:
-                k = len(self._buf) - HOLD_BACK
-                esc = self._buf.rfind(b"\x1b", k - HOLD_BACK, k)
-                k = esc if esc >= 0 else k
-                for _ in range(3):
-                    if self._buf[k] & 0xC0 != 0x80:
-                        break
-                    k -= 1
-                p = self._buf.rfind(b"\x1b]", 0, k)
-                if p >= 0 and _OSC_END.search(self._buf, p + 2, k) is None:
-                    # the cut would fall inside an OSC sequence: cut before it, or when it
-                    # starts the held text, drop it up to its end (nothing of it is kept)
-                    if p == 0:
-                        rest = bytes(self._buf[2:])
-                        self._buf.clear()
-                        self._skip = True
-                        chunk, start = rest + chunk[start:], 0
-                        continue
-                    k = p
-                out.append(sanitize(bytes(self._buf[:k]))[:-1])
-                del self._buf[:k]
+                text = self._buf.decode("utf-8", "surrogateescape")  # one byte, one character
+                cut_at, keep = self._split(text)
+                if keep:
+                    # keep the incomplete character at the end too: it may be the C2 of an
+                    # ST (C2 9C) split here, which must still end the string
+                    raw = bytes(self._buf)
+                    self._buf[:] = (text[:keep].encode("utf-8", "surrogateescape")
+                                    + raw[len(whole_chars(raw)):])
+                    continue
+                head = text[:cut_at].encode("utf-8", "surrogateescape")
+                out.append(sanitize(head)[:-1])
+                del self._buf[:len(head)]
         return "".join(out).encode("utf-8")
 
     def finish(self) -> bytes:

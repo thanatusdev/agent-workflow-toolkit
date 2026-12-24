@@ -668,7 +668,9 @@ class Invariants(SpillBase):
                 word = rnd.choice([b"ok", b"error: bad", b"FAIL: t", b"diff --git a/f b/f",
                                    b"@@ -1 +1 @@", b"src/a.c:3: x", b"k:1:v", b"\x1b[31mr\x1b[0m",
                                    b"\xff\xfe", b"a\x00b", b"10%\r100%", "\u00e9\u2026".encode(),
-                                   b"\r"])
+                                   b"\r", b"\xc2\x9b31m\xc2\x9d0;T\xc2\x9c\xc2\x85",
+                                   b"\x1bPq\x07\x1b\\\x1b(B", b"\x1b[" + b"1;" * 300,
+                                   b"\x1b]0;" + b"t" * 300, "\u20ac\u2014\U0001F600".encode()])
                 parts.append(word * rnd.randrange(1, 50) + b"\n")
         if rnd.random() < 0.5 and parts:
             parts[-1] = parts[-1].rstrip(b"\n") or b"tail"
@@ -694,7 +696,7 @@ class Invariants(SpillBase):
             cap = wfspill.Capture(max_lines, max_bytes, cap_bytes, ex)
             payload = b"".join(cap.feed(c) for c in self.chunks(rnd, data)) + cap.finish()
             clean = wfspill.sanitize_block(data).encode()  # chunking does not matter
-            self.assertNotRegex(clean, rb"[\x00-\x08\x0b-\x1f\x7f]")
+            self.assertNotRegex(clean, rb"[\x00-\x08\x0b-\x1f\x7f]|\xc2[\x80-\x9f]")
             lines = clean.count(b"\n") + (1 if clean and not clean.endswith(b"\n") else 0)
             ctx = (trial, len(data), max_lines, max_bytes, cap_bytes, mode)
             self.assertEqual((ex.nbytes, ex.nlines, ex.total), (len(clean), lines, lines), ctx)
@@ -844,6 +846,115 @@ class Issue86Review(unittest.TestCase):
             ln = line if pat != r"NEEDLE\s" and pat != r"NEEDLE(?=\n)" else "a" * (n + 10) + "NEEDLE\n"
             out, _ = wfspill.inspect_lines([ln], None, pat, 5, False)
             self.assertIn("NEEDLE", out[0], pat)
+
+
+class Issue102(unittest.TestCase):
+    """C1 controls, unterminated sequences and sequences cut at the line hold (#102)."""
+
+    san = Pure.san
+
+    def test_sequences_removed(self):
+        for raw in (b"\x1b[1;31m", b"\xc2\x9b31m", b"\xc2\x9d0;T\xc2\x9c", b"\xc2\x9d0;T\x07",
+                    b"\x1bPqDCS\x1b\\", b"\x1bXsos\x1b\\", b"\x1b^pm\xc2\x9c", b"\x1b_apc\x1b\\",
+                    b"\xc2\x90dcs\xc2\x9c", b"\xc2\x98sos\xc2\x9c", b"\xc2\x9epm\xc2\x9c",
+                    b"\xc2\x9fapc\xc2\x9c", b"\x1b(B\x1b[m", b"\x1b7\x1b8", b"\xc2\x85",
+                    b"\xc2\x8d", b"\xc2\x9c", b"\x1bPa\x07b\x1b\\", b"\x1b[1;1 \x01"):
+            self.assertEqual(wfspill.sanitize(b"x" + raw + b"y"), "xy\n", raw)
+        for raw in (b"\x1b[1;1;1", b"\x1b]0;open", b"\xc2\x9d...", b"\x1bPa\x07b", b"\x1b"):
+            self.assertEqual(wfspill.sanitize(b"x" + raw), "x\n", raw)
+
+    def test_interrupted_string_ends_at_esc(self):
+        self.assertEqual(wfspill.sanitize(b"\x1bPa\x1b[31mb"), "b\n")
+        self.assertEqual(wfspill.sanitize(b"\x1b]0;a\x1b[31mb"), "b\n")
+
+    def test_text_untouched(self):
+        text = "\u00e9\u20ac\u2014\u4e2d\U0001F600\u00a0\u00ad\ufffd"
+        raw = (text + "\x1b[1m" + text + "\x9b0m" + text).encode()
+        want = text * 3 + "\n"
+        self.assertEqual(wfspill.sanitize(raw), want)
+        for step in (1, 2, 3, 4096):
+            self.assertEqual(self.san(raw + b"\n", step), want, step)
+
+    def test_raw_8bit_byte_is_replacement_char(self):
+        self.assertEqual(wfspill.sanitize(b"\x9b31m"), "\ufffd31m\n")
+
+    def test_sweep(self):
+        hold = wfspill.LINE_HOLD
+        forms = [(b"\x1b[", b"m", b"1;"), (b"\xc2\x9b", b"m", b"1;"), (b"\x1b]0;", b"\x07", b"S"),
+                 (b"\x1b]0;", b"\x1b\\", b"S"), (b"\x1b]0;", b"\xc2\x9c", b"S"),
+                 (b"\xc2\x9d0;", b"\x07", b"S"), (b"\x1bP", b"\x1b\\", b"S"),
+                 (b"\x1bP", b"\xc2\x9c", b"S\x07"), (b"\x1b_", b"\x1b\\", b"S"),
+                 (b"\xc2\x90", b"\xc2\x9c", b"S"), (b"\x1b(", b"B", b" ")]
+        prefixes = list(range(hold - 1200, hold - 100, 37)) + [0, 1, hold - 1]
+        for op, term, unit in forms:
+            for blen in (10, 280, 300, 1000, hold - 100, hold + 7, 3 * hold):
+                body = unit * max(1, blen // len(unit))
+                if op == b"\x1b(":
+                    body = b" " * min(blen, 50)  # intermediates; a longer run is the open test
+                for pre in (prefixes if blen in (280, 300, 1000) else prefixes[::6]):
+                    data = b"a" * pre + op + body + term + b"tail\n"
+                    want = "a" * pre + "tail\n"
+                    for step in (4096, wfspill.READ_CHUNK, len(data)):
+                        self.assertEqual(self.san(data, step), want, (op, term, blen, pre, step))
+
+    def test_unterminated_long(self):
+        hold = wfspill.LINE_HOLD
+        for op in (b"\x1b[", b"\xc2\x9b", b"\x1b]0;", b"\xc2\x9d", b"\x1bP", b"\x1b_",
+                   b"\xc2\x90"):
+            body = b"1;" * (3 * hold // 2)
+            for tail, want in ((b"\nnext\n", "x\nnext\n"), (b"", "x")):
+                for step in (4096, wfspill.READ_CHUNK):
+                    self.assertEqual(self.san(b"x" + op + body + tail, step), want, (op, tail))
+
+    def test_bel_inside_dcs_across_a_cut(self):
+        hold = wfspill.LINE_HOLD
+        for pre in (0, hold - 400, hold - 300):
+            data = b"a" * pre + b"\x1bP" + b"S" * 200 + b"\x07" + b"S" * 300 + b"\x1b\\z\n"
+            for step in (1000, 4096, len(data)):
+                self.assertEqual(self.san(data, step), "a" * pre + "z\n", (pre, step))
+
+    def test_memory_bounded(self):
+        for op in (b"\x1b[", b"\x1b]0;", b"\x1bP", b"\xc2\x9b", b"\xc2\x9d"):
+            s = wfspill.Sanitizer()
+            s.feed(b"q" + op)
+            for _ in range(320):  # 20 MB
+                s.feed(b"1;" * 32768)
+                self.assertLessEqual(len(s._buf), wfspill.LINE_HOLD)
+
+    STRINGS = ((b"\x1b]", b"\x07"), (b"\x1b]", b"\xc2\x9c"), (b"\xc2\x9d", b"\xc2\x9c"),
+               (b"\x1bP", b"\xc2\x9c"), (b"\xc2\x90", b"\xc2\x9c"), (b"\x1bX", b"\xc2\x9c"),
+               (b"\xc2\x98", b"\xc2\x9c"), (b"\x1b^", b"\xc2\x9c"), (b"\xc2\x9e", b"\xc2\x9c"),
+               (b"\x1b_", b"\xc2\x9c"), (b"\xc2\x9f", b"\xc2\x9c"))
+    VISIBLE = "ERROR \u00e9\u4e2d\U0001F600"
+
+    def test_st_split_at_the_hold_boundary(self):
+        hold = wfspill.LINE_HOLD
+        for op, term in self.STRINGS:
+            for fills in (1, 2, 3):
+                # the payload ends so that the first byte of the terminator is the last
+                # byte of a fill (and neighbours, so every alignment is hit)
+                for adj in (-3, -2, -1, 0, 1, 2):
+                    n = fills * hold - len(op) - len(term) + (1 if len(term) == 2 else 0) + adj
+                    for tail in (b"", b"\nnext\n"):
+                        d = op + b"S" * n + term + self.VISIBLE.encode() + tail
+                        want = self.VISIBLE + ("\nnext\n" if tail else "")
+                        for step in (1000, 4096, hold, len(d)):
+                            self.assertEqual(self.san(d, step), want, (op, term, fills, adj, step))
+
+
+class Issue102Exec(SpillBase):
+    def test_st_split_inline_and_saved(self):
+        hold = wfspill.LINE_HOLD
+        visible = Issue102.VISIBLE
+        for op, term in Issue102.STRINGS[:5]:
+            raw = op + b"S" * (hold - len(op) - 1) + term + visible.encode() + b"\nnext\n"
+            body = f"import sys;sys.stdout.buffer.write({raw!r});sys.stdout.flush()"
+            code, out = self.exec(body)
+            self.assertEqual(out, visible + "\nnext\n", (op, term))
+            before = set(self.logs())
+            self.exec("for i in range(5000): print('line', i)\n" + body)
+            log = (set(self.logs()) - before).pop().read_text()
+            self.assertIn(visible + "\nnext\n", log, (op, term))
 
 
 needs_fd = unittest.skipUnless(wf._PRUNE_FD, "no descriptor-relative calls: --apply is refused here")
