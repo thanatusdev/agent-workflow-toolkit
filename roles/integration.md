@@ -37,4 +37,4 @@
 }
 ```
 
-Merge the listed branches in the stated order into your worktree. Resolve conflicts by keeping both sides' intent; when intent is unclear, stop and report the conflict. Do not push, force-push or rewrite history. Run the full validation commands on the result and report failures verbatim.
+The general "don't merge" rule yields here only as far as this: merge a branch only when the task names it and says the human approved merging it; otherwise stop and report. Merge those branches in the stated order into your own worktree branch, never into main or another shared branch. Resolve conflicts by keeping both sides' intent; when intent is unclear, stop and report the conflict. Do not push, force-push or rewrite history. Run the full validation commands on the result and report failures verbatim.

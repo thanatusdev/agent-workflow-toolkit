@@ -1676,8 +1676,11 @@ def cmd_prompt(args, env: dict, home: Path) -> int:
     if args.role not in wfspecialist.BUILTIN:  # takeover: unchanged
         print(fill_prompt(prompts[args.role], args.task_id))
         return OK
-    _, text = _specialist(args.role)  # loaded before anything prints: a broken file refuses
+    contract, text = _specialist(args.role)  # loaded before anything prints: a broken file refuses
     head = prompts.get(args.role, ROLE_PROMPT_HEAD)
+    if args.role not in prompts and contract["scope"]["write"] == "none":
+        head = ROLE_PROMPT_HEAD.replace("Report with <REPORT>.",
+                                        "Report in your final message; write no file.")
     print(fill_prompt(head, args.task_id) + "\n\n" + text)
     return OK
 
@@ -1750,10 +1753,12 @@ def cmd_roles(args, env: dict, home: Path) -> int:
         return OK
     try:
         if args.rest[1] == "-":
-            text = sys.stdin.read()
+            src = getattr(sys.stdin, "buffer", sys.stdin)
+            data = src.read(wfspecialist.MAX_RESULT_BYTES + 1)
         else:
-            text = Path(args.rest[1]).read_text(encoding="utf-8")
-        doc = wfspecialist.load_result(text)
+            with open(args.rest[1], "rb") as fh:  # bounded: a huge file is never read whole
+                data = fh.read(wfspecialist.MAX_RESULT_BYTES + 1)
+        doc = wfspecialist.load_result(data)
     except (OSError, UnicodeDecodeError) as exc:
         raise Refused(f"cannot read result: {exc.__class__.__name__}") from None
     except wfspecialist.SpecialistError as exc:
@@ -4403,6 +4408,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
     if args.preset is not None and args.role is None:
         raise Refused("--preset needs --role")
     contract = brief_text = None  # set only by --role with a specialist
+    implicit_role = False  # a role chosen from routing.json is not an invoked specialist
     here = Path(args.repo).expanduser().resolve()
     stop = git_toplevel(here)
     top = Path(stop) if stop else None
@@ -4412,6 +4418,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
         pre = _role_route("implementer", None, layers, None, None, None)["preset"]
         if wfroles.configured("implementer", pre, layers):
             args.role = "implementer"  # no words at all: unambiguous
+            implicit_role = True
     if args.kind is not None or args.role is not None:  # the agent comes from the route unless --agent is given
         args.request = ([args.agent] if args.agent else []) + args.request
         args.agent = args.agent_opt
@@ -4453,7 +4460,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
                       f"effort {r['effort'] or 'default'} ({status}); {r['mode']}; "
                       f"overridden: {', '.join(r['overridden']) or 'none'}")
     elif args.role is not None:
-        if args.role in wfspecialist.BUILTIN:
+        if args.role in wfspecialist.BUILTIN and not implicit_role:
             contract, brief_text = _specialist(args.role)
             route_role, budget_role = contract["model_role"], contract["budget_role"]
         else:

@@ -100,7 +100,7 @@ def _problems(c: dict, body: str, where: str) -> list[str]:
     name = c["name"]
     if not isinstance(name, str) or name != Path(where).stem:
         errs.append(f"{where}: name: must equal the file name {Path(where).stem!r}")
-    if c["version"] != 1 or isinstance(c["version"], bool):
+    if type(c["version"]) is not int or c["version"] != 1:
         errs.append(f"{where}: version: must be 1")
     purpose = c["purpose"]
     if not isinstance(purpose, str) or not purpose.strip() or len(purpose) > 200:
@@ -175,8 +175,15 @@ def load(name: str, root: Path = ROLES_DIR) -> tuple[dict, str]:
     return contract, body
 
 
-def load_result(text: str) -> dict:
+def load_result(text: str | bytes) -> dict:
     """Parse a result payload: refuses duplicate keys, NaN/Infinity, > 1 MiB, non-objects."""
+    if isinstance(text, bytes):
+        if len(text) > MAX_RESULT_BYTES:
+            raise SpecialistError("result: payload over 1 MiB")
+        try:
+            text = text.decode("utf-8")
+        except UnicodeDecodeError:
+            raise SpecialistError("result: not valid UTF-8") from None
     if len(text.encode("utf-8", "replace")) > MAX_RESULT_BYTES:
         raise SpecialistError("result: payload over 1 MiB")
     doc = _loads(text, "result")
@@ -232,6 +239,10 @@ def check_result(contract: dict, doc) -> list[str]:
     return errs
 
 
+# the executable to start by hand (antigravity's is `agy`); a test pins it to providers.PROVIDERS
+EXECUTABLES = {"claude": "claude", "codex": "codex", "antigravity": "agy", "gemini": "gemini"}
+
+
 def permission(provider: str, contract: dict, via_orca: bool = True) -> dict:
     """Level is `supported`, `advisory` or `unavailable`; never claims enforcement through Orca."""
     if provider not in READ_ONLY_FLAGS:
@@ -248,7 +259,7 @@ def permission(provider: str, contract: dict, via_orca: bool = True) -> dict:
         return {"level": "supported", "flags": list(flags), "note": ""}
     return {"level": "advisory", "flags": list(flags),
             "note": f"{role} is read-only: advisory (orca passes no CLI permission flag); "
-                    f"to enforce, start {provider} yourself with {' '.join(flags)}"}
+                    f"to enforce, start {EXECUTABLES[provider]} yourself with {' '.join(flags)}"}
 
 
 def _shape(spec) -> str:
