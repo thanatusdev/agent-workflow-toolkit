@@ -486,6 +486,35 @@ Who writes and who reviews, in any direction (here Codex writes, Claude reviews)
 - Presets pick *which model*; budget `--profile` (also eco, balanced, deep) limits *how many launches*. They are independent. `aw route <kind>`, `aw start --kind` and `workflow run` use the fixed table and never read this file (so graph `implementer`/`reviewer` tasks do not follow it either).
 - A role is *configured* when a config layer (not the built-in table) sets it for the active preset; `aw route --role R` prints `configured: yes|no`. Only then do `aw review <ID>` (role `reviewer`), `aw switch <ID>` (`implementer`) and `aw start <ID>` with no agent or words (`implementer`) default to it, printing a `Role ...` line. Flags win; naming a different agent than the configured provider keeps that provider's defaults. A missing file, or one that only sets `preset`, leaves every command as before, and without an agent and no configured role `aw review`/`aw switch` refuse (exit 2). An invalid `routing.json` in either layer refuses `review`, `switch` and non-`--kind` `start` before anything launches: correct the file or move it aside.
 
+### Custom provider adapters
+Optional `adapters.json` files describe a provider CLI the toolkit does not ship, so `aw doctor` reports it and `start`, `switch` and `review` drop a `--model` or `--effort` it cannot take. Order: global `~/.config/agent-workflow/adapters.json` (`$XDG_CONFIG_HOME` if set), then project `<repo root>/.agent-workflow/adapters.json`. The file is data only: it carries no code and no free text.
+```json
+{"version": 1,
+ "adapters": {"qwen": {"executable": "qwen", "orca_agent": "qwen",
+                       "capabilities": {"launch": "supported", "model": "unavailable", "resume": "manual"},
+                       "result": "orca-json"}}}
+```
+- `executable` (looked up on `PATH`) and `orca_agent` are single tokens (`A-Za-z0-9._-`). The name is lowercase (`a-z0-9-`, at most 32), is not a built-in name and is not reused by the project layer. At most 16 adapters. Unknown keys, duplicate keys, `NaN`, files over 64 KiB and non-regular files are refused.
+- Only `launch`, `model` and `effort` may be `supported`, since the toolkit does the rest only where Orca does it. Any capability you leave out is `unavailable`. `result` can only be `orca-json`.
+- `doctor` lists each adapter as `<name> (custom, global|project)`, with the same host degradation as a built-in (CLI not on `PATH`, Orca does not list the agent); `doctor --json` adds `custom_providers` and `adapter_errors`. An invalid file makes `doctor` print the report and exit 2.
+- Only a launch of an agent that is not built-in reads the file; a broken one refuses that launch (exit 2). `aw start 42 codex` never opens it. A custom adapter is never an install target, a fallback, a routing provider or a workflow-graph provider.
+
+### Policy hooks
+Optional programs that run at launch and handoff boundaries, for team policy. Opt-in: with no `~/.config/agent-workflow/hooks.json` (`$XDG_CONFIG_HOME` if set) nothing runs and nothing changes. The file is **global only**: a repository's `.agent-workflow/hooks.json` is never run (`aw doctor` says when it finds one), because a cloned repository must not run commands on your machine. A hook is your own program: aw runs it with your permissions and does not sandbox it.
+```json
+{"version": 1,
+ "hooks": [{"name": "no-unreviewed-push", "event": "pre-launch",
+            "argv": ["/usr/local/bin/team-policy", "launch"], "timeout_seconds": 10}]}
+```
+- `event` is one of `pre-launch` (every launch: `start`, `switch`, `review`, each `workflow run` task), `on-budget` (a launch whose provider has a budget signal: a crossed metered limit under policy `warn`, or a near or exhausted quota), `pre-handoff` (`release --apply` that records a handoff; `--unbound` never) and `post-check` (every `check-project`).
+- `argv` is a list run directly, never through a shell: `argv[0]` is an absolute path, not a shell or `env`, and a regular executable that is not group- or world-writable. The file must be owned by you, not group- or world-writable and not a symlink. At most 16 hooks, 120 s timeout (default 10).
+- The payload is one JSON document on stdin (`version`, `event`, `task`, `agent`, `model`, `effort`, `role`, `worktree`, `repo`, plus `signals`, `handoff` and `head`, or `root` and `counts`, by event); never the prompt. `AW_HOOK_EVENT` is set.
+- Exit codes: `0` allow, `1` warn (printed to stderr, goes on), `2` block. A timeout, a signal, any other exit code or a failure to start blocks (fail closed). A block refuses the command (exit 2) before anything is counted, leased, launched or recorded; in `workflow run` it fails that task (`pre-launch`) or leaves it pending (`on-budget`). For `post-check` a warn is a warning finding and a block an error finding.
+- The file is read only from an absolute `$XDG_CONFIG_HOME` or `~/.config`; a relative `$XDG_CONFIG_HOME` is ignored (the same goes for `adapters.json`). A dry run shows argv, with secret-shaped arguments (such as the value of `--token=...`) replaced by `[redacted]`. **Do not put secrets in `argv`**: it is visible in the process list, and redaction is a best-effort pattern match. Read a secret from the environment or a file inside the hook instead.
+- Only the first line of a hook's output, escaped and cut to 200 characters, is shown.
+- A dry run never runs a hook: it prints `policy hook <event> <name>: would run <argv> ...`. An invalid `hooks.json` refuses every command that would run a hook, before it launches or writes anything.
+- No hook runs while aw holds the budget, launch or owner lock. `workflow run` holds its run lock while a hook runs, as it does for a launch.
+
 ## Tests and demo
 ```sh
 python3 -m unittest discover -s tests -v   # temp dirs + fake HOME, never your real config

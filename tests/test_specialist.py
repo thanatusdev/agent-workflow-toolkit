@@ -223,12 +223,12 @@ class Results(unittest.TestCase):
 
 class Permissions(unittest.TestCase):
     def test_flag_map_matches_providers(self):
-        self.assertEqual(set(ws.READ_ONLY_FLAGS), set(providers.PROVIDERS))
+        self.assertEqual(set(providers.READ_ONLY_FLAGS), set(providers.PROVIDERS))
 
     def test_every_role_and_provider(self):
         for name in ws.BUILTIN:
             c, _ = ws.load(name)
-            for prov, flags in ws.READ_ONLY_FLAGS.items():
+            for prov, flags in providers.READ_ONLY_FLAGS.items():
                 orca = ws.permission(prov, c)
                 direct = ws.permission(prov, c, via_orca=False)
                 if name not in ws.READ_ONLY:
@@ -249,7 +249,7 @@ class Permissions(unittest.TestCase):
     def test_never_enforced_through_orca(self):
         for name in ws.READ_ONLY:
             c, _ = ws.load(name)
-            for prov in ws.READ_ONLY_FLAGS:
+            for prov in providers.READ_ONLY_FLAGS:
                 self.assertNotEqual(ws.permission(prov, c)["level"], "supported")
 
     def test_unknown_provider(self):

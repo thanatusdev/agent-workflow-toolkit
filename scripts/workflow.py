@@ -40,6 +40,7 @@ try:
     import wfbudget  # noqa: E402
     import wfcontext  # noqa: E402
     import wfdiscover  # noqa: E402
+    import wfhooks  # noqa: E402
     import wfowner  # noqa: E402
     import wfpcache  # noqa: E402
     import wfmetrics  # noqa: E402
@@ -1603,6 +1604,26 @@ def check_project(root: Path, home: Path) -> list[tuple[str, str]]:
     return list(dict.fromkeys(findings))  # drop duplicates, keep order
 
 
+def _post_check_findings(root: Path, findings: list, home: Path, env: dict) -> list:
+    """The post-check hooks' verdicts as findings: a warn is a warning, a block (or a timeout,
+    signal or other exit) an error. The command is read-only, so there is no dry run."""
+    hooks = [h for h in _policy_hooks(home, env) or [] if h["event"] == "post-check"]
+    counts = {lvl: sum(1 for f in findings if f[0] == lvl) for lvl in ("error", "warning", "info")}
+    payload = {"version": 1, "event": "post-check", "task": None, "agent": None, "model": None,
+               "effort": None, "role": None, "worktree": None, "repo": str(root),
+               "root": str(root), "counts": counts}
+    extra = []
+    for hook in hooks:
+        out = wfhooks.run(hook, payload, env, str(root))
+        if out.verdict == "allow":
+            continue
+        text = (f"policy hook post-check {_visible(hook['name'])}: {out.verdict}"
+                + (f" (exit {out.code})" if out.code is not None else "")
+                + (f": {out.line}" if out.line else ""))
+        extra.append(("warning" if out.verdict == "warn" else "error", text))
+    return extra
+
+
 def cmd_check_project(args, env: dict, home: Path) -> int:
     try:
         root = project_root(args.path, True)
@@ -1610,6 +1631,11 @@ def cmd_check_project(args, env: dict, home: Path) -> int:
         print(f"Refused: {exc}")
         return REFUSED
     findings = check_project(root, home)
+    try:
+        findings += _post_check_findings(root, findings, home, env)
+    except Refused as exc:  # an invalid hooks.json refuses, as for every command that runs a hook
+        print(f"Refused: {exc}")
+        return REFUSED
     print(f"Project root: {root}")
     order = {"error": 0, "warning": 1, "info": 2}
     for level, msg in sorted(findings, key=lambda f: order[f[0]]):
@@ -1739,7 +1765,7 @@ def cmd_roles(args, env: dict, home: Path) -> int:
         r = _role_route(contract["model_role"], None, layers, args.agent, None, None)
         print(f"route: role {r['role']}, preset {r['preset']}, agent {r['agent']}, "
               f"model {r['model'] or 'provider default'}, effort {r['effort'] or 'provider default'}")
-        for prov in ([args.agent] if args.agent else list(wfspecialist.READ_ONLY_FLAGS)):
+        for prov in ([args.agent] if args.agent else list(wfgraph.providers.READ_ONLY_FLAGS)):
             try:
                 pm = wfspecialist.permission(prov, contract, via_orca=True)
                 direct = wfspecialist.permission(prov, contract, via_orca=False)
@@ -1929,10 +1955,90 @@ def _launch_identity(text: str) -> str | None:
     return None
 
 
+def _policy_hooks(home: Path, env: dict) -> list | None:
+    """The global hooks.json hooks, or None when there is no file. An invalid or unsafe file
+    refuses (fail closed). Global only: a project file is never read."""
+    path = routing_config_paths(None, home, env, name="hooks.json")[0]
+    if path is None:  # no absolute global config dir: no hooks, and never a checkout's file
+        return None
+    try:
+        return wfhooks.load(str(path))
+    except wfhooks.HookError as exc:
+        raise Refused(f"policy hooks: {_visible(exc)}") from None
+
+
+def _run_policy(event: str, payload: dict, home: Path, env: dict, dry_run: bool,
+                cwd: str | None, hooks: list | None = None, out=None) -> None:
+    """Run each hook for `event` in file order. A warn is printed (stderr) and goes on; a block
+    raises Refused. A dry run prints what would run and runs nothing. No hooks.json: no output.
+    Callers hold no ledger, launch or owner lock."""
+    if hooks is None:
+        hooks = _policy_hooks(home, env)
+    for hook in hooks or []:
+        if hook["event"] != event:
+            continue
+        if dry_run:
+            print(wfhooks.describe_dry(hook), file=out or sys.stdout)
+            continue
+        full = dict(payload, version=1, event=event)
+        res = wfhooks.run(hook, full, env, cwd or str(home))
+        shown = f"policy hook {event} {_visible(hook['name'])}"
+        if res.verdict == "block":
+            raise Refused(f"{shown}: block"
+                          + (f" (exit {res.code})" if res.code is not None else "")
+                          + (f": {res.line}" if res.line else "") + "; nothing was launched")
+        if res.verdict == "warn":
+            print(f"{shown}: warn (exit {res.code}): {res.line}", file=sys.stderr)
+
+
+def _cmd_opt(cmd: list, flag: str) -> str | None:
+    """The value after `flag` in a launch command, before its --prompt."""
+    end = cmd.index("--prompt") if "--prompt" in cmd else len(cmd)
+    at = cmd.index(flag) if flag in cmd[:end] else -1
+    return cmd[at + 1] if 0 <= at < end - 1 else None
+
+
+def _launch_hook(home: Path, args, agent: str, role: str, worktree: str, repo, cwd) -> tuple:
+    """The `hook=` argument of _run_orca: (event, payload, cwd, home). The prompt is never sent."""
+    payload = {"task": args.task_id, "agent": agent, "model": args.model, "effort": args.effort,
+               "role": role, "worktree": worktree, "repo": str(repo) if repo else None}
+    return ("pre-launch", payload, str(cwd) if cwd else None, home)
+
+
+def _budget_signals(ctx: dict, agent: str) -> list[str]:
+    """What makes the launching provider's budget worth a policy hook: a metered limit the entered
+    measurement has crossed (policy warn; under gate _metered_check refused already), or its
+    advisory quota near or exhausted. Read-only. Fixed strings only."""
+    signals = []
+    for key, limit, label, _value, crossed in _metered(ctx, [agent])["providers"][agent]:
+        if crossed:
+            signals.append(f"metered {key} {limit} crossed ({label})")
+    q = ctx["usage"].get("providers", {}).get(agent)
+    if q:
+        now = time.time()
+        if wfbudget.quota_exhausted(q, now):
+            signals.append("quota exhausted")
+        elif wfbudget.quota_state(q, now, ctx["usage"].get("reserve_pct", wfbudget.RESERVE_PCT)) \
+                == "near":
+            signals.append("quota near")
+    return signals
+
+
+def _on_budget(ctx: dict, home: Path, env: dict, dry_run: bool, payload: dict,
+               cwd: str | None, hooks: list | None = None) -> None:
+    """Run the on-budget hooks, only when the provider has a budget signal. Before anything is
+    reserved and under no lock. A block raises Refused."""
+    signals = _budget_signals(ctx, payload["agent"])
+    if signals:
+        _run_policy("on-budget", dict(payload, signals=signals), home, env, dry_run, cwd,
+                    hooks=hooks)
+
+
 def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
               supervised: bool = False, reserve=None, after=None, hold=None,
-              child_depth=None) -> int:
-    """`child_depth` is (home, depth) for a launch whose child's depth is to be recorded: orca is
+              child_depth=None, hook=None) -> int:
+    """`hook` is (event, payload, cwd, home): the policy hooks run after the orca check and
+    before anything is reserved. `child_depth` is (home, depth) for a launch whose child's depth is to be recorded: orca is
     run with --json (not shown above), its reply is passed on as printed, and the identity it
     names goes into the session index. A reply without one is said so, never guessed."""
     # shell quoting is not terminal escaping: show control characters escaped (the prompt's own
@@ -1944,12 +2050,16 @@ def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
         line = line.encode(enc, "backslashreplace").decode(enc)
     print(line)
     if dry_run:
+        if hook:
+            _run_policy(hook[0], hook[1], hook[3], env, True, hook[2])
         print("Dry run: nothing launched.")
         return OK
     exe = shutil.which(exe_name, path=env.get("PATH", ""))
     if not exe:
         raise Refused(f"'{exe_name}' is not on PATH; run the command above from a shell where it "
                       "is, or use --dry-run")
+    if hook:  # before reserve(): a block leaves no ledger entry, lease or launch
+        _run_policy(hook[0], hook[1], hook[3], env, False, hook[2])
     out = None
     if child_depth:  # before reserve(): a failure here must not leave a charged launch
         try:
@@ -2081,19 +2191,32 @@ ROUTING_MAX_BYTES = 64 * 1024
 
 
 def routing_config_paths(top: Path | None, home: Path, env: dict,
-                         name: str = "routing.json") -> list[Path]:
+                         name: str = "routing.json") -> list[Path | None]:
     """routing.json (or another config `name`) files, lowest precedence first: global, then the
-    project's (if any)."""
-    base = Path(env["XDG_CONFIG_HOME"]).expanduser() if env.get("XDG_CONFIG_HOME") \
-        else home / ".config"
+    project's (if any). For hooks.json and adapters.json the global entry is None unless it is
+    absolute (see below), so a relative HOME never makes a checkout supply it."""
+    if name in ("hooks.json", "adapters.json"):
+        # as hooks/context_guard.py global_policy_path: an absolute XDG_CONFIG_HOME, else an
+        # absolute HOME/.config, else no global file; a relative one (or ~) would resolve
+        # inside whatever checkout is current, and a repository must never supply hooks
+        xdg = env.get("XDG_CONFIG_HOME")
+        base = Path(xdg) if xdg and os.path.isabs(xdg) else home / ".config"
+        paths = [base / "agent-workflow" / name if base.is_absolute() else None]
+        if top is not None:
+            paths.append(top / ".agent-workflow" / name)
+        return paths
+    else:
+        base = Path(env["XDG_CONFIG_HOME"]).expanduser() if env.get("XDG_CONFIG_HOME") \
+            else home / ".config"
     paths = [base / "agent-workflow" / name]
     if top is not None:
         paths.append(top / ".agent-workflow" / name)
     return paths
 
 
-def _read_routing_config(path: Path) -> dict | None:
-    """The validated file, or None when it does not exist; any other failure is a refusal."""
+def _read_routing_config(path: Path, validate=None) -> dict | None:
+    """The validated file, or None when it does not exist; any other failure is a refusal.
+    `validate(doc, path)` (default wfroles.validate) may raise ValueError."""
     try:
         # O_NONBLOCK so a named pipe cannot hang the open; regular files only, bounded read
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
@@ -2111,9 +2234,30 @@ def _read_routing_config(path: Path) -> dict | None:
     except (OSError, ValueError) as exc:  # bad UTF-8, bad JSON, duplicate keys, too deep
         raise Refused(f"{path}: cannot read as JSON: {exc}") from None
     try:
-        return wfroles.validate(doc, str(path))
-    except wfroles.RolesError as exc:
+        return (validate or wfroles.validate)(doc, str(path))
+    except (wfroles.RolesError, ValueError) as exc:
         raise Refused(str(exc)) from None
+
+
+def _custom_adapters(top: Path | None, home: Path, env: dict) -> tuple[dict, list[str]]:
+    """({name: Adapter}, errors) from the global then the project adapters.json. A broken or
+    colliding layer adds an error and contributes nothing; the other layer still loads."""
+    P = wfgraph.providers
+    found: dict = {}
+    errors: list[str] = []
+    paths = routing_config_paths(top, home, env, name="adapters.json")
+    for source, path in zip(("global", "project"), paths):
+        if path is None:
+            continue
+        try:
+            specs = _read_routing_config(
+                path, lambda doc, p: P.validate_adapters(doc, p, reserved=tuple(found)))
+        except Refused as exc:
+            errors.append(str(exc))
+            continue
+        for name, spec in (specs or {}).items():
+            found[name] = P.custom_adapter(name, spec, source, path)
+    return found, errors
 
 
 def _routing_layers(top: Path | None, home: Path, env: dict) -> tuple[list, list[Path]]:
@@ -3263,6 +3407,14 @@ def _budget_gate(args, env: dict, home: Path, scope: str, role: str, agent: str,
         _metered_check(ctx, agent)
     except wfbudget.BudgetError as exc:
         raise Refused(f"budget: {exc}")
+    try:  # no lock is held; a block leaves nothing counted
+        _on_budget(ctx, home, env, bool(getattr(args, "dry_run", False)),
+                   {"task": task, "agent": agent, "model": getattr(args, "model", None),
+                    "effort": getattr(args, "effort", None), "role": role,
+                    "worktree": getattr(args, "worktree", None),
+                    "repo": str(repo) if repo else None}, str(repo) if repo else None)
+    except Refused as exc:
+        raise Refused(f"budget: {exc}") from None
 
     def reserve():
         try:
@@ -4384,11 +4536,22 @@ def _launch_opts(args) -> list[str]:
     return _model_opts(args.model, args.effort)
 
 
-def _degrade(args) -> list[str]:
+def _degrade(args, top: Path | None = None, home: Path | None = None,
+             env: dict | None = None) -> list[str]:
     """Drop the --model or --effort the agent cannot take (the capability table), and return the
-    notes to print after the budget summary."""
-    args.model, args.effort, notes = wfgraph.providers.launch_options(args.agent, args.model,
-                                                                      args.effort)
+    notes to print after the budget summary. adapters.json is read only for an agent that is not
+    built-in; a broken file then refuses the launch."""
+    P = wfgraph.providers
+    adapter = None
+    if args.agent and args.agent not in P.BUILTINS and home is not None:
+        custom, errors = _custom_adapters(top, home, env or {})
+        if errors:
+            raise Refused("; ".join(errors))
+        adapter = custom.get(args.agent)
+    if adapter is not None:
+        args.model, args.effort, notes = adapter.launch_options(args.model, args.effort)
+    else:
+        args.model, args.effort, notes = P.launch_options(args.agent, args.model, args.effort)
     return [_visible(f"note: {n}") for n in notes]
 
 
@@ -4485,7 +4648,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
         route_line = _role_defaults(args, "implementer", top, home, env)
         if route_line is None:  # the legacy default only when no configured role applies
             args.model = args.model or START_MODELS.get(args.agent)
-    dropped = _degrade(args)
+    dropped = _degrade(args, top, home, env)
     cmd = ["orca", "worktree", "create", "--repo", f"path:{repo}", "--name", name,
            "--branch", branch]
     if args.base:
@@ -4501,14 +4664,13 @@ def cmd_start(args, env: dict, home: Path) -> int:
     if brief_text:
         prompt += "\n\n" + brief_text
     cmd += ["--agent", args.agent, *_launch_opts(args), "--prompt", prompt]
+    # one role for the budget gate, the fence ledger and the pre-launch hook
+    launch_role = budget_role if args.role else KIND_ROLES.get(args.kind, "implementer")
     reserve = _budget_gate(args, env, home, _task_scope(args.task_id, Path(ck_here.top)),
-                           (budget_role if args.role else KIND_ROLES.get(args.kind, "implementer")),
-                           args.agent, args.task_id, repo)
+                           launch_role, args.agent, args.task_id, repo)
     task = n or args.task_id
     fence = _Fence(env, home, task, _owner_scope(args.task_id, ck_here.common), ck_here.common,
-                   "start",
-                   (budget_role if args.role else KIND_ROLES.get(args.kind, "implementer")),
-                   args.agent, args.model, args.effort, f"name:{name}", branch,
+                   "start", launch_role, args.agent, args.model, args.effort, f"name:{name}", branch,
                    force=_confirm_force if args.force else None, fallback_sig=fallback_sig)
     fence.check(args.dry_run)
     reserve = fence.wrap(reserve)
@@ -4519,7 +4681,9 @@ def cmd_start(args, env: dict, home: Path) -> int:
     for note in dropped:
         print(note)
     rc = _run_orca(cmd, env, args.dry_run, reserve=reserve, after=fence.after,
-                   hold=lambda: fence.launch_fd, child_depth=(home, args.child_depth))
+                   hold=lambda: fence.launch_fd, child_depth=(home, args.child_depth),
+                   hook=_launch_hook(home, args, args.agent, launch_role,
+                                     f"name:{name}", repo, repo))
     if rc == OK:
         tid = n or args.task_id
         print(f"Next: when it stops, it runs aw release {tid} --handoff <comment URL or "
@@ -4602,10 +4766,10 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
     if spec:
         prompt += "\n\n" + spec[1]
     supervised = role == "reviewer" and any(env.get(v) for v in ORCA_SESSION_ENVS)
-    dropped = _degrade(args)
+    dropped = _degrade(args, root, home, env)
+    launch_role = "reviewer" if role == "reviewer" else "implementer"  # budget and hook agree
     reserve = _budget_gate(args, env, home, _task_scope(args.task_id, target),
-                           "reviewer" if role == "reviewer" else "implementer", args.agent,
-                           args.task_id, target, ctx)
+                           launch_role, args.agent, args.task_id, target, ctx)
     fence = None
     if role == "takeover":  # a writer: fenced like `start`
         common = ck.common if ck else None
@@ -4629,13 +4793,15 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
         print("note: " + _specialist_note(spec[0], args.agent))
     for line in dropped:
         print(line)
+    hook = _launch_hook(home, args, args.agent, launch_role,
+                        (args.worktree or "current") if supervised else selector, root, root)
     if supervised:
         return _run_worker(args.worktree or "current", args.agent, args.model, args.effort, prompt,
-                           env, args.dry_run, reserve, (home, args.child_depth))
+                           env, args.dry_run, reserve, (home, args.child_depth), hook=hook)
     return _run_orca(cmd, env, args.dry_run, reserve=reserve,
                      after=fence.after if fence else None,
                      hold=(lambda: fence.launch_fd) if fence else None,
-                     child_depth=(home, args.child_depth))
+                     child_depth=(home, args.child_depth), hook=hook)
 
 
 # Orca documents no single "inside an agent session" marker. ORCA_TERMINAL_HANDLE is documented
@@ -4645,13 +4811,13 @@ ORCA_SESSION_ENVS = ("ORCA_TERMINAL_HANDLE", "ORCA_AGENT_SESSION_ID")
 
 
 def _run_worker(selector: str, agent: str, model: str | None, effort: str | None, prompt: str,
-                env: dict, dry_run: bool, reserve=None, child_depth=None) -> int:
+                env: dict, dry_run: bool, reserve=None, child_depth=None, hook=None) -> int:
     """Inside an Orca agent session the reviewer is a supervised worker, so the caller can wait
     for its result. The prompt goes in a spec file; a dry run prints a placeholder, writes none."""
     cmd = ["orca", "orchestration", "worker-start", "--environment", "local", "--spec-file",
            "<spec file>", "--worktree", selector, "--agent", agent, *_model_opts(model, effort)]
     if dry_run:
-        return _run_orca(cmd, env, True, supervised=True)
+        return _run_orca(cmd, env, True, supervised=True, hook=hook)
     path = None
     try:
         fd, path = tempfile.mkstemp(prefix="aw-review-spec-", suffix=".md")
@@ -4666,7 +4832,7 @@ def _run_worker(selector: str, agent: str, model: str | None, effort: str | None
         # Orca exports ORCA_CLI_COMMAND in sessions it starts; its guides say to use that
         # executable and never fall back to another. Only the supervised launch does so.
         return _run_orca(cmd, env, False, env.get("ORCA_CLI_COMMAND") or "orca",
-                         supervised=True, reserve=reserve, child_depth=child_depth)
+                         supervised=True, reserve=reserve, child_depth=child_depth, hook=hook)
     finally:
         _unlink_quietly(path)
 
@@ -5626,6 +5792,18 @@ def cmd_release(args, env: dict, home: Path) -> int:
     doc = _read_task_owner(path, task, repo)
     new, handoff, stamp = build(doc)
     changed = doc is None or _release_changed(doc, new)
+    if changed and handoff:  # before the owner lock; the lock's re-check catches any change
+        _lease = doc["current"] if doc else None
+        _run_policy("pre-handoff",
+                    {"task": task, "agent": _lease["agent"] if _lease else None,
+                     "model": _lease["model"] if _lease else None,
+                     "effort": _lease["effort"] if _lease else None,
+                     "role": _lease["role"] if _lease else "release",
+                     "worktree": f"path:{top}", "repo": str(_main_checkout(repo)),
+                     "handoff": {"kind": handoff["kind"], "ref": handoff["ref"]},
+                     "head": stamp["head"]},
+                    home, env, not args.apply, top,
+                    out=sys.stderr if args.json else None)  # stdout stays pure JSON
     if args.apply and changed:
         with _owner_lock(home, env):
             again = _read_task_owner(path, task, repo)
@@ -7326,7 +7504,7 @@ def _host_state(env: dict) -> dict:
     return {"cli": found, "orca": shutil.which("orca", path=path)}
 
 
-def _doctor_report(env: dict) -> dict:
+def _doctor_report(env: dict, home: Path) -> dict:
     """What `doctor` prints, as the versioned document `--json` writes. Reads PATH and
     `orca agent installed` only; a missing CLI or Orca is part of the report, never an error."""
     P = wfgraph.providers
@@ -7340,17 +7518,32 @@ def _doctor_report(env: dict) -> dict:
         providers[prov] = {"installed": bool(path), "orca_listed": in_orca, "executable": exe,
                            "path": path, "orca_agent": orca_id,
                            "capabilities": P.describe(prov, bool(path), in_orca)}
+    top = _cwd_top()
+    custom, errors = _custom_adapters(top, home, env)
+    cfg_paths = dict(zip(("global", "project"),
+                         routing_config_paths(top, home, env, name="adapters.json")))
+    custom_providers = {}
+    for name, ad in custom.items():
+        path = shutil.which(ad.executable, path=env.get("PATH", ""))
+        in_orca = ad.orca_id in listed if usable else None
+        custom_providers[name] = {"installed": bool(path), "orca_listed": in_orca,
+                                  "executable": ad.executable, "path": path,
+                                  "orca_agent": ad.orca_id, "source": ad.source,
+                                  "config": _visible(str(cfg_paths[ad.source] or "")),
+                                  "capabilities": P.describe(ad, bool(path), in_orca)}
     return {"schema": "agent-workflow/doctor", "version": DOCTOR_SCHEMA_VERSION,
             "orca": {"path": host["orca"], "agent_list_readable": listed is not None,
                      "capabilities": P.describe_orca(bool(host["orca"]), usable)},
-            "providers": providers}
+            "providers": providers, "custom_providers": custom_providers,
+            "adapter_errors": errors}
 
 
 def cmd_doctor(args, env: dict, home: Path) -> int:
-    report = _doctor_report(env)
+    report = _doctor_report(env, home)
+    code = REFUSED if report["adapter_errors"] else OK
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
-        return OK
+        return code
 
     def table(caps: dict) -> None:
         for c in wfgraph.providers.CAPABILITIES:
@@ -7367,7 +7560,20 @@ def cmd_doctor(args, env: dict, home: Path) -> int:
                   None: "no orca agent list"}[info["orca_listed"]]
         print(_visible(f"{prov}: {local}; {listed}"))
         table(info["capabilities"])
-    return OK  # a missing CLI is a report, not a failure
+    for prov, info in report["custom_providers"].items():
+        local = info["path"] or f"{info['executable']} not on PATH"
+        listed = {True: "orca lists it", False: "orca does not list it",
+                  None: "no orca agent list"}[info["orca_listed"]]
+        print(_visible(f"{prov} (custom, {info['source']}): {local}; {listed}"))
+        table(info["capabilities"])
+    for err in report["adapter_errors"]:
+        print(_visible(f"adapters: {err}"), file=sys.stderr)
+    top = _cwd_top()
+    if top:  # hooks are global-only: a repository's own file is never run, only noticed
+        proj = routing_config_paths(top, home, env, name="hooks.json")[1]
+        if os.path.lexists(proj):
+            print(_visible(f"project hooks.json found at {proj}: not run (hooks are global-only)"))
+    return code  # a missing CLI is a report, not a failure; an invalid adapters.json is
 
 
 def _host_key(env: dict) -> str:
@@ -7909,6 +8115,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 t["status"] = "pending"
         print("re-running dependents of " + ", ".join(sorted(args.changed)) + ": "
               + (", ".join(sorted(reset)) or "none"))
+    policy_hooks = _policy_hooks(home, env)  # an invalid hooks.json refuses before any launch
     target = _workflow_target(data, args, env)  # a workflow aimed at another repo uses its budget
     ctx = _budget_ctx(args, env, home, target)
     ctx["scope"] = scope  # a workflow's measurements are kept under its own scope
@@ -8367,6 +8574,21 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 _metered_check(ctx, ln["agent"], warned)
             except wfbudget.BudgetError as exc:  # nothing of this task started: it stays pending
                 unlaunched(tid, exc)
+            try:  # before the slot is reserved; no lock is held
+                _pin = pinned.get(tid)
+                _on_budget(ctx, home, env, not args.apply,
+                           {"task": tid, "agent": ln["agent"],
+                            "model": _cmd_opt(ln["cmd"], "--model"),
+                            "effort": _cmd_opt(ln["cmd"], "--effort"), "role": ln["role"],
+                            "worktree": f"path:{_pin.top}" if _pin else None,
+                            "repo": _pin.top if _pin else str(base)},
+                           _pin.top if _pin else str(base), policy_hooks)
+            except Refused as exc:  # the task stays pending, as for a metered gate
+                unlaunched(tid, exc)
+            except BaseException:  # Ctrl-C in a hook: nothing launched, so pending, not running
+                sched.defer(tid)
+                persist()
+                raise
             try:  # a retry (second attempt on) counts against the retry limit, keeps its role
                 ledger = _budget_check(ctx, scope, ln["role"], ln["agent"], tid,
                                        record=args.apply, ledger=ledger,
@@ -8384,6 +8606,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 print(f"  note: {note}")
             planned += 1
             if not args.apply:
+                _run_policy("pre-launch", {}, home, env, True, None, hooks=policy_hooks)
                 dry.append(tid)  # a dry run assumes success, after the whole batch has started
                 continue
             # this attempt's checkout: the one the preflight pinned, launched into by path (the
@@ -8409,6 +8632,23 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 why[tid] = changed_since
                 print(f"{tid}: {finish_task(tid, False, retry=False)}")
                 continue
+            try:  # before the journal entry and the launch; no lock is held here
+                _run_policy("pre-launch",
+                            {"task": tid, "agent": ln["agent"], "model": _cmd_opt(ln["cmd"], "--model"),
+                             "effort": _cmd_opt(ln["cmd"], "--effort"), "role": ln["role"],
+                             "worktree": f"path:{pin.top}", "repo": pin.top},
+                            home, env, False, pin.top, hooks=policy_hooks)
+            except Refused as exc:
+                print(f"{tid}: {exc}")
+                ledger = _release_slot(ctx, scope, ledger)  # the slot was reserved above
+                why[tid] = str(exc)
+                print(f"{tid}: {finish_task(tid, False, retry=False)}")
+                continue
+            except BaseException:  # Ctrl-C: the hook's group is killed; give the slot back, and
+                ledger = _release_slot(ctx, scope, ledger)  # take the start back: nothing launched
+                sched.defer(tid)
+                persist()
+                raise
             i = ln["cmd"].index("--worktree") + 1
             ln = launches[tid] = dict(ln, cmd=[*ln["cmd"][:i], f"path:{pin.top}",
                                                *ln["cmd"][i + 1:]])
