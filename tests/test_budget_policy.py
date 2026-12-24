@@ -209,7 +209,7 @@ class PolicyCliTests(tw.Base):
         return self.usage("--measure", prov, "--task", task, *extra)
 
     def test_measure_roundtrip_and_clear(self):
-        self.measure("claude", "22", "--tokens", "5")
+        self.measure("claude", "22", "--tokens", "5", "--estimated")
         self.measure("claude", "22", "--requests", "2", "--estimated")
         out = self.cli("usage")[1]
         self.assertRegex(out, r"measured issue-22 claude: requests 2, tokens 5 \(estimated, "
