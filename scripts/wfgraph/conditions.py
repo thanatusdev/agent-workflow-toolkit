@@ -27,8 +27,11 @@ def check(when, task: dict, where: str, errors: list[str]) -> None:
         errors.append(f"{where}: when has unknown field {key!r}")
     if "risk" in when and when["risk"] != "high":
         errors.append(f'{where}: when.risk must be "high"')
-    if "files" in when and not (graph._strs(when["files"]) and when["files"]):
-        errors.append(f"{where}: when.files must be a non-empty list of non-empty strings")
+    if "files" in when:
+        if not (graph._strs(when["files"]) and when["files"]):
+            errors.append(f"{where}: when.files must be a non-empty list of non-empty strings")
+        elif not all(graph._clean(g) for g in when["files"]):
+            errors.append(f"{where}: when.files has control characters")
     if "findings" in when and when["findings"] is not True:
         errors.append(f"{where}: when.findings must be true")
     if task.get("role") not in CHECKER_ROLES:

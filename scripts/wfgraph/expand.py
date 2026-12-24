@@ -38,14 +38,30 @@ def check(data) -> list[str]:
             _check_fan_out(t, where, errors)
         if "when" in t:
             conditions.check(t["when"], t, where, errors)
+    _check_groups(data, errors)
     _check_reuse(data, errors)
     return errors
+
+
+def _check_groups(data, errors: list[str]) -> None:
+    """A fan_out id is a group name a join resolves: it must be unique among all raw task ids."""
+    counts: dict[str, int] = {}
+    for t in _tasks(data):
+        if isinstance(t, dict) and isinstance(t.get("id"), str):
+            counts[t["id"]] = counts.get(t["id"], 0) + 1
+    for t in _tasks(data):
+        if isinstance(t, dict) and "fan_out" in t and counts.get(t.get("id"), 0) > 1:
+            errors.append(f"task {graph._show(t['id'])}: duplicate id: a fan_out group id must be unique")
+            counts[t["id"]] = 0  # once per id
 
 
 def _check_reuse(data, errors: list[str]) -> None:
     """`reuse` names one direct, same-role, non-group dependency, once, and not on a checker."""
     by_id = {t["id"]: t for t in _tasks(data) if isinstance(t, dict) and isinstance(t.get("id"), str)}
     named: dict[str, str] = {}
+    shard_ids = {f"{t['id']}.{s['id']}" for t in _tasks(data)
+                 if isinstance(t, dict) and isinstance(t.get("id"), str) and isinstance(t.get("fan_out"), list)
+                 for s in t["fan_out"] if isinstance(s, dict) and isinstance(s.get("id"), str)}
     for t in _tasks(data):
         if not isinstance(t, dict) or "reuse" not in t:
             continue
@@ -61,7 +77,9 @@ def _check_reuse(data, errors: list[str]) -> None:
             continue
         prior = by_id.get(dep)
         if prior is None:
-            continue  # the core reports the unknown dependency
+            if dep in shard_ids:
+                errors.append(f"{where}: reuse cannot name the generated fan_out shard {dep!r}")
+            continue  # otherwise the core reports the unknown dependency
         if "fan_out" in prior:
             errors.append(f"{where}: reuse cannot name the fan_out group {dep!r}")
             continue

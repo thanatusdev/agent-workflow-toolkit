@@ -123,14 +123,15 @@ class Scheduler:
         self.skipped[tid] = reason
         self._set(tid, "done")
 
-    def bypass_false(self, findings_of=lambda dep: None) -> dict[str, str]:
+    def bypass_false(self, findings_of=lambda dep: None, keep=()) -> dict[str, str]:
         """Bypass every ready task whose `when` is false, to a fixed point (a skip can make a
         conditional dependent ready). `findings_of` is conditions.holds' injected fact. Returns
-        {tid: reason} for what was bypassed now."""
+        {tid: reason} for what was bypassed now. Tasks in `keep` (held back by the caller, e.g. behind
+        stale work) stay pending, so their dependents wait too."""
         out: dict[str, str] = {}
         while True:
             todo = [(i, conditions.holds(self.tasks[i], self.tasks, findings_of))
-                    for i in self.ready_ids() if self.tasks[i].get("when")]
+                    for i in self.ready_ids() if self.tasks[i].get("when") and i not in keep]
             todo = [(i, why) for i, (ok, why) in todo if not ok]
             if not todo:
                 return out
@@ -193,7 +194,7 @@ def run_mock(data: dict, cap: int, fail: frozenset | set = frozenset(), facts_of
     """Run the workflow with a mock provider: every launch succeeds unless its task ID is in
     `fail`. Each round starts the ready set and then completes it, so rounds show parallelism.
     Returns {"rounds": [{"start": [...], "results": {id: status}, "blocked": [...]}],
-    "status": {id: status}, "attempts": {id: n}, "skipped": {id: reason}}. A ready task whose `when`
+    "status": {id: status}, "attempts": {id: n}} plus "skipped": {id: reason} only when a task was skipped. A ready task whose `when`
     is false is bypassed (status done, never started) and listed under the round it preceded as
     "skipped"; the mock cannot read findings, so an unknown finding counts as holding.
     `facts_of(task, prior, info) -> dict` (info: launched, status, skipped, log) makes each started
@@ -228,5 +229,7 @@ def run_mock(data: dict, cap: int, fail: frozenset | set = frozenset(), facts_of
         if bypassed:
             rounds[-1]["skipped"] = sorted(bypassed)
     sched.propagate_blocked()
-    return {"rounds": rounds, "status": dict(sched.status), "attempts": dict(sched.attempts),
-            "skipped": skipped}
+    result = {"rounds": rounds, "status": dict(sched.status), "attempts": dict(sched.attempts)}
+    if skipped:  # only a version 2 `when` adds the key: a version 1 result keeps its shape
+        result["skipped"] = skipped
+    return result

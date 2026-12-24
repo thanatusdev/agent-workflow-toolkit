@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import re
 import json
 import random
 import sys
@@ -538,7 +540,8 @@ def good_facts(**over):
     f = {"launched": True, "status": "done", "session": "ref", "resume_cli": "supported",
          "resume_orca": "supported", "context_tokens": 1000,
          "route": {"prior": ("codex", "m", "e"), "task": ("codex", "m", "e")},
-         "checkout": {"prior": "k", "task": "k", "between": []}}
+         "checkout": {"prior": "k", "task": "k", "between": []},
+         "skipped": False, "held": False, "timed_out": False, "unknown": False}
     f.update(over)
     return f
 
@@ -726,3 +729,174 @@ for _name in [n for n in dir(tw.ProviderAdapterTests) if n.startswith("test_")]:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewFixPureTests(unittest.TestCase):
+    """Regressions from the #65 review: duplicate groups, shard reuse, glob controls, fail-closed
+    reuse facts, the v1 mock shape."""
+
+    def test_duplicate_fan_out_group_id_is_refused(self):  # P1-4
+        d = v2(api([shard("a", "a")]), api([shard("b", "b")]), tw.wf_task("join", ["api"]))
+        self.assertTrue(any("duplicate id" in e for e in graph.validate(d)), graph.validate(d))
+        d = v2(tw.wf_task("api", files=["x.py"]), api(), tw.wf_task("join", ["api"]))
+        self.assertTrue(any("duplicate id" in e for e in graph.validate(d)), graph.validate(d))
+
+    def test_reuse_cannot_name_a_generated_shard(self):  # P2-1
+        d = v2(api(), tw.wf_task("b", ["api.a"], role="reviewer", reuse="api.a"),
+               tw.wf_task("c", ["api.a"], reuse="api.a"))
+        errs = graph.validate(d)
+        self.assertEqual(len([e for e in errs if "generated fan_out shard" in e]), 2, errs)
+
+    def test_glob_with_control_characters_is_refused(self):  # P2-3
+        d = v2(tw.wf_task("src"), tw.wf_task("skip", ["src"], role="verifier", when={"files": ["x\ny"]}))
+        self.assertTrue(any("control characters" in e for e in graph.validate(d)), graph.validate(d))
+
+    def test_pool_fails_closed_on_unknown_facts(self):  # P1-6
+        A, B = PoolDecideTests.A, PoolDecideTests.B
+        cases = (
+            {"checkout": {"prior": "k", "task": "k"}},
+            {"checkout": {"prior": "k", "task": "k", "between": None}},
+            {"route": {"prior": (None, None, None), "task": (None, None, None)}},
+            {"route": {"prior": ("codex", "m", None), "task": ("codex", "m", None)}},
+            {"held": None}, {"unknown": None}, {"skipped": None}, {"timed_out": None},
+            {"context_tokens": -1},
+        )
+        for over in cases:
+            facts = good_facts(**over)
+            self.assertEqual(pool.decide(B, A, facts)[0], "fresh", over)
+        for key in ("held", "unknown", "skipped", "timed_out"):
+            facts = good_facts()
+            del facts[key]
+            self.assertEqual(pool.decide(B, A, facts)[0], "fresh", key)
+        self.assertEqual(pool.decide(B, A, good_facts())[0], "reuse")
+
+    def test_v1_mock_result_keeps_its_shape(self):  # P2-4
+        example = Path(__file__).resolve().parent.parent / "examples" / "workflow.example.json"
+        data = graph.load(example)
+        for fail in (set(), {"plan"}):
+            out = wf.wfgraph.run_mock(data, 2, fail)
+            self.assertEqual(set(out), {"rounds", "status", "attempts"})
+            for rnd in out["rounds"]:
+                self.assertEqual(set(rnd), {"start", "results", "blocked"})
+
+    def test_bypass_false_keeps_held_back_tasks_pending(self):  # P1-3 (scheduler half)
+        d = v2(tw.wf_task("up"), tw.wf_task("skip", ["up"], role="verifier", when={"risk": "high"}),
+               tw.wf_task("after", ["skip"]))
+        s = wf.wfgraph.Scheduler(expand.expand(d), 1)
+        s.start("up")
+        s.finish("up", True)
+        self.assertEqual(s.bypass_false(lambda x: None, {"skip"}), {})
+        self.assertEqual(s.ready({"skip"}), [])
+        self.assertEqual(s.status["after"], "pending")
+        self.assertEqual(list(s.bypass_false()), ["skip"])
+
+
+pool = wf.wfgraph.pool
+
+
+class ReviewFixRunTests(tw.ProviderAdapterTests):
+    """Runner regressions from the #65 review (mocked Orca)."""
+
+    FINDING = {"file": "a.py", "line": 3, "severity": "P1", "evidence": "trace", "failure_scenario": "crash"}
+
+    def ok_verify(self, task, commit, sel, env, peers=None):
+        return {"ok": True, "checks": []}
+
+    def test_skipped_auditor_is_not_a_verified_peer(self):  # P1-1
+        fid = wf.wfgraph.verify.merge_findings({"b": [self.FINDING]})[0]["id"]
+        d, h = self.git_repo("sk", {"old.json": '{"findings": []}',
+                                    "stale.json": json.dumps({fid: {"claude": "refuted"}}),
+                                    "new.json": json.dumps({"findings": [self.FINDING]})})
+        path = self.write(v2(
+            tw.wf_task("src", provider="codex"),
+            tw.wf_task("a", ["src"], provider="codex", role="auditor", outputs=["old.json", "stale.json"],
+                       when={"risk": "high"}),
+            tw.wf_task("b", ["a"], provider="codex", role="auditor", outputs=["new.json"])))
+        code, out = self.run_apply(path, f"done\ndone {h[:9]}\n", None, "--worktree", f"path:{d}",
+                                   "--concurrency", "1")
+        self.assertIn("a: skipped", out)
+        self.assertIn("P1 finding", out)
+        self.assertNotEqual(code, 0, out)
+
+    def test_unresolved_auditor_checkout_leaves_findings_unknown(self):  # P1-2
+        self.in_tmp()
+        self.linked_checkouts()
+        (self.tmp / "f.json").write_text('{"findings": []}', encoding="utf-8")  # the runner's directory
+        path = self.write(v2(
+            tw.wf_task("aud", provider="codex", role="auditor", outputs=["f.json"]),
+            tw.wf_task("ver", ["aud"], provider="codex", role="verifier", when={"findings": True})))
+        real = wf._task_bases
+
+        def without_aud(*a, **k):  # the checkout of aud was not resolved to a base directory
+            return {t: b for t, b in real(*a, **k).items() if t != "aud"}
+        with mock.patch.object(wf, "_verify_done", self.ok_verify), \
+                mock.patch.object(wf, "_task_bases", without_aud):
+            code, out = self.run_apply(path, "done\ndone\n", None, "--concurrency", "1")
+        self.assertNotIn("ver: skipped", out)
+        self.assertEqual(code, 0, out)
+        self.assertIn("task ver", " ".join(self.launches()))
+
+    def test_checker_behind_stale_work_is_not_bypassed_on_resume(self):  # P1-3
+        self.in_tmp()
+        self.linked_checkouts()
+        path = self.write(v2(
+            tw.wf_task("up", provider="codex", docs=["r.md"]),
+            tw.wf_task("skip", ["up"], provider="codex", role="verifier", when={"risk": "high"}),
+            tw.wf_task("after", ["skip"], provider="codex", role="reviewer")))
+        (self.tmp / ".wt").mkdir(exist_ok=True)
+        self.run_apply(path, "", None, "--concurrency", "1")  # input ends while up runs
+
+        def edit_then_ok(task, commit, sel, env, peers=None):
+            if task["id"] == "up":
+                (Path(sel.split(":", 1)[1]) / "r.md").write_text("changed\n", encoding="utf-8")
+            return {"ok": True, "checks": []}
+        with mock.patch.object(wf, "_verify_done", edit_then_ok):
+            code, out = self.resume(path, "done\ndone\ndone\n", "--concurrency", "1")
+        self.assertIn("up: its definition or inputs changed", out)
+        self.assertNotIn("after launched", out)
+        self.assertNotIn("skip: skipped", out)
+
+    def test_retained_skip_of_an_auditor_survives_a_resume(self):  # P2-2
+        self.in_tmp()
+        self.linked_checkouts()
+
+        def make(objective):
+            return self.write(v2(
+                tw.wf_task("src", provider="codex"),
+                tw.wf_task("aud", ["src"], provider="codex", role="auditor", outputs=["f.json"],
+                           when={"risk": "high"}),
+                tw.wf_task("ver", ["aud"], provider="codex", role="verifier", when={"findings": True},
+                           objective=objective)))
+        path = make("first")
+        with mock.patch.object(wf, "_verify_done", self.ok_verify):
+            code, out = self.run_apply(path, "done\n", None, "--concurrency", "1")
+        self.assertIn("ver: skipped", out)
+        before = len(self.launches())
+        make("second")
+        with mock.patch.object(wf, "_verify_done", self.ok_verify):
+            code, out = self.resume(path, "done\n", "--concurrency", "1")
+        self.assertEqual(len(self.launches()), before, out)
+        self.assertIn("ver: skipped", out)
+
+    def test_statically_skipped_provider_does_not_block_the_run(self):  # P1-5
+        self.in_tmp()
+        self.linked_checkouts()
+        path = self.write(v2(
+            tw.wf_task("src", provider="codex"),
+            tw.wf_task("skip", ["src"], provider="claude", role="verifier", when={"risk": "high"}),
+            tw.wf_task("after", ["skip"], provider="codex", role="reviewer")))
+        cfg = self.tmp / "budget.json"
+        cfg.write_text(json.dumps({"policy": "gate", "profiles": {"balanced": {"max_tokens": 5}}}))
+        self.env["AW_BUDGET_CONFIG"] = str(cfg)
+        scope = "wf-" + re.sub(r"\W", "_", Path(path).stem)[:30] + "-" + hashlib.sha256(
+            str(Path(path).resolve()).encode()).hexdigest()[:8]
+        code, out = self.cli("usage", "--measure", "claude", "--task", scope, "--tokens", "9", "--apply")
+        self.assertEqual(code, 0, out)
+        with mock.patch.object(wf, "_verify_done", self.ok_verify):
+            code, out = self.run_apply(path, "done\ndone\n", None, "--concurrency", "1")
+        self.assertEqual(code, 0, out)
+        self.assertIn("skip: skipped", out)
+
+
+for _name in [n for n in dir(tw.ProviderAdapterTests) if n.startswith("test_")]:
+    setattr(ReviewFixRunTests, _name, None)

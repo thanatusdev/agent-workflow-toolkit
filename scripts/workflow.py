@@ -7984,9 +7984,11 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                       f"limit; --concurrency {args.concurrency} needs a higher --profile")
     probe = wfgraph.Scheduler(data, args.concurrency)
     probe.propagate_blocked()  # tasks behind an already-failed dependency never launch
-    launchable = {i for i, st in probe.status.items() if st == "pending"}
-    # only tasks that will launch are routed: a finished task's fields are never used
     by_id = {t["id"]: t for t in data["tasks"]}
+    never = {i for i, t in by_id.items()  # a static `when` that is false: never launched, no route or budget
+             if t.get("when") and wfgraph.conditions.static(t, by_id) is False}
+    launchable = {i for i, st in probe.status.items() if st == "pending"} - never
+    # only tasks that will launch are routed: a finished task's fields are never used
     # a resumed run's producers stay where they ran, whatever --worktree says now
     producers = {i: (e.get("launch") or {}).get("selector")
              for i, e in ((resumed or {}).get("tasks") or {}).items()}
@@ -8122,6 +8124,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         for tid, e in state["tasks"].items():
             if tid in sched.attempts:
                 sched.attempts[tid] = e["attempts"]
+            if e.get("status") == "completed" and e.get("skipped") and sched.status.get(tid) == "done":
+                sched.skipped[tid] = e["skipped"]  # a retained skip stays a skip
     base = Path.cwd()
     if bases is None:
         bases = _task_bases(data, args, env) if store else {}
@@ -8172,9 +8176,9 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         (a dry run, or a missing or unreadable file), which counts as holding."""
         if dep in sched.skipped:
             return 0
-        if not args.apply or sched.status.get(dep) != "done":
-            return None
-        return _findings_count(tasks[dep], Path(bases[dep]) if bases.get(dep) else base)
+        if not args.apply or sched.status.get(dep) != "done" or not bases.get(dep):
+            return None  # an unresolved checkout may not hold the report: never read another one
+        return _findings_count(tasks[dep], Path(bases[dep]))
 
     def skip_task(tid: str, why_not: str) -> None:
         """Record a bypassed task: completed without an attempt, its inputs fingerprinted so a
@@ -8261,7 +8265,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             peers = {}
             if tasks[tid].get("role") == "auditor":  # reports of auditors that already passed
                 for pid, pt in tasks.items():
-                    if pid != tid and pt.get("role") == "auditor" and sched.status[pid] == "done":
+                    if pid != tid and pt.get("role") == "auditor" and sched.status[pid] == "done" \
+                            and pid not in sched.skipped:  # a skipped auditor has no report to count
                         pcwd = _selector_repo(args.worktree or f"name:{worktree_name(pid)}", env)
                         if pcwd:
                             peers[pid] = (pt, pcwd)
@@ -8402,9 +8407,9 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             ctx["scope"] = scope
             sched.cap = min(args.concurrency, ctx["eff"]["concurrency"])
             sched.priority = _priority(data, ctx["mode"])  # the mode may have changed
-        skip = {i for i in launches if held and holder(selector[i])
-                or stale.intersection(tasks[i].get("depends_on", []))}  # never on stale work
-        for tid, why_not in sched.bypass_false(findings_of).items():
+        skip = {i for i in launches if held and holder(selector[i])}
+        skip |= {i for i, t in tasks.items() if stale.intersection(t.get("depends_on", []))}  # never on stale work
+        for tid, why_not in sched.bypass_false(findings_of, skip).items():
             skip_task(tid, why_not)  # a false `when`: settled, never launched
         batch = sched.ready(skip)
         if not batch:
@@ -8729,7 +8734,7 @@ def cmd_run(args, env: dict, home: Path) -> int:
             print(_reuse_line(i, by_id_mock[i]["reuse"], decision, reasons))
     by_id = {t["id"]: t for t in data["tasks"]}
     for i in sorted(result["status"]):
-        if result["status"][i] == "done" and i not in result["skipped"]:
+        if result["status"][i] == "done" and i not in result.get("skipped", ()):
             line = wfgraph.conditions.pending_findings(by_id[i], by_id)
             if line:
                 print(f"{i}: {line}")
@@ -8739,7 +8744,7 @@ def cmd_run(args, env: dict, home: Path) -> int:
         print("blocked (a dependency failed, never started): " + ", ".join(blocked))
     counts = {k: sum(1 for v in status.values() if v == k) for k in wfgraph.STATUSES}
     print("mock run: " + ", ".join(f"{n} {k}" for k, n in counts.items() if n)
-          + (f" ({len(result['skipped'])} skipped)" if result["skipped"] else ""))
+          + (f" ({len(result['skipped'])} skipped)" if result.get("skipped") else ""))
     return OK if all(v == "done" for v in status.values()) else CHANGES
 
 
