@@ -26,7 +26,7 @@ LISTING_CAP = 200_000
 GREP_CAP = 4 * 1024 * 1024
 LISTING_BYTES = 32 * 1024 * 1024  # read cap of the listing: about 200 000 paths of 160 bytes
 REASONS_SHOWN = 3
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 CACHE_MAX_BYTES = 32 * 1024 * 1024
 RACY_NS = 2_000_000_000  # an entry this close to the cache's write time may hide a later edit
 
@@ -383,7 +383,7 @@ def load_attrs(git, attrs: dict, candidates) -> None:
     """Fill attrs[path] with the linguist attributes that are on, for the candidates that a
     path-only test does not already decide (one `git check-attr` call)."""
     todo = [p for p in candidates if p not in attrs and classify(p, (), None) in
-            (None, "lockfile", "generated suffix")]
+            (None, "lockfile", "generated suffix")]  # a path rule decides the rest
     if not todo:
         return
     out = _split_z(git("check-attr", "-z", "--stdin", "linguist-generated", "linguist-vendored",
@@ -405,37 +405,6 @@ def cache_file(state_dir, top: str) -> str:
 
 def _stamp(st) -> list:
     return [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino]
-
-
-def ignore_stamp(top: str, listing, git) -> list:
-    """[[path, stamp or None]] of every file that decides what is ignored or generated: each
-    .gitignore and .gitattributes in the work tree (an ignored one too: git still reads it, so
-    the listing is not enough), git's info/exclude and info/attributes, and the files
-    core.excludesFile and core.attributesFile name (a relative one is relative to the work tree,
-    where git runs) with git's default global ones."""
-    found = _split_z(git("ls-files", "-z", "--cached", "--others", "--ignored",
-                         "--exclude-standard", "--", ":(glob)**/.gitignore",
-                         ":(glob)**/.gitattributes",
-                         *(f":(exclude,glob)**/{d}/**" for d in EXCLUDED_DIRS)))
-    files = [os.path.join(top, _decode(p)) for p in found]
-    files += [os.path.join(top, p) for p in listing
-              if posixpath.basename(p) in (".gitignore", ".gitattributes")]
-    for gp in ("info/exclude", "info/attributes"):
-        out = git("rev-parse", "--git-path", gp).decode("utf-8", "surrogateescape").strip()
-        files.append(os.path.join(top, out))
-    for key in ("core.excludesFile", "core.attributesFile"):
-        out = git("config", "--get", key, ok=(0, 1)).decode("utf-8", "surrogateescape").strip()
-        if out:
-            files.append(os.path.join(top, os.path.expanduser(out)))
-    files += [os.path.expanduser("~/.config/git/ignore"),
-              os.path.expanduser("~/.config/git/attributes")]
-    stamps = []
-    for f in sorted(set(files)):
-        try:
-            stamps.append([f, _stamp(os.lstat(f))])
-        except OSError:
-            stamps.append([f, None])
-    return stamps
 
 
 def _valid_entry(e) -> bool:
@@ -472,7 +441,7 @@ def load_cache(path: str) -> dict | None:
         return None
     if not (isinstance(doc, dict) and doc.get("version") == CACHE_VERSION
             and isinstance(doc.get("top"), str) and isinstance(doc.get("head"), str)
-            and isinstance(doc.get("listing"), str) and isinstance(doc.get("ignore"), list)
+            and isinstance(doc.get("listing"), str)
             and isinstance(doc.get("written_ns"), int) and isinstance(doc.get("entries"), dict)):
         return None
     if not all(isinstance(k, str) and _valid_entry(v) for k, v in doc["entries"].items()):
@@ -512,22 +481,25 @@ def save_cache(path: str, doc: dict) -> None:
         raise
 
 
+# classes an attribute can still replace: the others are decided by the path alone
+_ATTR_OVERRIDES = (None, "binary", "generated header")
+
+
 def inventory(top: str, listing, head: str, git, cache_path: str | None):
     """(entries, status, reparsed, notes): {path: (class, lang, imports, size)} for every listed
     file of a parsed language, from the cache where a file's stamp (size, mtime, ctime, inode) is
-    unchanged. The cache is dropped whole when HEAD, the listing or an ignore/attributes file
-    changed; it only memoizes per-file work, so the listing itself is always fresh. status is
-    hit, partial, miss or (cache_path None) off."""
+    unchanged. The cache is dropped whole when HEAD or the listing changed; it only memoizes
+    what depends on a file's content and path (binary, generated header, imports), so the listing
+    and the attribute classes (`git check-attr`, which reads every attributes file git does) are
+    always fresh. status is hit, partial, miss or (cache_path None) off."""
     cands = sorted(p for p in listing if lang_of(p) in _SCANNERS)
     notes = []
     digest = hashlib.sha256("\0".join(sorted(listing)).encode("utf-8", "surrogateescape")
                             ).hexdigest()
-    ign = ignore_stamp(top, listing, git) if cache_path else []
     old = None
     if cache_path:
         doc = load_cache(cache_path)
-        if (doc and doc["top"] == top and doc["head"] == head and doc["listing"] == digest
-                and doc["ignore"] == ign):
+        if (doc and doc["top"] == top and doc["head"] == head and doc["listing"] == digest):
             old = doc["entries"]
     stored, result, todo = {}, {}, []
     for p in cands:
@@ -542,8 +514,6 @@ def inventory(top: str, listing, head: str, git, cache_path: str | None):
             result[p] = (prev[4], prev[5], prev[6], prev[0])
         else:
             todo.append((p, stamp, st))
-    attrs: dict = {}
-    load_attrs(git, attrs, [p for p, _, _ in todo])
     now = time.time_ns()
     for p, stamp, st in todo:
         lang = lang_of(p)
@@ -555,7 +525,7 @@ def inventory(top: str, listing, head: str, git, cache_path: str | None):
             elif isinstance(r, str):
                 continue  # vanished or not a regular file since the listing
             else:
-                why = classify(p, attrs.get(p, ()), r[1])
+                why = classify(p, (), r[1])  # attributes are applied below, never cached
                 if why is None:
                     imports = scan_imports(p, lang, r[1].decode("utf-8", "replace"),
                                            listing) or []
@@ -563,12 +533,17 @@ def inventory(top: str, listing, head: str, git, cache_path: str | None):
         keep = [stamp[0], -1, -1, 0] if racy else stamp  # never matches: re-read next run
         stored[p] = keep + [why, lang, imports]
         result[p] = (why, lang, imports, stamp[0])
+    attrs: dict = {}
+    load_attrs(git, attrs, [p for p, v in result.items() if v[0] in _ATTR_OVERRIDES])
+    for p, (why, lang, imports, size) in list(result.items()):
+        if why in _ATTR_OVERRIDES and attrs.get(p):
+            result[p] = (classify(p, attrs[p], None), lang, [], size)
     status = "off" if not cache_path else "miss" if old is None else (
         "partial" if todo else "hit")
     if cache_path and status != "hit":
         try:
             save_cache(cache_path, {"version": CACHE_VERSION, "top": top, "head": head,
-                                    "ignore": ign, "listing": digest,
+                                    "listing": digest,
                                     "written_ns": now, "entries": stored})
         except OSError as exc:
             notes.append(f"cache not saved: {exc}")

@@ -3555,7 +3555,12 @@ def _discover_run(argv: list, env: dict, input: bytes | None, cap: int, step: st
         proc.kill()
         proc.wait()
         raise Refused(f"git {step} timed out after {GIT_STAMP_TIMEOUT}s; no manifest was built")
-    proc.wait()
+    try:
+        proc.wait(max(deadline - time.monotonic(), 0.01))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise Refused(f"git {step} timed out after {GIT_STAMP_TIMEOUT}s; no manifest was built") from None
     for stream in (proc.stdout, proc.stderr):
         with contextlib.suppress(OSError):
             stream.close()
@@ -3637,7 +3642,15 @@ def cmd_discover(args, env: dict, home: Path) -> int:
         # compares with the working tree: a filter in this checkout's config is refused, and so
         # is a populated submodule (git would open it and run what its own config names)
         env2 = _own_git_env(top)
-        _refuse_populated_submodules(top, env2)
+        def index_listing(t):
+            raw = _discover_git(t, "ls-files", "--stage", "-z", env=env2,
+                                cap=wfdiscover.LISTING_BYTES)
+            if raw.truncated:  # an unread rest could hold a populated submodule: refuse
+                raise Refused("the index listing passed "
+                              f"{wfdiscover.LISTING_BYTES >> 20} MiB; the submodules could not "
+                              "be checked, so no manifest was built")
+            return raw
+        _refuse_populated_submodules(top, env2, index_listing)
         return _discover_git(top, argv[0], "--ignore-submodules=dirty", *argv[1:], env=env2)
     try:
         m = wfdiscover.build(top, str(repo), lambda *a, **k: _discover_git(top, *a, **k), diff_git,
@@ -3664,46 +3677,44 @@ def cmd_discover(args, env: dict, home: Path) -> int:
         def dump(obj):
             return json.dumps(obj, separators=(",", ":"))
 
-        def fits(obj):
-            return len(dump(obj).encode("utf-8")) <= args.max_bytes
-        out = {**pub, "files": pub["files"][:args.max_files], "truncated": total - min(
-            total, args.max_files)}
-        cut = total > args.max_files
-        # drop, in this order, whatever does not fit; the artifact (full object) holds all of it
-        steps = [("files", lambda o: o["files"][:len(o["files"]) // 2]),
-                 ("docs", lambda o: o["docs"][:-1]),
-                 ("not_found", lambda o: o["not_found"][:-1]),
-                 ("notes", lambda o: o["notes"][:-1])]
+        def size(obj):
+            return len(dump(obj).encode("utf-8"))
+        lists = ("files", "docs", "not_found", "notes")
 
-        def shrink_all():
-            nonlocal cut
-            for key, shrink in steps:
-                while not fits(out) and out.get(key):
-                    out[key] = shrink(out)
-                    cut = True
-        def minimal():
-            nonlocal out, cut
-            out = {k: out[k] for k in ("version", "repo", "head", "cache", "artifact", "warning")
-                   if k in out}
-            out.update({"files": [], "truncated": total})
-            cut = True
-        shrink_all()
-        if not fits(out):
-            minimal()
-        out["truncated"] = total - len(out["files"])
-        warning = None
-        if cut:
-            full = dump({**pub, "artifact": apath, "truncated": 0}).encode("utf-8") + b"\n"
-            path, warning = save(full)
-            out["artifact"] = path
+        def build(cuts: dict, artifact, warning):
+            """The whole documented object: every key of v1, the lists cut as `cuts` says."""
+            o = {**pub, **{k: pub[k][:n] for k, n in cuts.items()}}
+            o["truncated"] = total - len(o["files"])
+            o["artifact"] = artifact
             if warning:
-                out["warning"] = warning
-        else:
-            out["artifact"] = None
-        shrink_all()  # the artifact path and a warning added bytes: the artifact holds it all
-        if not fits(out):
-            minimal()
-        out["truncated"] = total - len(out["files"])
+                o["warning"] = warning
+            return o
+        full_cuts = {k: len(pub[k]) for k in lists}
+        full_cuts["files"] = min(total, args.max_files)
+        cuts = dict(full_cuts)
+        smallest = {k: 0 for k in lists}
+        if total <= args.max_files and size(build(cuts, None, None)) <= args.max_bytes:
+            print(dump(build(cuts, None, None)))
+            return OK
+        # something is cut: the artifact (the whole object) holds all of it, and its path or a
+        # warning is part of what must fit
+        floor = size(build(smallest, apath, None))
+        if floor > args.max_bytes:
+            raise Refused(f"--json needs at least {floor} bytes for this repository (every list "
+                          f"emptied, the full manifest in an artifact); --max-bytes is "
+                          f"{args.max_bytes}")
+        path, warning = save(dump({**pub, "artifact": apath, "truncated": 0}).encode("utf-8")
+                             + b"\n")
+        # drop, in this order, whatever does not fit; halve the files, then one item at a time
+        for key in lists:
+            while size(build(cuts, path, warning)) > args.max_bytes and cuts[key]:
+                cuts[key] = cuts[key] // 2 if key == "files" else cuts[key] - 1
+        out = build(cuts, path, warning)
+        if size(out) > args.max_bytes:  # only a long warning can still make it too big
+            out = build(smallest, path, warning[:20] if warning else None)
+        if size(out) > args.max_bytes:
+            raise Refused(f"--json needs at least {size(out)} bytes for this repository; "
+                          f"--max-bytes is {args.max_bytes}")
         print(dump(out))
         return OK
     text, spilled, shown, clipped = wfdiscover.render(m, args.max_files, args.max_lines,
@@ -4333,14 +4344,15 @@ def _own_git_env(top) -> dict:
     return _git_env(_GIT_BASE_CONFIG)
 
 
-def _refuse_populated_submodules(cwd, env: dict) -> None:
+def _refuse_populated_submodules(cwd, env: dict, ls_files=None) -> None:
     """Refuse (Refused) a checkout with a populated submodule: an index entry of mode 160000
     whose directory holds a checkout of its own (a `.git` inside). git status descends into one,
     reads its config and runs a filter that config names, which _refuse_local_filters (it reads
     this checkout's config only) cannot see; accepting its dirty or moved state unread would
     vouch for what nobody looked at. A submodule that is not initialized (an empty directory)
     is never opened and verifies. ls-files reads the index and does not descend; a listing that
-    cannot be read refuses."""
+    cannot be read refuses. `ls_files(top)` replaces the plain ls-files call (discover passes its
+    capped runner; it raises Refused itself, an over-cap listing included)."""
     def fail(why):
         return Refused(f"cannot read the submodules of {_visible(cwd)} ({why}); nothing was "
                        "verified.")
@@ -4348,11 +4360,15 @@ def _refuse_populated_submodules(cwd, env: dict) -> None:
     if r is None or r.returncode != 0:
         raise fail("not a git checkout")
     top = os.fsdecode(r.stdout[:-1] if r.stdout.endswith(b"\n") else r.stdout)
-    r = _own_git(top, "ls-files", "--stage", "-z", env=env)
-    if r is None or r.returncode != 0:
-        raise fail("git ls-files failed")
+    if ls_files is not None:
+        listing = ls_files(top)
+    else:
+        r = _own_git(top, "ls-files", "--stage", "-z", env=env)
+        if r is None or r.returncode != 0:
+            raise fail("git ls-files failed")
+        listing = r.stdout
     found = []
-    for entry in r.stdout.split(b"\0"):
+    for entry in listing.split(b"\0"):
         meta, _, rel = entry.partition(b"\t")
         if meta.startswith(b"160000 ") and os.path.lexists(
                 os.path.join(os.fsencode(top), rel, b".git")):

@@ -1,6 +1,7 @@
 """Issue #63 (63a): `aw discover`. Real temp git repos, a fake HOME and a private state dir."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -175,7 +176,7 @@ class SeedTests(DiscoverBase):
         self.assertEqual(self.paths(out), ["a.txt"])
         self.assertEqual(out["not_found"], ["ign.txt", "nope.txt"])
         code, text = self.run_discover("--path", "ign.txt")
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 0, out)
         self.assertIn("Not found or ignored:", text)
         self.assertIn("Files: none", text)
 
@@ -311,7 +312,7 @@ class BoundTests(DiscoverBase):
     def test_overflow_is_spilled_to_an_inspectable_artifact(self):
         self.many()
         code, out = self.run_discover("--query", "needle")
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 0, out)
         lines = out.splitlines()
         self.assertLessEqual(len(lines) - 1, 200)
         self.assertLessEqual(len("\n".join(lines[:-1]).encode()), 16 * 1024)
@@ -356,7 +357,7 @@ class BoundTests(DiscoverBase):
     def test_json_is_bounded_and_names_the_artifact(self):
         self.many()
         code, out = self.run_discover("--query", "needle", "--json", "--max-bytes", "4000")
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 0, out)
         self.assertLessEqual(len(out.encode()), 4001)
         data = json.loads(out)
         self.assertEqual(data["truncated"], 300 - len(data["files"]))
@@ -477,7 +478,7 @@ class RefusalTests(DiscoverBase):
         write(self.repo, "a.txt", "a\n")
         self.commit()
         code, out = self.run_discover("--query", "absent")
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 0, out)
         self.assertIn("Files: none", out)
 
 
@@ -495,6 +496,48 @@ class ReviewFixTests(DiscoverBase):
         code, out = self.run_discover("--base", "main")
         self.assertEqual(code, 2, out)
         self.assertIn("populated submodule", out)
+
+    def test_submodule_check_listing_is_capped_and_over_cap_refuses(self):
+        write(self.repo, "a.py", "x\n")
+        self.commit()
+        calls = []
+        real = wf._discover_git
+
+        def spy(top, *argv, **kw):
+            calls.append((argv, kw.get("cap")))
+            return real(top, *argv, **kw)
+        with mock.patch.object(wf, "_discover_git", spy):
+            code, out = self.run_discover("--base", "main")
+        self.assertEqual(code, 0, out)
+        stage = [c for a, c in calls if a[:2] == ("ls-files", "--stage")]
+        self.assertEqual(stage, [wd.LISTING_BYTES])
+        with mock.patch.object(wd, "LISTING_BYTES", 5):
+            code, out = self.run_discover("--base", "main")
+        self.assertEqual(code, 2, out)
+        self.assertIn("submodules could not be checked", out)
+
+    def test_git_wait_after_the_readers_keeps_the_one_deadline(self):
+        class Pipe(io.BytesIO):
+            pass
+
+        class Proc:
+            returncode = 0
+            killed = False
+
+            def __init__(self, *a, **k):
+                self.stdin, self.stdout, self.stderr = None, Pipe(b""), Pipe(b"")
+
+            def wait(self, timeout=None):
+                if timeout is None or self.killed:
+                    return 0  # an unbounded wait would hang here for real
+                raise subprocess.TimeoutExpired("git", timeout)
+
+            def kill(self):
+                self.killed = True
+        with mock.patch.object(subprocess, "Popen", Proc):
+            with self.assertRaises(wf.Refused) as cm:
+                wf._discover_run(["git"], {}, None, 10, "status", (0,))
+        self.assertIn("timed out", str(cm.exception))
 
     def test_diff_is_told_to_skip_excluded_directories_and_dirty_submodules(self):
         write(self.repo, "vendor/foo.txt", "x\n")
@@ -522,9 +565,9 @@ class ReviewFixTests(DiscoverBase):
         self.commit()
         args = [x for i in range(6) for x in ("--path", f"d{i}/m.py")]
         full = self.as_json("--max-bytes", "100000", *args)
-        for cap in (700, 420, 350, 300):
+        for cap in (900, 700, 560, 490):
             code, out = self.run_discover("--json", "--max-bytes", str(cap), *args)
-            self.assertEqual(code, 0)
+            self.assertEqual(code, 0, out)
             self.assertLessEqual(len(out.strip().encode()), cap, cap)
             data = json.loads(out)
             self.assertIsNotNone(data["artifact"], cap)  # each cap cuts something
@@ -532,13 +575,35 @@ class ReviewFixTests(DiscoverBase):
             self.assertEqual(saved["docs"], full["docs"], cap)
             self.assertEqual(self.paths(saved), self.paths(full), cap)
 
+    def test_json_every_cap_either_fits_with_every_documented_key_or_refuses(self):
+        for i in range(6):
+            write(self.repo, f"d{i}/AGENTS.md", "x\n")
+            write(self.repo, f"d{i}/m.py", "x\n")
+        write(self.repo, "AGENTS.md", "x\n")
+        self.commit()
+        args = [x for i in range(6) for x in ("--path", f"d{i}/m.py")]
+        keys = {"version", "repo", "head", "seeds", "docs", "files", "excluded", "lsp",
+                "truncated", "artifact", "cache", "reparsed", "not_found", "notes"}
+        outcomes = set()
+        for cap in list(range(470, 500)) + [100]:  # the 429/430 boundary of the old fallback
+            code, out = self.run_discover("--json", "--max-bytes", str(cap), *args)
+            if code == 0:
+                outcomes.add("ok")
+                self.assertLessEqual(len(out.strip().encode()), cap, cap)
+                self.assertTrue(keys <= set(json.loads(out)), cap)
+            else:
+                outcomes.add("refused")
+                self.assertEqual(code, 2, cap)
+                self.assertIn("--json needs at least", out)
+        self.assertEqual(outcomes, {"ok", "refused"})
+
     def test_json_with_a_long_missing_path_stays_within_the_cap(self):
         write(self.repo, "a.py", "x\n")
         self.commit()
-        code, out = self.run_discover("--json", "--max-bytes", "1000", "--path", "a.py",
+        code, out = self.run_discover("--json", "--max-bytes", "4600", "--path", "a.py",
                                       "--path", "n/" + "x" * 4000)
-        self.assertEqual(code, 0)
-        self.assertLessEqual(len(out.strip().encode()), 1000)
+        self.assertEqual(code, 0, out)
+        self.assertLessEqual(len(out.strip().encode()), 4600)
         data = json.loads(out)
         saved = json.loads(Path(data["artifact"]).read_text())
         self.assertEqual(len(saved["not_found"][0]), 4002)
@@ -549,9 +614,9 @@ class ReviewFixTests(DiscoverBase):
         write(self.repo, "AGENTS.md", "x\n")
         self.commit()
         (self.tmp / "state").write_text("a file")
-        code, out = self.run_discover("--json", "--max-bytes", "420", "--path", ".")
-        self.assertEqual(code, 0)
-        self.assertLessEqual(len(out.strip().encode()), 420)
+        code, out = self.run_discover("--json", "--max-bytes", "600", "--path", ".")
+        self.assertEqual(code, 0, out)
+        self.assertLessEqual(len(out.strip().encode()), 600)
         data = json.loads(out)
         self.assertIsNone(data["artifact"])
         self.assertIn("NOT saved", data["warning"])
@@ -561,7 +626,7 @@ class ReviewFixTests(DiscoverBase):
         write(self.repo, name, "x\n")
         self.commit()
         code, out = self.run_discover("--path", name)
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 0, out)
         self.assertIn("some lines shortened", out)
         artifact = re.search(r"full manifest: (\S+)", out).group(1)
         self.assertIn(name, Path(artifact).read_text())
@@ -616,7 +681,7 @@ class ReviewFixTests(DiscoverBase):
         write(self.repo, "ok.py", "x\n")
         self.commit()
         code, out = self.run_discover("--path", ".")
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 0, out)
         self.assertNotIn("a:b.py", out)
         self.assertIn("unprintable paths: 1", out)
         data = self.as_json("--path", ".")
@@ -682,52 +747,57 @@ class CacheTests(DiscoverBase):
         self.assertEqual(out["cache"], "miss")
         self.assertIn("d.py", self.paths(out))
 
-    def test_ignore_file_edit_alone_is_a_miss(self):
-        """The listing, HEAD and every source file stay as they were."""
+    def test_ignore_file_edit_that_changes_nothing_stays_a_hit(self):
+        """The listing is taken fresh from git, so no ignore stamp is needed."""
         self.racy_off()
         write(self.repo, ".gitignore", "zzz\n")
         self.commit()
         self.dep()
-        self.assertEqual(self.dep()["cache"], "hit")
         write(self.repo, ".gitignore", "zzz\nyyy\n")
-        self.assertEqual(self.dep()["cache"], "miss")
-
-    def test_attributes_edit_alone_is_a_miss(self):
-        self.racy_off()
-        write(self.repo, ".gitattributes", "zzz linguist-generated\n")
-        self.commit()
-        self.dep()
-        write(self.repo, ".gitattributes", "zzz linguist-generated\nyyy linguist-generated\n")
-        self.assertEqual(self.dep()["cache"], "miss")
-
-    def test_ignored_gitattributes_still_invalidates(self):
-        self.racy_off()
-        write(self.repo, ".gitignore", ".gitattributes\n")
-        self.commit()
-        write(self.repo, ".gitattributes", "zzz linguist-generated\n")
-        self.assertEqual(self.dep()["cache"], "miss")
         self.assertEqual(self.dep()["cache"], "hit")
-        write(self.repo, ".gitattributes", "a.py linguist-generated\n")
-        out = self.dep()
-        self.assertEqual(out["cache"], "miss")
-        self.assertNotIn("a.py", self.paths(out))
 
-    def test_relative_attributes_file_is_read_from_the_work_tree(self):
+    def attr_cases(self, setup, status=None):
+        """`setup` makes a.py linguist-generated by some route; a warm cache must not hide it."""
         self.racy_off()
-        plain(self.repo, "config", "core.attributesFile", "attrs/global")
-        write(self.repo, "attrs/global", "zzz linguist-generated\n")
-        self.commit()
         self.dep()
         self.assertEqual(self.dep()["cache"], "hit")
-        write(self.repo, "attrs/global", "a.py linguist-generated\n")
-        elsewhere = self.tmp / "elsewhere"
-        elsewhere.mkdir()
-        old = os.getcwd()
-        os.chdir(elsewhere)  # git runs in the work tree; the stamp must not depend on this
-        self.addCleanup(os.chdir, old)
+        setup()
         out = self.dep()
-        self.assertEqual(out["cache"], "miss")
+        if status:  # a new untracked file changes the listing; one outside the repo does not
+            self.assertEqual(out["cache"], status)
         self.assertNotIn("a.py", self.paths(out))
+
+    def test_gitattributes_edit_applies_on_a_hit(self):
+        self.attr_cases(lambda: write(self.repo, ".gitattributes", "a.py linguist-generated\n"))
+
+    def test_ignored_gitattributes_applies_on_a_hit(self):
+        def setup():
+            write(self.repo, ".gitignore", ".gitattributes\n")
+            write(self.repo, ".gitattributes", "a.py linguist-generated\n")
+        self.attr_cases(setup)
+
+    def test_relative_attributes_file_applies_on_a_hit(self):
+        def setup():
+            plain(self.repo, "config", "core.attributesFile", "attrs/global")
+            write(self.repo, "attrs/global", "a.py linguist-generated\n")
+        self.attr_cases(setup)
+
+    def test_symlinked_attributes_file_applies_on_a_hit(self):
+        real = self.tmp / "real-attrs"
+        write(self.tmp, "real-attrs", "")
+        link = self.tmp / "link-attrs"
+        link.symlink_to(real)
+        plain(self.repo, "config", "core.attributesFile", str(link))
+        self.attr_cases(lambda: write(self.tmp, "real-attrs", "a.py linguist-generated\n"),
+                        "hit")
+
+    def test_xdg_attributes_file_applies_on_a_hit(self):
+        xdg = self.tmp / "xdg"
+        (xdg / "git").mkdir(parents=True)
+        self.addCleanup(os.environ.pop, "XDG_CONFIG_HOME", None)
+        os.environ["XDG_CONFIG_HOME"] = str(xdg)
+        self.attr_cases(lambda: write(xdg / "git", "attributes", "a.py linguist-generated\n"),
+                        "hit")
 
     def test_gitignore_edit_is_a_miss_and_the_ignored_file_disappears(self):
         self.racy_off()
@@ -810,7 +880,8 @@ class CacheTests(DiscoverBase):
         cache = next(self.cdir.glob("*.json"))
         good = cache.read_text()
         for label, text in (("corrupt", "{not json"), ("version", good.replace(
-                '"version":1', '"version":99', 1)), ("shape", '{"version":1}'),
+                f'"version":{wd.CACHE_VERSION}', '"version":99', 1)),
+                ("shape", f'{{"version":{wd.CACHE_VERSION}}}'),
                 ("entry", good.replace('"entries":{', '"entries":{"x":[1],', 1))):
             cache.write_text(text)
             out = self.dep()
