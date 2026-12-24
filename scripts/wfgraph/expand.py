@@ -10,12 +10,12 @@ from __future__ import annotations
 import copy
 import re
 
-from . import conditions, graph
+from . import conditions, graph, pool
 
 MAX_SHARDS = 16
 SHARD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,15}")
 SHARD_KEYS = {"id", "files", "objective", "docs", "outputs"}
-V2_KEYS = {"fan_out", "when"}
+V2_KEYS = {"fan_out", "when", "reuse"}
 
 
 def _tasks(data) -> list:
@@ -38,7 +38,41 @@ def check(data) -> list[str]:
             _check_fan_out(t, where, errors)
         if "when" in t:
             conditions.check(t["when"], t, where, errors)
+    _check_reuse(data, errors)
     return errors
+
+
+def _check_reuse(data, errors: list[str]) -> None:
+    """`reuse` names one direct, same-role, non-group dependency, once, and not on a checker."""
+    by_id = {t["id"]: t for t in _tasks(data) if isinstance(t, dict) and isinstance(t.get("id"), str)}
+    named: dict[str, str] = {}
+    for t in _tasks(data):
+        if not isinstance(t, dict) or "reuse" not in t:
+            continue
+        tid = t.get("id")
+        where = f"task {graph._show(tid)}" if isinstance(tid, str) and graph.ID_RE.fullmatch(tid) \
+            else f"tasks[{_tasks(data).index(t)}]"
+        dep, deps = t["reuse"], t.get("depends_on")
+        if "fan_out" in t:
+            errors.append(f"{where}: a fan_out task cannot have reuse")
+            continue
+        if not isinstance(dep, str) or not isinstance(deps, list) or dep not in deps:
+            errors.append(f"{where}: reuse must name one of its depends_on ids")
+            continue
+        prior = by_id.get(dep)
+        if prior is None:
+            continue  # the core reports the unknown dependency
+        if "fan_out" in prior:
+            errors.append(f"{where}: reuse cannot name the fan_out group {dep!r}")
+            continue
+        if t.get("role") in pool.NEVER_REUSE or prior.get("role") in pool.NEVER_REUSE:
+            errors.append(f"{where}: reuse cannot involve a checker role "
+                          f"({', '.join(pool.NEVER_REUSE)}): a check never inherits the author's session")
+        if t.get("role") != prior.get("role"):
+            errors.append(f"{where}: reuse needs the same role as {dep!r}")
+        if dep in named:
+            errors.append(f"{where}: {dep!r} is already reused by {named[dep]!r}")
+        named[dep] = str(tid)
 
 
 def _check_fan_out(t: dict, where: str, errors: list[str]) -> None:

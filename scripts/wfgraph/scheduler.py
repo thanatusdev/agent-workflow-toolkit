@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import heapq
 
-from . import conditions
+from . import conditions, pool
 from .graph import task_attempts
 
 DEAD = ("failed", "blocked")
@@ -189,15 +189,20 @@ class Scheduler:
         return not self.running() and not self.ready()
 
 
-def run_mock(data: dict, cap: int, fail: frozenset | set = frozenset()) -> dict:
+def run_mock(data: dict, cap: int, fail: frozenset | set = frozenset(), facts_of=None) -> dict:
     """Run the workflow with a mock provider: every launch succeeds unless its task ID is in
     `fail`. Each round starts the ready set and then completes it, so rounds show parallelism.
     Returns {"rounds": [{"start": [...], "results": {id: status}, "blocked": [...]}],
     "status": {id: status}, "attempts": {id: n}, "skipped": {id: reason}}. A ready task whose `when`
     is false is bypassed (status done, never started) and listed under the round it preceded as
-    "skipped"; the mock cannot read findings, so an unknown finding counts as holding."""
+    "skipped"; the mock cannot read findings, so an unknown finding counts as holding.
+    `facts_of(task, prior, info) -> dict` (info: launched, status, skipped, log) makes each started
+    task that sets `reuse` get pool.decide's answer in its round's "workers" {id: [decision, reasons]};
+    nothing is reused, the mock launches nothing."""
     sched = Scheduler(data, cap)
     rounds, skipped = [], {}
+    log: list[str] = []
+    by_id = {t["id"]: t for t in data["tasks"]}
     while True:
         bypassed = sched.bypass_false()  # a false `when` skips; an unknown finding holds
         skipped.update(bypassed)
@@ -206,11 +211,20 @@ def run_mock(data: dict, cap: int, fail: frozenset | set = frozenset()) -> dict:
             if bypassed:
                 rounds.append({"start": [], "results": {}, "blocked": [], "skipped": sorted(bypassed)})
             break
+        workers = {}
         for tid in batch:
             sched.start(tid)
+            if facts_of and "reuse" in by_id[tid]:
+                prior = by_id.get(by_id[tid]["reuse"])
+                info = {"launched": set(log), "status": dict(sched.status),
+                        "skipped": set(skipped), "log": list(log)}
+                workers[tid] = list(pool.decide(by_id[tid], prior, facts_of(by_id[tid], prior, info)))
+            log.append(tid)
         results = {tid: sched.finish(tid, tid not in fail) for tid in sorted(batch)}
         rounds.append({"start": batch, "results": results,
                        "blocked": sched.propagate_blocked()})
+        if workers:
+            rounds[-1]["workers"] = workers
         if bypassed:
             rounds[-1]["skipped"] = sorted(bypassed)
     sched.propagate_blocked()

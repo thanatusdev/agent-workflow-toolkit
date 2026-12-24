@@ -7,7 +7,8 @@ Task fields (unknown keys are errors, so later versions can add fields safely):
   outputs [path], acceptance [str], validation [[argv, ...]] (allowlisted, no shell),
   budget {max_minutes, max_tokens}, retry {max_attempts}, status, risk (low|high).
 Version 2 adds optional task fields (V2_TASK_KEYS): `fan_out` (static shards, see expand.py) and
-`when` (conditional checker tasks, see conditions.py). A
+`when` (conditional checker tasks, see conditions.py) and `reuse` (the decision to continue a
+dependency's worker, see pool.py; recorded, never executed). A
 version 2 file is expanded into plain version 1 tasks by wfgraph.expand and then validated with
 the version 1 rules, so ids, dependencies, ownership and the launch cap are checked on the
 expanded tasks. A version 1 file refuses those keys. Roles (ROLES) include the specialist roles scout, verifier, security-reviewer and integration.
@@ -56,7 +57,7 @@ MAX_DEPTH = 32  # the schema nests about 4 levels; deeper input is refused befor
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # used with fullmatch: `$` accepts "a\n"
 TASK_KEYS = {"id", "objective", "role", "provider", "model", "effort", "depends_on", "files",
              "docs", "outputs", "acceptance", "validation", "budget", "retry", "status", "risk"}
-V2_TASK_KEYS = {"fan_out", "when"}  # only in a version 2 file (P4 adds "reuse")
+V2_TASK_KEYS = {"fan_out", "when", "reuse"}  # only in a version 2 file
 TOP_KEYS = {"version", "name", "max_launches", "tasks"}
 BUDGET_KEYS = {"max_minutes", "max_tokens"}
 

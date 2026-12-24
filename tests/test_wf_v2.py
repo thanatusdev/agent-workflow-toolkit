@@ -96,8 +96,8 @@ class ExpandTests(unittest.TestCase):
         self.has(v2(api([])), "1 to 16 shards")
         self.has(v2(api([shard(f"s{i}", f"f{i}") for i in range(17)])), "1 to 16 shards")
         self.has(v2(api([{"id": "a", "files": ["x"], "role": "docs"}])), "unknown field 'role'")
-        self.has(v2(api(reuse="x")), "unknown field 'reuse'")
-        self.has(v2(tw.wf_task("a", reuse="b")), "unknown field 'reuse'")
+        self.has(v2(api(reuse="x")), "a fan_out task cannot have reuse")
+        self.has(v2(tw.wf_task("a", reuse="b")), "reuse must name one of its depends_on")
 
     def test_read_only_shards_need_no_files(self):
         data = v2(tw.wf_task("rev", role="reviewer", fan_out=[{"id": "a"}, {"id": "b"}]))
@@ -523,6 +523,205 @@ class PriorityRunTests(tw.ProviderAdapterTests):
 
 for _name in [n for n in dir(tw.ProviderAdapterTests) if n.startswith("test_")]:
     setattr(PriorityRunTests, _name, None)
+
+
+
+pool = wf.wfgraph.pool
+
+
+def reuse_data(**b_kw):
+    return v2(tw.wf_task("a", files=["src/a.py"], docs=["d.md"]),
+              tw.wf_task("b", ["a"], files=["src/b.py"], docs=["d.md"], reuse="a", **b_kw))
+
+
+def good_facts(**over):
+    f = {"launched": True, "status": "done", "session": "ref", "resume_cli": "supported",
+         "resume_orca": "supported", "context_tokens": 1000,
+         "route": {"prior": ("codex", "m", "e"), "task": ("codex", "m", "e")},
+         "checkout": {"prior": "k", "task": "k", "between": []}}
+    f.update(over)
+    return f
+
+
+class PoolDecideTests(unittest.TestCase):
+    A = {"id": "a", "role": "implementer", "files": ["src/a.py"], "docs": ["d.md"]}
+    B = {"id": "b", "role": "implementer", "files": ["src/b.py"], "docs": ["d.md"], "reuse": "a"}
+
+    def decide(self, task=None, prior=None, **over):
+        return pool.decide(task or self.B, prior or self.A, good_facts(**over))
+
+    def test_every_check_passing_reuses(self):
+        self.assertEqual(self.decide(), ("reuse", []))
+
+    def test_each_check_failing_alone_names_exactly_that_check(self):
+        cases = {
+            "opted-in": dict(task=dict(self.B, reuse="other")),
+            "live-prior": dict(session=None),
+            "resume": dict(resume_orca="unavailable"),
+            "context": dict(context_tokens=None),
+            "cache": dict(route={"prior": ("codex", "m", "e"), "task": ("claude", "m", "e")}),
+            "similarity": dict(task=dict(self.B, docs=["z.md"], files=["lib/z.py"])),
+            "isolation": dict(checkout={"prior": "k", "task": "other", "between": []}),
+        }
+        self.assertEqual(tuple(cases), pool.CHECKS)
+        for name, over in cases.items():
+            decision, reasons = self.decide(**over)
+            self.assertEqual((decision, len(reasons)), ("fresh", 1), (name, reasons))
+
+    def test_reasons_come_in_check_order(self):
+        decision, reasons = pool.decide(dict(self.B, docs=[], files=["lib/z.py"]), self.A, {})
+        self.assertEqual(decision, "fresh")
+        self.assertEqual(len(reasons), 6)  # opted in passes: the task names the prior
+        self.assertIn("no live prior", reasons[0])
+        self.assertIn("resume", reasons[1])
+        self.assertIn("context", reasons[2])
+        self.assertIn("agent, model or effort", reasons[3])
+        self.assertIn("share no docs", reasons[4])
+        self.assertIn("checkout", reasons[5])
+
+    def test_unknown_facts_are_fresh(self):
+        for key in ("launched", "status", "session", "resume_cli", "resume_orca", "context_tokens",
+                    "route", "checkout"):
+            facts = good_facts()
+            del facts[key]
+            self.assertEqual(pool.decide(self.B, self.A, facts)[0], "fresh", key)
+
+    def test_prior_that_did_not_finish_live_is_fresh(self):
+        for over in (dict(status="failed"), dict(skipped=True), dict(held=True),
+                     dict(timed_out=True), dict(unknown=True), dict(launched=False)):
+            self.assertEqual(self.decide(**over)[0], "fresh", over)
+
+    def test_context_over_the_limit_is_fresh(self):
+        self.assertEqual(self.decide(context_tokens=pool.CONTEXT_LIMIT)[0], "fresh")
+        self.assertEqual(self.decide(context_tokens=pool.CONTEXT_LIMIT - 1)[0], "reuse")
+
+    def test_similarity_by_overlapping_paths(self):
+        b = dict(self.B, docs=[], files=["src"])  # a directory that contains the prior's file
+        self.assertEqual(self.decide(task=b)[0], "reuse")
+
+    def test_isolation_between_and_role_class(self):
+        d, why = self.decide(checkout={"prior": "k", "task": "k", "between": ["x"]})
+        self.assertEqual((d, len(why)), ("fresh", 1))
+        self.assertIn("x", why[0])
+        d, why = self.decide(prior=dict(self.A, role="scout"))
+        self.assertEqual((d, why), ("fresh", ["different role class"]))
+
+    def test_real_tables_always_give_fresh(self):
+        P = wf.wfgraph.providers
+        for agent in P.TABLE:
+            facts = good_facts(resume_cli=P.TABLE[agent]["resume"][0],
+                               resume_orca=P.ORCA_TABLE["resume"][0], context_tokens=None)
+            self.assertEqual(pool.decide(self.B, self.A, facts)[0], "fresh", agent)
+
+    def test_pin_no_run_reuses_while_orca_cannot_resume(self):
+        """A table change that lets reuse pass must fail here, so the wiring is done on purpose."""
+        P = wf.wfgraph.providers
+        self.assertNotEqual(P.ORCA_TABLE["resume"][0], "supported")
+        self.assertTrue(all(P.TABLE[a]["resume"][0] != "supported" for a in P.TABLE))
+        self.assertIsNone(wf._reuse_facts(self.B, self.A, {
+            "launched": {"a"}, "status": {"a": "done"}, "sessions": {"a": "r"}, "skipped": set(),
+            "held": set(), "timedout": set(), "unsure": set(), "agent": {"a": "codex", "b": "codex"},
+            "spot": {"a": "k", "b": "k"}, "log": [("a", "k")]})["context_tokens"])
+
+
+class ReuseValidationTests(unittest.TestCase):
+    def errs(self, *tasks, **kw):
+        return graph.validate(v2(*tasks, **kw))
+
+    def test_valid(self):
+        self.assertEqual(graph.validate(reuse_data()), [])
+
+    def test_v1_refuses_it_with_the_hint(self):
+        data = reuse_data()
+        data["version"] = 1
+        self.assertIn("unknown field 'reuse' (needs \"version\": 2)", " ".join(graph.validate(data)))
+
+    def test_checker_role_refused(self):
+        errs = self.errs(tw.wf_task("a", role="reviewer"),
+                         tw.wf_task("b", ["a"], role="reviewer", reuse="a"))
+        self.assertTrue(any("checker role" in e for e in errs), errs)
+
+    def test_not_a_dependency_refused(self):
+        errs = self.errs(tw.wf_task("a"), tw.wf_task("b", reuse="a"))
+        self.assertTrue(any("must name one of its depends_on" in e for e in errs), errs)
+        errs = self.errs(tw.wf_task("a"), tw.wf_task("b", ["a"], reuse=3))
+        self.assertTrue(any("must name one of its depends_on" in e for e in errs), errs)
+
+    def test_group_and_template_refused(self):
+        errs = self.errs(api(), tw.wf_task("b", ["api"], reuse="api"))
+        self.assertTrue(any("fan_out group" in e for e in errs), errs)
+        errs = self.errs(tw.wf_task("a"), api(depends_on=["a"], reuse="a"))
+        self.assertTrue(any("fan_out task cannot have reuse" in e for e in errs), errs)
+
+    def test_two_successors_refused(self):
+        errs = self.errs(tw.wf_task("a", files=["x.py"]), tw.wf_task("b", ["a"], files=["y.py"], reuse="a"),
+                         tw.wf_task("c", ["a"], files=["z.py"], reuse="a"))
+        self.assertTrue(any("already reused by 'b'" in e for e in errs), errs)
+
+    def test_other_role_refused(self):
+        errs = self.errs(tw.wf_task("a", role="scout"), tw.wf_task("b", ["a"], files=["y.py"], reuse="a"))
+        self.assertTrue(any("same role" in e for e in errs), errs)
+
+
+class ReuseMockTests(tw.Base):
+    def mock_run(self, data):
+        p = self.tmp / "wf.json"
+        p.write_text(json.dumps(data), encoding="utf-8")
+        return self.cli("workflow", "run", str(p), "--mock")
+
+    def test_mock_prints_the_decision_only_for_tasks_with_reuse(self):
+        code, text = self.mock_run(reuse_data())
+        self.assertEqual(code, 0, text)
+        self.assertEqual(len([l for l in text.splitlines() if "fresh worker" in l]), 1, text)
+        self.assertIn("b: fresh worker: ", text)
+        self.assertIn("round 2: b done", text)
+
+    def test_mock_without_reuse_has_no_worker_lines(self):
+        code, text = self.mock_run(v2(tw.wf_task("a"), tw.wf_task("b", ["a"])))
+        self.assertNotIn("worker", text)
+
+    def test_run_mock_rounds_carry_workers(self):
+        data = expand.expand(reuse_data())
+        res = wf.wfgraph.run_mock(data, 2, facts_of=lambda t, p, i: good_facts())
+        self.assertEqual(res["rounds"][1]["workers"], {"b": ["reuse", []]})
+        self.assertNotIn("workers", res["rounds"][0])
+        self.assertNotIn("workers", wf.wfgraph.run_mock(data, 2)["rounds"][1])
+
+
+class ReuseRunTests(tw.ProviderAdapterTests):
+    """Mocked Orca: the decision is journaled and printed, and every launch is still fresh."""
+
+    def go(self, *extra):
+        self.in_tmp()
+        self.linked_checkouts()
+        path = self.write(reuse_data())
+        with mock.patch.object(wf, "_verify_done", lambda *a, **k: {"ok": True, "checks": []}):
+            code, out = self.run_apply(path, "done\n" * 2, None, "--concurrency", "1", *extra)
+        R = wf.wfgraph.runstore
+        state = R.RunStore(self.tmp / "state" / "runs", R.run_id(Path(path)), wf.atomic_write).load()
+        return code, out, state
+
+    def test_own_worktree_is_fresh_naming_the_checkout(self):
+        code, out, state = self.go()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.launches()), 2)  # b gets its own LAUNCH
+        worker = state["tasks"]["b"]["launch"]["worker"]
+        self.assertEqual(worker["decision"], "fresh")
+        self.assertTrue(any("checkout" in r for r in worker["reasons"]), worker)
+        self.assertTrue(any("resume" in r for r in worker["reasons"]), worker)
+        self.assertIn("b: fresh worker: ", out)
+        self.assertNotIn("a: fresh worker", out)
+        self.assertNotIn("worker", state["tasks"]["a"].get("launch", {}))
+
+    def test_dry_run_prints_the_same_decision(self):
+        self.in_tmp()
+        self.linked_checkouts()
+        code, out = self.cli("workflow", "run", self.write(reuse_data()))
+        self.assertIn("b: fresh worker: ", out)
+
+
+for _name in [n for n in dir(tw.ProviderAdapterTests) if n.startswith("test_")]:
+    setattr(ReuseRunTests, _name, None)
 
 
 if __name__ == "__main__":

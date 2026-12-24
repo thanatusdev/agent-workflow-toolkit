@@ -7830,6 +7830,47 @@ def _priority(data: dict, mode: str) -> dict | None:
             else 1 for t in data["tasks"]}
 
 
+def _reuse_route(t: dict, agent: str | None = None) -> tuple:
+    """(agent, model, effort) a task would run with: what must match for a prompt cache to carry."""
+    r = resolve_route(ROLE_KINDS.get(t.get("role"), "feature"), t.get("provider"), t.get("model"),
+                      t.get("effort"))
+    return (agent or r["agent"], r["model"], r["effort"])
+
+
+def _reuse_facts(task: dict, prior: dict | None, info: dict) -> dict:
+    """The facts `wfgraph.pool.decide` needs, from what the run knows. `info`: launched (ids),
+    status, sessions, skipped, held, timedout, unsure (ids), agent and spot ({id: agent or checkout
+    key}) and log ([(id, checkout key)] in launch order). Context size is never known (Orca has no
+    context inspection), and nothing here can resume a session: both come from the tables."""
+    P = wfgraph.providers
+    tid, pid = task["id"], prior["id"] if prior else None
+    agent = info["agent"].get(tid)
+    resume = (P.TABLE.get(info["agent"].get(pid) or "", {}).get("resume") or (None,))[0]
+    key, pkey = info["spot"].get(tid), info["spot"].get(pid)
+    between: list[str] = []
+    if key and key == pkey and pid in info["launched"]:
+        at = max(n for n, (i, _) in enumerate(info["log"]) if i == pid) if any(
+            i == pid for i, _ in info["log"]) else -1
+        between = [i for i, k in info["log"][at + 1:] if k == key and i not in (tid, pid)]
+        between += [i for i in sorted(info["held"]) if info["spot"].get(i) == key
+                    and i not in (tid, pid) and i not in between]
+    return {"launched": pid in info["launched"], "status": info["status"].get(pid),
+            "session": info["sessions"].get(pid), "skipped": pid in info["skipped"],
+            "held": pid in info["held"], "timed_out": pid in info["timedout"],
+            "unknown": pid in info["unsure"], "cli": info["agent"].get(pid),
+            "resume_cli": resume, "resume_orca": P.ORCA_TABLE["resume"][0],
+            "context_tokens": None,
+            "route": {"prior": _reuse_route(prior, info["agent"].get(pid)) if prior else None,
+                      "task": _reuse_route(task, agent)},
+            "checkout": {"prior": pkey, "task": key, "between": between}}
+
+
+def _reuse_line(tid: str, prior: str, decision: str, reasons: list[str]) -> str:
+    if decision == "reuse":
+        return f"{tid}: could reuse {prior}'s worker (decided only; a fresh worker is launched)"
+    return f"{tid}: fresh worker: " + "; ".join(reasons)
+
+
 def _launch_order(data: dict, concurrency: int, launches: dict,
                   priority: dict | None = None) -> list[str]:
     """The tasks in the order the scheduler starts them when every launch succeeds (the order a
@@ -8071,6 +8112,9 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     stopped = False
     timedout: set = set()  # answered by the clock: never retried
     launched_in: dict = {}  # tid -> the resolved checkout this run launched it in
+    refs: dict = {}  # tid -> the session reference its launch returned
+    launch_log: list = []  # (tid, checkout key) in launch order, for the reuse decision
+    worker_of: dict = {}  # tid -> {"decision", "reasons"} for a task that sets `reuse`
     tainted: list = []  # timed out: input is untagged, so a late reply could settle another task
     _read_budget_json(_verified_file(home, env, scope), "evidence log")  # refuse an unreadable log before launching
     state = (resumed or store.new(data)) if store else None
@@ -8428,6 +8472,22 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 print(f"{tid}: {finish_task(tid, False, retry=False)}")
                 persist()
                 continue
+            spot_key = (pinned[tid].key if tid in pinned else None) if args.apply else selector[tid]
+            if "reuse" in tasks[tid]:  # decided, journaled and printed; the launch stays fresh
+                prior_id = tasks[tid]["reuse"]
+                keys = {i: (pinned[i].key if i in pinned else None) if args.apply else selector.get(i)
+                        for i in set(selector) | set(pinned)}
+                keys[tid] = spot_key
+                decision, reasons = wfgraph.pool.decide(tasks[tid], tasks.get(prior_id), _reuse_facts(
+                    tasks[tid], tasks.get(prior_id),
+                    {"launched": set(ran), "status": dict(sched.status), "sessions": refs,
+                     "skipped": set(sched.skipped), "held": set(sched.held),
+                     "timedout": set(timedout), "unsure": set(unsure),
+                     "agent": {i: launches[i]["agent"] for i in launches}, "spot": keys,
+                     "log": launch_log}))
+                worker_of[tid] = {"decision": decision, "reasons": reasons}
+                print(_reuse_line(tid, prior_id, decision, reasons))
+            launch_log.append((tid, spot_key))
             print("$ " + _visible(" ".join(shlex.quote(c) for c in ln["cmd"])))
             for note in ln["notes"]:
                 print(f"  note: {note}")
@@ -8474,10 +8534,11 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                     cwd=str(base), depth=_budget_depth(ctx)[0],
                     host=_host_key(env), attempt=sched.attempts[tid], operation_id=None,
                     reference=None, inputs=(wfgraph.runstore.fingerprints(data, base, bases)[tid]["inputs"]
-                                            if store else None))
+                                            if store else None),
+                    **({"worker": worker_of[tid]} if tid in worker_of else {}))
             try:
                 got = _launch_task(ln, env)
-                sessions[tid] = got["reference"]
+                sessions[tid] = refs[tid] = got["reference"]
                 isession[tid] = bool(got["session_id"])
                 _record_session_depth(home, env, got["reference"], _budget_depth(ctx)[0])
                 journal(tid, state="launched", reference=got["reference"], session=isession[tid])
@@ -8649,12 +8710,23 @@ def cmd_run(args, env: dict, home: Path) -> int:
     unknown = sorted(set(args.fail) - ids)
     if unknown:
         raise Refused("--fail names unknown task(s): " + ", ".join(u if u.isprintable() else repr(u) for u in unknown))
-    result = wfgraph.run_mock(data, args.concurrency, frozenset(args.fail))
+    def mock_facts(task, prior, info):  # nothing launches in a mock: no session is known
+        agents = {i: _reuse_route(t)[0] for i, t in ((t["id"], t) for t in data["tasks"])}
+        sel = {t["id"]: args.worktree or f"name:{worktree_name(t['id'])}" for t in data["tasks"]}
+        return _reuse_facts(task, prior, {
+            "launched": info["launched"], "status": info["status"], "sessions": {},
+            "skipped": info["skipped"], "held": set(), "timedout": set(), "unsure": set(),
+            "agent": agents, "spot": sel,
+            "log": [(i, sel[i]) for i in info["log"]]})
+    result = wfgraph.run_mock(data, args.concurrency, frozenset(args.fail), mock_facts)
+    by_id_mock = {t["id"]: t for t in data["tasks"]}
     shown = {"pending": "retry"}  # a failed attempt with attempts left goes back to pending
     for n, rnd in enumerate(result["rounds"], 1):
         print(f"round {n}: " + ", ".join(
             [f"{i} skipped" for i in rnd.get("skipped", ())]
             + [f"{i} {shown.get(rnd['results'][i], rnd['results'][i])}" for i in rnd["start"]]))
+        for i, (decision, reasons) in sorted(rnd.get("workers", {}).items()):
+            print(_reuse_line(i, by_id_mock[i]["reuse"], decision, reasons))
     by_id = {t["id"]: t for t in data["tasks"]}
     for i in sorted(result["status"]):
         if result["status"][i] == "done" and i not in result["skipped"]:
