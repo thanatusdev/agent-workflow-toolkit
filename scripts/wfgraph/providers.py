@@ -28,6 +28,14 @@ PROVIDERS = {
     "antigravity": ("agy", "antigravity"),
     "gemini": ("gemini", "gemini"),
 }
+# provider -> CLI flags that make a session read-only (None: no flag is known). Launch flags
+# for the adapter; the toolkit passes none through Orca (see wfspecialist.permission).
+READ_ONLY_FLAGS = {
+    "claude": ["--permission-mode", "plan"],
+    "codex": ["--sandbox", "read-only"],
+    "antigravity": ["--mode", "plan"],
+    "gemini": None,  # CLI not installed where this was checked: no flag is guessed
+}
 # Capabilities that go through Orca: they follow Orca's agent list, and without Orca they become
 # manual. The others follow the CLI on this machine's PATH (`cancel` takes either).
 ORCA_BOUND = ("launch", "model", "effort")

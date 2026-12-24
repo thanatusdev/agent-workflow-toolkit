@@ -1765,7 +1765,7 @@ def cmd_roles(args, env: dict, home: Path) -> int:
         r = _role_route(contract["model_role"], None, layers, args.agent, None, None)
         print(f"route: role {r['role']}, preset {r['preset']}, agent {r['agent']}, "
               f"model {r['model'] or 'provider default'}, effort {r['effort'] or 'provider default'}")
-        for prov in ([args.agent] if args.agent else list(wfspecialist.READ_ONLY_FLAGS)):
+        for prov in ([args.agent] if args.agent else list(wfgraph.providers.READ_ONLY_FLAGS)):
             try:
                 pm = wfspecialist.permission(prov, contract, via_orca=True)
                 direct = wfspecialist.permission(prov, contract, via_orca=False)

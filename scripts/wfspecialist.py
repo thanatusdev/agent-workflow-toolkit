@@ -12,6 +12,7 @@ from pathlib import Path
 
 import wfbudget
 import wfroles
+from wfgraph import providers
 
 BUILTIN = ("scout", "planner", "implementer", "reviewer", "verifier", "security-reviewer",
            "integration")
@@ -26,12 +27,6 @@ KEYS = ("name", "version", "purpose", "model_role", "budget_role", "effort", "pe
 EFFORTS = ("low", "medium", "high")
 PERMISSIONS = ("read-only", "write")
 WRITE_SCOPES = ("none", "report", "owned", "worktree")
-READ_ONLY_FLAGS = {
-    "claude": ["--permission-mode", "plan"],
-    "codex": ["--sandbox", "read-only"],
-    "antigravity": ["--mode", "plan"],
-    "gemini": None,  # CLI not installed where this was checked: no flag is guessed
-}
 _SCALARS = ("string", "int", "bool", "strings")
 _BLOCK = re.compile(r"\A\s*```json[ \t]*\n(.*?)\n```[ \t]*\n?(.*)\Z", re.S)
 
@@ -245,11 +240,11 @@ EXECUTABLES = {"claude": "claude", "codex": "codex", "antigravity": "agy", "gemi
 
 def permission(provider: str, contract: dict, via_orca: bool = True) -> dict:
     """Level is `supported`, `advisory` or `unavailable`; never claims enforcement through Orca."""
-    if provider not in READ_ONLY_FLAGS:
+    if provider not in providers.READ_ONLY_FLAGS:
         raise SpecialistError(f"unknown provider {provider!r}")
     if contract["permissions"] != "read-only":
         return {"level": "supported", "flags": [], "note": ""}
-    flags = READ_ONLY_FLAGS[provider]
+    flags = providers.READ_ONLY_FLAGS[provider]
     role = contract["name"]
     if flags is None:
         return {"level": "unavailable", "flags": [],
