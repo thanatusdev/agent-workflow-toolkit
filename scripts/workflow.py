@@ -6341,13 +6341,16 @@ LAUNCH_TIMEOUT_SECONDS = 120
 DOCTOR_SCHEMA_VERSION = 1  # bump when a key of `doctor --json` changes meaning or goes away
 
 
+WORKER_HEAD = "Follow AGENTS.md. Don't push or merge. Say clearly when you are done."  # constant: first, so the shared prefix is cacheable
+
+
 def _task_prompt(t: dict, by_id: dict | None = None, worktree: str | None = None,
                  where: dict | None = None) -> str:
     """A worker sees only its own task, the AGENTS.md pointer and the output paths of its direct
     dependencies, each with the checkout that holds them (its own worktree unless one shared
     `worktree` is given; `where` maps a task to the checkout a resumed run already journaled
     for it, which wins over today's mapping). Never other tasks, run state or other outputs (a test pins this)."""
-    lines = [f"Workflow task {t['id']}: {t['objective']}"]
+    lines = [WORKER_HEAD, f"Workflow task {t['id']}: {t['objective']}"]
     for label, key in (("Files you own", "files"), ("Read first", "docs"),
                        ("Write", "outputs"), ("Acceptance", "acceptance")):
         if t.get(key):
@@ -6364,7 +6367,6 @@ def _task_prompt(t: dict, by_id: dict | None = None, worktree: str | None = None
              if by_id and d in by_id and by_id[d].get("outputs")]
     if given:
         lines.append("Outputs of your dependencies: " + "; ".join(given))
-    lines.append("Follow AGENTS.md. Don't push or merge. Say clearly when you are done.")
     return "\n".join(lines)
 
 

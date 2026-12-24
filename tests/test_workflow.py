@@ -5782,12 +5782,17 @@ class ProviderAdapterTests(Base):
         by_id = {t["id"]: t for t in (a, x, b, c)}
         prompt = wf._task_prompt(b, by_id)
         self.assertEqual(prompt.splitlines(), [
-            "Workflow task b: do b", "Files you own: b.py", "Read first: d.md",
+            wf.WORKER_HEAD, "Workflow task b: do b", "Files you own: b.py", "Read first: d.md",
             "Acceptance: works", "Validation: python3 t.py",
-            "Outputs of your dependencies: a (a.out; in worktree name:" + wf.worktree_name("a") + ")",
-            "Follow AGENTS.md. Don't push or merge. Say clearly when you are done."])
+            "Outputs of your dependencies: a (a.out; in worktree name:" + wf.worktree_name("a") + ")"])
         for leak in ("SECRET", "x.out", "c.out", "a.py", "do c", "do x"):
             self.assertNotIn(leak, prompt)
+        # the constant line is first, so workers share a cacheable prefix; no task value is in it
+        for task, graph, where in ((a, by_id, None), (b, by_id, {"a": "path:/w/a"}), (c, {}, None)):
+            text = wf._task_prompt(task, graph, None, where)
+            self.assertTrue(text.startswith(wf.WORKER_HEAD + "\n"))
+            self.assertNotIn(task["id"] + ":", text.splitlines()[0])
+            self.assertNotIn(task["objective"], wf.WORKER_HEAD)
         # a task without dependencies or a graph lists no dependency line
         self.assertNotIn("dependencies", wf._task_prompt(a, by_id))
         self.assertNotIn("dependencies", wf._task_prompt(b))
