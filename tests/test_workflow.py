@@ -686,6 +686,7 @@ class AntigravityAndPromptTests(Base):
             self.assertIn("a `## Handoff` comment on issue #42", out)
             self.assertNotIn("docs/agent/tasks", out)
             self.assertNotRegex(out, r"<(ID|TASK|REPORT)>")
+        self.assertIn("`## Takeover`", self.cli("prompt", "takeover", "42")[1])
         self.assertEqual(self.cli("prompt", "planner", "#0")[0], wf.REFUSED)
         self.assertEqual(self.cli("prompt", "boss", "T-7")[0], wf.REFUSED)
         self.assertEqual(self.cli("prompt", "planner", "$(rm -rf x)")[0], wf.REFUSED)
@@ -885,12 +886,18 @@ class SkillContentTests(unittest.TestCase):
         for op in ("--add-sub-issue", "--add-blocked-by", "--add-assignee @me", "## Handoff"):
             self.assertIn(op, tracker)
 
+    def test_handoff_skill_waits_for_the_takeover_confirmation(self):
+        text = (wf.SKILLS_DIR / "task-handoff" / "SKILL.md").read_text(encoding="utf-8")
+        for need in ("`## Takeover`", "Edit nothing before it", "make no more changes",
+                     "don't launch a second successor"):
+            self.assertIn(need, text)
+
     def test_always_loaded_text_stays_within_word_budgets(self):
         # These load into agent sessions (the rules every session, a skill on each use),
         # so every word costs tokens. Raise a budget only deliberately.
         budgets = {wf.RULES_FILE: 650,
                    wf.SKILLS_DIR / "task-sizing" / "SKILL.md": 900,
-                   wf.SKILLS_DIR / "task-handoff" / "SKILL.md": 650}
+                   wf.SKILLS_DIR / "task-handoff" / "SKILL.md": 750}
         for path, budget in budgets.items():
             words = len(path.read_text(encoding="utf-8").split())
             self.assertLessEqual(words, budget, f"{path.name}: {words} words")
