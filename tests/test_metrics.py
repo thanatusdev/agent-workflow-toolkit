@@ -51,7 +51,10 @@ class SchemaTests(unittest.TestCase):
 
     def test_constants_match_the_rest_of_aw(self):
         self.assertEqual(set(m.PROVIDERS), set(wf.wfgraph.providers.PROVIDERS))
-        self.assertEqual(set(m.ROLES), set(wfroles.ROLES) | set(wfbudget.ROLES))
+        self.assertEqual(set(m.ROLES), set(wfroles.ROLES) | set(wfbudget.ROLES)
+                         | set(wf.wfgraph.ROLES))
+        for role in wf.wfgraph.ROLES:  # every workflow-graph role is accepted, docs and auditor too
+            self.assertEqual(m.check_event(good(role=role), NOW)["role"], role)
         self.assertEqual(set(m.PROFILES), set(wfroles.PRESETS))
 
     def test_refusals_never_echo_the_value(self):
@@ -958,6 +961,32 @@ class AutoEventTests(tw.ProviderAdapterTests):
         self.assertEqual(code, 0, out)
         (ev,) = self.events()
         self.assertEqual((ev["validation"], ev["rework"]), ("pass", 1))
+
+    def test_every_graph_role_records_its_event(self):
+        self.in_tmp()
+        tasks = [tw.wf_task(r, provider="codex", role=r,
+                            **({"outputs": ["findings.md"]} if r == "auditor" else {}))
+                 for r in wf.wfgraph.ROLES]
+        code, out = self.run_apply(self.write(tw.wf_data(*tasks)), "failed\n" * len(tasks),
+                                   None)
+        self.assertNotIn("not a known role", out)
+        self.assertNotIn("metrics not recorded", out)
+        self.assertEqual({e["role"] for e in self.events()}, set(wf.wfgraph.ROLES))
+        self.assertEqual(len(self.events()), len(wf.wfgraph.ROLES))
+
+    def test_a_model_orca_was_not_given_is_not_attributed(self):
+        self.in_tmp()
+        self.installed.write_text('{"ok": true, "result": {"agents": [{"id": "codex"}, '
+                                  '{"id": "gemini"}]}}')
+        path = self.write(tw.wf_data(
+            tw.wf_task("g", provider="gemini", model="gemini-2.5-pro"),
+            tw.wf_task("c", provider="codex", model="gpt-6.3-astra")))
+        code, out = self.run_apply(path, "done\ndone\n")
+        self.assertIn("model gemini-2.5-pro not passed", out)
+        self.assertNotIn("--model gemini", "".join(self.launches()))
+        evs = {e["task"]: e for e in self.events()}
+        self.assertNotIn("model", evs["g"])  # not measured, not the model nobody ran
+        self.assertEqual(evs["c"]["model"], "gpt-6.3-astra")
 
     def test_dry_run_and_mock_record_nothing(self):
         self.in_tmp()

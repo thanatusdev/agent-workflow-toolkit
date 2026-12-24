@@ -13,6 +13,10 @@ import json
 import math
 import re
 
+import wfbudget
+import wfgraph.graph
+import wfroles
+
 VERSION = 1
 NOT_MEASURED = "not measured"
 COUNTS = ("input_tokens", "cached_input_tokens", "cache_creation_tokens", "output_tokens",
@@ -26,11 +30,11 @@ MAX_COUNT = 10 ** 15
 MAX_AMOUNT = 10 ** 12
 MAX_LINE = 1024
 FIRST_AT = 946684800  # 2000-01-01 UTC
-# Local copies keep this module importable alone; tests pin them to wfgraph.providers.PROVIDERS,
-# wfroles.ROLES and wfbudget.ROLES.
+# Local copy keeps the providers importable alone; a test pins it to wfgraph.providers.PROVIDERS.
 PROVIDERS = ("claude", "codex", "antigravity", "gemini")
-ROLES = ("default", "smol", "planner", "scout", "implementer", "reviewer", "verifier",
-         "reconciler", "documentation", "deep", "retry")
+# Roles are derived, never repeated: a role added to any of the three sources is accepted here
+# without editing this module (workflow-graph roles are what `workflow run` events carry).
+ROLES = tuple(dict.fromkeys((*wfroles.ROLES, *wfbudget.ROLES, *wfgraph.graph.ROLES)))
 PROFILES = ("eco", "balanced", "deep", "custom")
 
 PATTERNS = {

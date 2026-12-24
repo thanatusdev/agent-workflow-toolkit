@@ -7192,7 +7192,9 @@ def _task_launch(t: dict, worktree: str | None, ctx: dict | None = None,
             notes.append("effort " + status.replace("not passed, ", "not passed: "))
     cmd = _launch_cmd(selector, r["agent"], r["model"], effort, _task_prompt(t, by_id, worktree, where), json_out=True)
     return {"id": t["id"], "agent": r["agent"], "cmd": cmd, "notes": notes,
-            "role": TASK_BUDGET_ROLES.get(t.get("role"), "implementer")}
+            "role": TASK_BUDGET_ROLES.get(t.get("role"), "implementer"),
+            # the model orca was told to use for a task that pins one; none when it was dropped
+            "pinned_model": r["model"] if t.get("model") else None}
 
 
 def _host_state(env: dict) -> dict:
@@ -7968,7 +7970,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             _metrics_task_event(
                 home, env, bases.get(tid), tid,
                 (state["tasks"][tid].get("agent") or (launches.get(tid) or {}).get("agent") or ""),
-                tasks[tid].get("role"), tasks[tid].get("model"), res, sched.attempts[tid],
+                tasks[tid].get("role"), (launches.get(tid) or {}).get("pinned_model"), res,
+                sched.attempts[tid],
                 launched_at.get(tid))
         return res
 
