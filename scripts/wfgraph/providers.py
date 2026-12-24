@@ -14,6 +14,7 @@ was not installed, so what only its own CLI would do is `unavailable`, not guess
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 
 CAPABILITIES = ("launch", "model", "effort", "usage", "context", "compaction", "cancel",
                 "structured_result", "resume", "subagents", "hooks", "permissions")
@@ -116,6 +117,39 @@ ORCA_TABLE = {
 }
 
 
+@dataclass(frozen=True)
+class Adapter:
+    """One provider: data plus fixed code. `capabilities` holds a (level, note) pair for every
+    name in CAPABILITIES; `source` is built-in, global or project; `result` names a parser in
+    PARSERS (a config file can only name one, never supply code)."""
+    name: str
+    executable: str
+    orca_id: str
+    capabilities: dict
+    source: str
+    result: str
+
+    def launch_options(self, model: str | None,
+                       effort: str | None) -> tuple[str | None, str | None, list[str]]:
+        """(model, effort, notes) to pass to orca: a flag this adapter does not support is left
+        out, with a note saying so."""
+        notes: list[str] = []
+        if model and self.capabilities["model"][0] != "supported":
+            notes.append(f"model {model} not passed: orca cannot select a model for {self.name}")
+            model = None
+        if effort and self.capabilities["effort"][0] != "supported":
+            notes.append(f"effort {effort} not passed: advisory "
+                         f"({self.name} has no checked effort path)")
+            effort = None
+        return model, effort, notes
+
+
+BUILTINS = {
+    name: Adapter(name, exe, orca_id, TABLE[name], "built-in", "orca-json")
+    for name, (exe, orca_id) in PROVIDERS.items()
+}
+
+
 def _supporting(capability: str) -> tuple[str, ...]:
     return tuple(p for p in PROVIDERS if TABLE[p][capability][0] == "supported")
 
@@ -131,12 +165,13 @@ def describe(provider: str, cli_found: bool,
     local PATH) and `orca_listed` (Orca lists the agent; None: Orca's list cannot be had) are
     separate states, since Orca may list a custom or remote agent, or leave out a disabled one.
     ORCA_BOUND follows Orca's list, and is manual for a local CLI when there is no list."""
-    if provider not in PROVIDERS:
+    if provider not in BUILTINS:
         raise ValueError(f"unknown provider {provider!r}")
-    exe = PROVIDERS[provider][0]
+    adapter = BUILTINS[provider]
+    exe = adapter.executable
     out = {}
     for cap in CAPABILITIES:
-        level, note = TABLE[provider][cap]
+        level, note = adapter.capabilities[cap]
         if cap == "cancel" and orca_listed:
             pass
         elif cap in ORCA_BOUND and orca_listed is not None:
@@ -175,16 +210,9 @@ def launch_options(agent: str, model: str | None,
                    effort: str | None) -> tuple[str | None, str | None, list[str]]:
     """(model, effort, notes) to pass to orca: a flag the agent does not support is left out,
     with a note saying so. An agent the table does not know keeps both."""
-    notes: list[str] = []
-    if agent not in PROVIDERS:
-        return model, effort, notes
-    if model and TABLE[agent]["model"][0] != "supported":
-        notes.append(f"model {model} not passed: orca cannot select a model for {agent}")
-        model = None
-    if effort and TABLE[agent]["effort"][0] != "supported":
-        notes.append(f"effort {effort} not passed: advisory ({agent} has no checked effort path)")
-        effort = None
-    return model, effort, notes
+    if agent not in BUILTINS:
+        return model, effort, []
+    return BUILTINS[agent].launch_options(model, effort)
 
 
 def visible(text) -> str:
@@ -242,6 +270,10 @@ def parse_launch(stdout: str) -> dict:
             except ValueError:
                 pass
         raise
+
+
+# Every launch goes through `orca agent launch`, so one parser reads every adapter's result.
+PARSERS = {"orca-json": parse_launch}
 
 
 def operation_id(doc) -> str | None:

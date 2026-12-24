@@ -1,0 +1,1232 @@
+{
+ "EFFORT": [
+  "claude",
+  "codex",
+  "antigravity"
+ ],
+ "MODEL": [
+  "claude",
+  "codex",
+  "antigravity"
+ ],
+ "PROVIDERS": {
+  "antigravity": [
+   "agy",
+   "antigravity"
+  ],
+  "claude": [
+   "claude",
+   "claude"
+  ],
+  "codex": [
+   "codex",
+   "codex"
+  ],
+  "gemini": [
+   "gemini",
+   "gemini"
+  ]
+ },
+ "describe": {
+  "antigravity|False|False": {
+   "cancel": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "context": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "effort": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "hooks": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "launch": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "model": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "permissions": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "resume": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "structured_result": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "subagents": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "usage": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   }
+  },
+  "antigravity|False|None": {
+   "cancel": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "context": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "effort": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "hooks": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "launch": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "model": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "permissions": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "resume": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "structured_result": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "subagents": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "usage": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   }
+  },
+  "antigravity|False|True": {
+   "cancel": {
+    "level": "manual",
+    "note": "close the agent's tab in Orca; the toolkit stops no agent"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "context": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "effort": {
+    "level": "supported",
+    "note": "orca agent launch --effort (needs a model)"
+   },
+   "hooks": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "launch": {
+    "level": "supported",
+    "note": "orca agent launch (not probed); a terminal launch returns a handle `orca agent show` cannot look up"
+   },
+   "model": {
+    "level": "supported",
+    "note": "orca agent launch --model"
+   },
+   "permissions": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "resume": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "structured_result": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "subagents": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   },
+   "usage": {
+    "level": "unavailable",
+    "note": "agy is not on PATH"
+   }
+  },
+  "antigravity|True|False": {
+   "cancel": {
+    "level": "manual",
+    "note": "interrupt or close the terminal `agy` runs in; the toolkit stops no agent"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "no documented context compaction command found (agy conversations compact shrinks saved files)"
+   },
+   "context": {
+    "level": "manual",
+    "note": "/context in the session"
+   },
+   "effort": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "hooks": {
+    "level": "manual",
+    "note": "a plugin's hooks.json; none installed"
+   },
+   "launch": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "model": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "permissions": {
+    "level": "manual",
+    "note": "--mode, --sandbox or /permissions; the toolkit changes none"
+   },
+   "resume": {
+    "level": "manual",
+    "note": "agy --conversation <id> or --continue"
+   },
+   "structured_result": {
+    "level": "manual",
+    "note": "confirm completion by hand; --json-schema works in headless runs only"
+   },
+   "subagents": {
+    "level": "advisory",
+    "note": "the CLI runs its own; the global rules only say when to spawn one"
+   },
+   "usage": {
+    "level": "manual",
+    "note": "agy usage; the toolkit does not call it"
+   }
+  },
+  "antigravity|True|None": {
+   "cancel": {
+    "level": "manual",
+    "note": "interrupt or close the terminal `agy` runs in; the toolkit stops no agent"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "no documented context compaction command found (agy conversations compact shrinks saved files)"
+   },
+   "context": {
+    "level": "manual",
+    "note": "/context in the session"
+   },
+   "effort": {
+    "level": "manual",
+    "note": "Orca is not usable: start `agy` yourself and choose there"
+   },
+   "hooks": {
+    "level": "manual",
+    "note": "a plugin's hooks.json; none installed"
+   },
+   "launch": {
+    "level": "manual",
+    "note": "Orca is not usable: start `agy` yourself and choose there"
+   },
+   "model": {
+    "level": "manual",
+    "note": "Orca is not usable: start `agy` yourself and choose there"
+   },
+   "permissions": {
+    "level": "manual",
+    "note": "--mode, --sandbox or /permissions; the toolkit changes none"
+   },
+   "resume": {
+    "level": "manual",
+    "note": "agy --conversation <id> or --continue"
+   },
+   "structured_result": {
+    "level": "manual",
+    "note": "confirm completion by hand; --json-schema works in headless runs only"
+   },
+   "subagents": {
+    "level": "advisory",
+    "note": "the CLI runs its own; the global rules only say when to spawn one"
+   },
+   "usage": {
+    "level": "manual",
+    "note": "agy usage; the toolkit does not call it"
+   }
+  },
+  "antigravity|True|True": {
+   "cancel": {
+    "level": "manual",
+    "note": "close the agent's tab in Orca; the toolkit stops no agent"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "no documented context compaction command found (agy conversations compact shrinks saved files)"
+   },
+   "context": {
+    "level": "manual",
+    "note": "/context in the session"
+   },
+   "effort": {
+    "level": "supported",
+    "note": "orca agent launch --effort (needs a model)"
+   },
+   "hooks": {
+    "level": "manual",
+    "note": "a plugin's hooks.json; none installed"
+   },
+   "launch": {
+    "level": "supported",
+    "note": "orca agent launch (not probed); a terminal launch returns a handle `orca agent show` cannot look up"
+   },
+   "model": {
+    "level": "supported",
+    "note": "orca agent launch --model"
+   },
+   "permissions": {
+    "level": "manual",
+    "note": "--mode, --sandbox or /permissions; the toolkit changes none"
+   },
+   "resume": {
+    "level": "manual",
+    "note": "agy --conversation <id> or --continue"
+   },
+   "structured_result": {
+    "level": "manual",
+    "note": "confirm completion by hand; --json-schema works in headless runs only"
+   },
+   "subagents": {
+    "level": "advisory",
+    "note": "the CLI runs its own; the global rules only say when to spawn one"
+   },
+   "usage": {
+    "level": "manual",
+    "note": "agy usage; the toolkit does not call it"
+   }
+  },
+  "claude|False|False": {
+   "cancel": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "context": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "effort": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "hooks": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "launch": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "model": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "permissions": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "resume": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "structured_result": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "subagents": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "usage": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   }
+  },
+  "claude|False|None": {
+   "cancel": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "context": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "effort": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "hooks": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "launch": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "model": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "permissions": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "resume": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "structured_result": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "subagents": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "usage": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   }
+  },
+  "claude|False|True": {
+   "cancel": {
+    "level": "manual",
+    "note": "close the agent's tab in Orca; the toolkit stops no agent"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "context": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "effort": {
+    "level": "supported",
+    "note": "orca agent launch --effort (needs a model)"
+   },
+   "hooks": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "launch": {
+    "level": "supported",
+    "note": "orca agent launch (not probed); a terminal launch returns a handle `orca agent show` cannot look up"
+   },
+   "model": {
+    "level": "supported",
+    "note": "orca agent launch --model"
+   },
+   "permissions": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "resume": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "structured_result": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "subagents": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   },
+   "usage": {
+    "level": "unavailable",
+    "note": "claude is not on PATH"
+   }
+  },
+  "claude|True|False": {
+   "cancel": {
+    "level": "manual",
+    "note": "interrupt or close the terminal `claude` runs in; the toolkit stops no agent"
+   },
+   "compaction": {
+    "level": "supported",
+    "note": "install-claude-settings sets the auto-compact window; /compact by hand"
+   },
+   "context": {
+    "level": "manual",
+    "note": "/context in the session"
+   },
+   "effort": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "hooks": {
+    "level": "supported",
+    "note": "install-claude-settings installs the context-guard hook"
+   },
+   "launch": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "model": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "permissions": {
+    "level": "manual",
+    "note": "--permission-mode or /permissions; the toolkit changes none"
+   },
+   "resume": {
+    "level": "manual",
+    "note": "claude --resume <session>"
+   },
+   "structured_result": {
+    "level": "manual",
+    "note": "confirm completion by hand; --json-schema works in headless runs only"
+   },
+   "subagents": {
+    "level": "advisory",
+    "note": "the CLI runs its own; the global rules only say when to spawn one"
+   },
+   "usage": {
+    "level": "manual",
+    "note": "/usage in the session; the toolkit reads no usage or quota API"
+   }
+  },
+  "claude|True|None": {
+   "cancel": {
+    "level": "manual",
+    "note": "interrupt or close the terminal `claude` runs in; the toolkit stops no agent"
+   },
+   "compaction": {
+    "level": "supported",
+    "note": "install-claude-settings sets the auto-compact window; /compact by hand"
+   },
+   "context": {
+    "level": "manual",
+    "note": "/context in the session"
+   },
+   "effort": {
+    "level": "manual",
+    "note": "Orca is not usable: start `claude` yourself and choose there"
+   },
+   "hooks": {
+    "level": "supported",
+    "note": "install-claude-settings installs the context-guard hook"
+   },
+   "launch": {
+    "level": "manual",
+    "note": "Orca is not usable: start `claude` yourself and choose there"
+   },
+   "model": {
+    "level": "manual",
+    "note": "Orca is not usable: start `claude` yourself and choose there"
+   },
+   "permissions": {
+    "level": "manual",
+    "note": "--permission-mode or /permissions; the toolkit changes none"
+   },
+   "resume": {
+    "level": "manual",
+    "note": "claude --resume <session>"
+   },
+   "structured_result": {
+    "level": "manual",
+    "note": "confirm completion by hand; --json-schema works in headless runs only"
+   },
+   "subagents": {
+    "level": "advisory",
+    "note": "the CLI runs its own; the global rules only say when to spawn one"
+   },
+   "usage": {
+    "level": "manual",
+    "note": "/usage in the session; the toolkit reads no usage or quota API"
+   }
+  },
+  "claude|True|True": {
+   "cancel": {
+    "level": "manual",
+    "note": "close the agent's tab in Orca; the toolkit stops no agent"
+   },
+   "compaction": {
+    "level": "supported",
+    "note": "install-claude-settings sets the auto-compact window; /compact by hand"
+   },
+   "context": {
+    "level": "manual",
+    "note": "/context in the session"
+   },
+   "effort": {
+    "level": "supported",
+    "note": "orca agent launch --effort (needs a model)"
+   },
+   "hooks": {
+    "level": "supported",
+    "note": "install-claude-settings installs the context-guard hook"
+   },
+   "launch": {
+    "level": "supported",
+    "note": "orca agent launch (not probed); a terminal launch returns a handle `orca agent show` cannot look up"
+   },
+   "model": {
+    "level": "supported",
+    "note": "orca agent launch --model"
+   },
+   "permissions": {
+    "level": "manual",
+    "note": "--permission-mode or /permissions; the toolkit changes none"
+   },
+   "resume": {
+    "level": "manual",
+    "note": "claude --resume <session>"
+   },
+   "structured_result": {
+    "level": "manual",
+    "note": "confirm completion by hand; --json-schema works in headless runs only"
+   },
+   "subagents": {
+    "level": "advisory",
+    "note": "the CLI runs its own; the global rules only say when to spawn one"
+   },
+   "usage": {
+    "level": "manual",
+    "note": "/usage in the session; the toolkit reads no usage or quota API"
+   }
+  },
+  "codex|False|False": {
+   "cancel": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "context": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "effort": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "hooks": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "launch": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "model": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "permissions": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "resume": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "structured_result": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "subagents": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "usage": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   }
+  },
+  "codex|False|None": {
+   "cancel": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "context": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "effort": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "hooks": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "launch": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "model": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "permissions": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "resume": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "structured_result": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "subagents": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "usage": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   }
+  },
+  "codex|False|True": {
+   "cancel": {
+    "level": "manual",
+    "note": "close the agent's tab in Orca; the toolkit stops no agent"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "context": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "effort": {
+    "level": "supported",
+    "note": "orca agent launch --effort (needs a model)"
+   },
+   "hooks": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "launch": {
+    "level": "supported",
+    "note": "orca agent launch (not probed); a terminal launch returns a handle `orca agent show` cannot look up"
+   },
+   "model": {
+    "level": "supported",
+    "note": "orca agent launch --model"
+   },
+   "permissions": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "resume": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "structured_result": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "subagents": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   },
+   "usage": {
+    "level": "unavailable",
+    "note": "codex is not on PATH"
+   }
+  },
+  "codex|True|False": {
+   "cancel": {
+    "level": "manual",
+    "note": "interrupt or close the terminal `codex` runs in; the toolkit stops no agent"
+   },
+   "compaction": {
+    "level": "manual",
+    "note": "/compact in the session"
+   },
+   "context": {
+    "level": "manual",
+    "note": "/status in the session"
+   },
+   "effort": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "hooks": {
+    "level": "manual",
+    "note": "hooks.json or config.toml, reviewed with /hooks; none installed"
+   },
+   "launch": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "model": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "permissions": {
+    "level": "manual",
+    "note": "--sandbox, --ask-for-approval or /permissions; the toolkit changes none"
+   },
+   "resume": {
+    "level": "manual",
+    "note": "codex resume <session>"
+   },
+   "structured_result": {
+    "level": "manual",
+    "note": "confirm completion by hand; codex exec --output-schema works in headless runs only"
+   },
+   "subagents": {
+    "level": "advisory",
+    "note": "the CLI runs its own; the global rules only say when to spawn one"
+   },
+   "usage": {
+    "level": "manual",
+    "note": "/status in the session; the toolkit reads no usage or quota API"
+   }
+  },
+  "codex|True|None": {
+   "cancel": {
+    "level": "manual",
+    "note": "interrupt or close the terminal `codex` runs in; the toolkit stops no agent"
+   },
+   "compaction": {
+    "level": "manual",
+    "note": "/compact in the session"
+   },
+   "context": {
+    "level": "manual",
+    "note": "/status in the session"
+   },
+   "effort": {
+    "level": "manual",
+    "note": "Orca is not usable: start `codex` yourself and choose there"
+   },
+   "hooks": {
+    "level": "manual",
+    "note": "hooks.json or config.toml, reviewed with /hooks; none installed"
+   },
+   "launch": {
+    "level": "manual",
+    "note": "Orca is not usable: start `codex` yourself and choose there"
+   },
+   "model": {
+    "level": "manual",
+    "note": "Orca is not usable: start `codex` yourself and choose there"
+   },
+   "permissions": {
+    "level": "manual",
+    "note": "--sandbox, --ask-for-approval or /permissions; the toolkit changes none"
+   },
+   "resume": {
+    "level": "manual",
+    "note": "codex resume <session>"
+   },
+   "structured_result": {
+    "level": "manual",
+    "note": "confirm completion by hand; codex exec --output-schema works in headless runs only"
+   },
+   "subagents": {
+    "level": "advisory",
+    "note": "the CLI runs its own; the global rules only say when to spawn one"
+   },
+   "usage": {
+    "level": "manual",
+    "note": "/status in the session; the toolkit reads no usage or quota API"
+   }
+  },
+  "codex|True|True": {
+   "cancel": {
+    "level": "manual",
+    "note": "close the agent's tab in Orca; the toolkit stops no agent"
+   },
+   "compaction": {
+    "level": "manual",
+    "note": "/compact in the session"
+   },
+   "context": {
+    "level": "manual",
+    "note": "/status in the session"
+   },
+   "effort": {
+    "level": "supported",
+    "note": "orca agent launch --effort (needs a model)"
+   },
+   "hooks": {
+    "level": "manual",
+    "note": "hooks.json or config.toml, reviewed with /hooks; none installed"
+   },
+   "launch": {
+    "level": "supported",
+    "note": "orca agent launch (not probed); a terminal launch returns a handle `orca agent show` cannot look up"
+   },
+   "model": {
+    "level": "supported",
+    "note": "orca agent launch --model"
+   },
+   "permissions": {
+    "level": "manual",
+    "note": "--sandbox, --ask-for-approval or /permissions; the toolkit changes none"
+   },
+   "resume": {
+    "level": "manual",
+    "note": "codex resume <session>"
+   },
+   "structured_result": {
+    "level": "manual",
+    "note": "confirm completion by hand; codex exec --output-schema works in headless runs only"
+   },
+   "subagents": {
+    "level": "advisory",
+    "note": "the CLI runs its own; the global rules only say when to spawn one"
+   },
+   "usage": {
+    "level": "manual",
+    "note": "/status in the session; the toolkit reads no usage or quota API"
+   }
+  },
+  "gemini|False|False": {
+   "cancel": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "context": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "effort": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "hooks": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "launch": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "model": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "permissions": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "resume": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "structured_result": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "subagents": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "usage": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   }
+  },
+  "gemini|False|None": {
+   "cancel": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "context": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "effort": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "hooks": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "launch": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "model": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "permissions": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "resume": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "structured_result": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "subagents": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "usage": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   }
+  },
+  "gemini|False|True": {
+   "cancel": {
+    "level": "manual",
+    "note": "close the agent's tab in Orca; the toolkit stops no agent"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "context": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "effort": {
+    "level": "advisory",
+    "note": "no checked effort path; not passed"
+   },
+   "hooks": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "launch": {
+    "level": "supported",
+    "note": "orca agent launch (not probed); a terminal launch returns a handle `orca agent show` cannot look up"
+   },
+   "model": {
+    "level": "advisory",
+    "note": "Orca refuses launch-time model selection; not passed"
+   },
+   "permissions": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "resume": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "structured_result": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "subagents": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   },
+   "usage": {
+    "level": "unavailable",
+    "note": "gemini is not on PATH"
+   }
+  },
+  "gemini|True|False": {
+   "cancel": {
+    "level": "manual",
+    "note": "interrupt or close the terminal `gemini` runs in; the toolkit stops no agent"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "context": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "effort": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "hooks": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "launch": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "model": {
+    "level": "unavailable",
+    "note": "Orca does not list this agent"
+   },
+   "permissions": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "resume": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "structured_result": {
+    "level": "manual",
+    "note": "confirm completion by hand"
+   },
+   "subagents": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "usage": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   }
+  },
+  "gemini|True|None": {
+   "cancel": {
+    "level": "manual",
+    "note": "interrupt or close the terminal `gemini` runs in; the toolkit stops no agent"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "context": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "effort": {
+    "level": "advisory",
+    "note": "no checked effort path; not passed"
+   },
+   "hooks": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "launch": {
+    "level": "manual",
+    "note": "Orca is not usable: start `gemini` yourself and choose there"
+   },
+   "model": {
+    "level": "advisory",
+    "note": "Orca refuses launch-time model selection; not passed"
+   },
+   "permissions": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "resume": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "structured_result": {
+    "level": "manual",
+    "note": "confirm completion by hand"
+   },
+   "subagents": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "usage": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   }
+  },
+  "gemini|True|True": {
+   "cancel": {
+    "level": "manual",
+    "note": "close the agent's tab in Orca; the toolkit stops no agent"
+   },
+   "compaction": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "context": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "effort": {
+    "level": "advisory",
+    "note": "no checked effort path; not passed"
+   },
+   "hooks": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "launch": {
+    "level": "supported",
+    "note": "orca agent launch (not probed); a terminal launch returns a handle `orca agent show` cannot look up"
+   },
+   "model": {
+    "level": "advisory",
+    "note": "Orca refuses launch-time model selection; not passed"
+   },
+   "permissions": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "resume": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "structured_result": {
+    "level": "manual",
+    "note": "confirm completion by hand"
+   },
+   "subagents": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   },
+   "usage": {
+    "level": "unavailable",
+    "note": "not verified: Gemini CLI was not installed when checked"
+   }
+  }
+ }
+}
