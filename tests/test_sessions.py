@@ -232,7 +232,7 @@ class StatusTests(FenceBase):
         self.assertIn("unavailable", out)
         self.assertIn("manual", out)
         self.assertIn("other agents: not visible to aw; orca agent list --worktree", out)
-        self.assertIn("cache: unavailable (no cache measurement yet)", out)
+        self.assertIn("cache: unavailable here; aw prompt-cache --transcript PATH", out)
         self.assertIn("matches the worktree: unknown (the lease is still active", out)
 
     def test_released_handoff_matches_until_the_worktree_moves(self):

@@ -2536,6 +2536,212 @@ def cmd_context(args, env: dict, home: Path) -> int:
     return OK if strategy == "continue" else CHANGES
 
 
+# --------------------------------------------------------------------------- prompt cache
+# `aw prompt-cache` (issue #61): read-only. The parsing and the miss rules are scripts/wfpcache.py.
+PC_FILE_CAP = 1024 * 1024
+PC_TTL_ENV = ("FORCE_PROMPT_CACHING_5M", "CLAUDE_CODE_PROMPT_CACHE_TTL", "ENABLE_PROMPT_CACHING_1H")
+PC_KEEPALIVE = "keep-alive: none (aw never sends a request to keep a cache warm)"
+
+
+def _pc_settings(path: Path, notes: list) -> dict | None:
+    """The settings file as an object, or None (absent, too big, unreadable or not an object:
+    a note, never a refusal). Callers read only the whitelisted keys."""
+    try:
+        if not path.is_file():
+            return None
+        if path.stat().st_size > PC_FILE_CAP:
+            notes.append(f"{_visible(str(path))}: skipped, larger than 1 MiB")
+            return None
+        doc = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        notes.append(f"{_visible(str(path))}: skipped, unreadable")
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _pc_file_bytes(path: Path) -> bytes | None:
+    try:
+        if path.stat().st_size > PC_FILE_CAP:
+            return None
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def _pc_findings(top: Path | None, home: Path, env: dict, start: float | None,
+                 notes: list) -> tuple[list[dict], str]:
+    base = claude_config_dir(home, env)
+    settings_files = [base / "settings.json"]
+    if top is not None:
+        settings_files += [top / ".claude" / "settings.json", top / ".claude" / "settings.local.json"]
+    docs = {p: _pc_settings(p, notes) for p in settings_files}
+    findings: list[dict] = []
+
+    def add(check: str, message: str, remediation: str) -> None:
+        findings.append({"check": check, "message": message, "remediation": remediation})
+
+    for p, doc in docs.items():
+        if doc is not None and doc.get("model") == "opusplan":
+            add("opusplan", f"{_visible(str(p))}: model is opusplan",
+                wfpcache.REMEDIATION["opusplan"])
+    if any(isinstance(doc.get("env"), dict) and any(
+            isinstance(k, str) and k.startswith("DISABLE_PROMPT_CACHING") for k in doc["env"])
+           for doc in docs.values() if doc is not None):
+        add("caching_disabled", "DISABLE_PROMPT_CACHING* is set in the settings env",
+            wfpcache.REMEDIATION["caching_disabled"])
+    if any(k.startswith("DISABLE_PROMPT_CACHING") for k in env):
+        add("caching_disabled", "DISABLE_PROMPT_CACHING* is set in the environment",
+            wfpcache.REMEDIATION["caching_disabled"])
+    startup = [base / "CLAUDE.md"]
+    if top is not None:
+        startup += [top / "CLAUDE.md", top / ".claude" / "CLAUDE.md", top / "CLAUDE.local.md"]
+    loaded: dict[str, Path] = {}
+    for f in startup:
+        if f.is_file():
+            for g in [f, *claude_imports(f, home)]:
+                loaded.setdefault(os.path.realpath(g), g)
+    by_bytes: dict[bytes, list[Path]] = {}
+    block_ids: dict[str, list[Path]] = {}
+    for g in loaded.values():
+        data = _pc_file_bytes(g)
+        if data is None:
+            continue
+        if data.strip():
+            by_bytes.setdefault(data, []).append(g)
+        try:
+            ids = find_blocks(data.decode("utf-8").splitlines(True))
+        except (Refused, UnicodeDecodeError):
+            ids = {}
+        for bid in ids:
+            block_ids.setdefault(bid, []).append(g)
+    for paths in by_bytes.values():
+        if len(paths) > 1:
+            add("duplicate_load", "identical files load at start: "
+                + ", ".join(_visible(str(p)) for p in paths), wfpcache.REMEDIATION["duplicate_load"])
+    for bid, paths in sorted(block_ids.items()):
+        if len(paths) > 1 and not any(paths == p for p in by_bytes.values()):
+            add("duplicate_load", f"managed block {_visible(bid)!s} is in "
+                + ", ".join(_visible(str(p)) for p in paths), wfpcache.REMEDIATION["duplicate_load"])
+    if start is None:
+        drift_line = "drift: unavailable (needs --transcript)"
+    else:
+        drift_line = "drift: none"
+        candidates = [(g, "drift_instructions") for g in loaded.values()]
+        candidates += [(p, "drift_settings") for p in settings_files]
+        if top is not None:
+            candidates.append((top / ".mcp.json", "drift_settings"))
+        for p, kind in candidates:
+            try:
+                changed = p.is_file() and p.stat().st_mtime > start
+            except OSError:
+                changed = False
+            if changed:
+                add("drift", f"{_visible(str(p))} changed after the session started",
+                    wfpcache.REMEDIATION[kind])
+        n = sum(1 for f in findings if f["check"] == "drift")
+        if n:
+            drift_line = f"drift: {n} file(s) changed after the session started"
+    return findings, drift_line
+
+
+def cmd_prompt_cache(args, env: dict, home: Path) -> int:
+    provider = args.provider or "claude"
+    if provider not in wfgraph.providers.PROVIDERS:
+        raise Refused(f"unknown provider {_visible(provider)!r}")
+    if args.transcript and provider != "claude":
+        raise Refused("--transcript reads a Claude Code transcript: use --provider claude")
+    guard = _guard()
+    if args.model is not None and not guard.valid_model(args.model):
+        raise Refused("--model must be 1 to 200 characters, free of whitespace and control "
+                      "characters")
+    if wfpcache.METRICS[provider] != "supported":
+        why = f"{provider} does not expose cache counts to aw"
+        if args.json:
+            print(json.dumps({"version": 1, "provider": provider, "metrics": "unavailable",
+                              "reason": why, "keep_alive": "none"}, ensure_ascii=True,
+                             sort_keys=True))
+        else:
+            print(f"cache metrics: unavailable ({provider} does not expose cache counts to aw)")
+            print(PC_KEEPALIVE)
+        return OK
+    repo = Path(args.repo).expanduser().resolve()
+    top = git_toplevel(repo)
+    top_path = Path(top) if top else None
+    gdoc, pdoc = _context_layers(guard, top_path, home, env)
+    parsed = None
+    if args.transcript:
+        path = Path(args.transcript).expanduser()
+        try:
+            with open(path, "rb") as fh:
+                parsed = wfpcache.parse(fh)
+        except OSError as exc:
+            raise Refused(f"cannot read the transcript {_visible(str(path))}: "
+                          f"{_visible(exc.strerror or 'error')}") from None
+    summary = wfpcache.summarize(parsed) if parsed else None
+    model = args.model or (summary["models"][-1] if summary and summary["models"] else None)
+    warn = guard.resolve(provider, model, gdoc, pdoc, env)[0]["warn"]
+    notes: list[str] = []
+    findings, drift_line = _pc_findings(top_path, home, env, parsed["start"] if parsed else None,
+                                         notes)
+    user = _pc_settings(claude_config_dir(home, env) / "settings.json", [])
+    ttl_value = user.get("promptCacheTtl") if user else None
+    ttl_value = ttl_value if ttl_value in wfpcache.RETENTION["claude"][1] else None
+    ttl_env = [n for n in PC_TTL_ENV if n in env]
+    if START_MODELS.get(provider) == "opusplan":
+        notes.append("aw start passes --model opusplan to claude (START_MODELS) unless given --model")
+    real_misses = [m for m in summary["misses"] if m["cause"] != "compaction"] if summary else []
+    out = {"version": 1, "provider": provider, "metrics": "supported",
+           "main": summary["main"] if summary else None,
+           "subagents": summary["subagents"] if summary else None,
+           "models": summary["models"] if summary else [],
+           "model_switches": summary["model_switches"] if summary else 0,
+           "misses": [{**m, "remediation": wfpcache.REMEDIATION[m["cause"]]}
+                      for m in summary["misses"]] if summary else [],
+           "switch_cost": summary["switch_cost"] if summary else None,
+           "ttl": {"promptCacheTtl": ttl_value, "env": ttl_env},
+           "findings": findings,
+           "notes": notes, "keep_alive": "none"}
+    if args.json:
+        print(json.dumps(out, ensure_ascii=True, sort_keys=True))
+    else:
+        if summary is None:
+            print("transcript: none given (pass --transcript PATH for measured misses)")
+        else:
+            m, s = summary["main"], summary["subagents"]
+            ratio = "unavailable" if m["hit_ratio"] is None else f"{m['hit_ratio']:.1%}"
+            print(f"calls: {m['calls']}; input {m['input']}, cache read {m['cache_read']}, "
+                  f"cache write {m['cache_creation']}")
+            print(f"hit ratio: {ratio}")
+            print(f"subagent calls: {s['calls']}; input {s['input']}, cache read "
+                  f"{s['cache_read']}, cache write {s['cache_creation']}")
+            print("models: " + (", ".join(_visible(x) for x in summary["models"]) or "none")
+                  + f"; main-thread switches: {summary['model_switches']}")
+            if summary["skipped"]:
+                print(f"skipped lines: {summary['skipped']}")
+            for x in summary["misses"]:
+                print(f"miss: call {x['call']}, {x['cause']}, ~{x['reprocessed']} tokens "
+                      f"re-read; fix: {wfpcache.REMEDIATION[x['cause']]}")
+            if summary["switch_cost"] is not None:
+                line = (f"switch cost: ~{summary['switch_cost']} tokens re-read uncached on a "
+                        "model change (and an effort change on older models)")
+                if summary["switch_cost"] >= warn:
+                    line += f"; high (>= warn {warn}): hand off to a fresh session instead"
+                print(line)
+        print("ttl: " + (f"promptCacheTtl {ttl_value}" if ttl_value else "default")
+              + (f"; env set: {', '.join(ttl_env)}" if ttl_env else ""))
+        for f in findings:
+            if f["check"] != "drift":
+                print(f"finding: {f['check']}: {f['message']}; fix: {f['remediation']}")
+        print(drift_line)
+        for f in findings:
+            if f["check"] == "drift":
+                print(f"finding: drift: {f['message']}; {f['remediation']}")
+        for n in notes:
+            print(f"note: {n}")
+        print(PC_KEEPALIVE)
+    return CHANGES if (real_misses or findings) else OK
+
+
 # --------------------------------------------------------------------------- budgets
 # Profiles, modes and the per-task launch ledger live in scripts/wfbudget.py (pure). The ledger
 # and the user-entered provider quotas are JSON files under <state dir>/budget/.
@@ -5376,7 +5582,7 @@ def cmd_task_status(args, env: dict, home: Path) -> int:
     except Refused as exc:
         out["budget"] = {"error": str(exc)}
         btext = f"unreadable ({exc})"
-    out["cache"] = "unavailable (no cache measurement yet)"
+    out["cache"] = "unavailable here; aw prompt-cache --transcript PATH"
     out["other_agents"] = "not visible to aw; orca agent list --worktree <sel>"
     if args.json:
         out.pop("context_text")
@@ -7656,6 +7862,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--apply", action="store_true",
                    help="record the observation under --session (default: dry run)")
 
+    p = common(sub.add_parser("prompt-cache", help="measure prompt-cache hits and misses in a "
+                                                   "Claude transcript and check what breaks the "
+                                                   "cache (read-only)"), False)
+    p.add_argument("--provider", help=f"default claude; one of: {', '.join(wfgraph.providers.PROVIDERS)}")
+    p.add_argument("--model", help="the model id (for the switch-cost threshold)")
+    p.add_argument("--transcript", help="a Claude Code transcript to measure (provider claude)")
+    p.add_argument("--repo", default=".", help="the repository (default: current directory)")
+    p.add_argument("--json", action="store_true", help="one JSON object")
+
     sub.choices["route"].exact_only = frozenset(
         ("--role", "--preset", "--ambiguity", "--components", "--dependencies", "--risk",
          "--public-interface", "--failures"))
@@ -7977,6 +8192,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
                    "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "prune-artifacts": cmd_prune_artifacts, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
                    "review": cmd_review, "review-gate": cmd_review_gate,
                    "review-record": cmd_review_record, "install-extras": cmd_install_extras,
+                   "prompt-cache": cmd_prompt_cache,
                    "workflow": cmd_workflow}[args.cmd]
         return handler(args, env, home)
     except Refused as exc:

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -122,6 +124,152 @@ class RetentionTests(unittest.TestCase):
                 for a in n.names}
         mods |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
         self.assertFalse(mods & {"subprocess", "socket", "urllib", "http", "time", "os", "pathlib"})
+
+class CommandTests(tw.Base):
+    def setUp(self):
+        super().setUp()
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        tw.git(self.repo, "init", "-q", "-b", "main")
+        self.log = self.tmp / "calls.log"
+        for cli in ("claude", "codex", "orca", "agy", "gemini", "curl"):
+            exe = self.bin / cli
+            exe.write_text(f"#!/bin/sh\necho {cli} >> {self.log}\nexit 0\n")
+            exe.chmod(0o755)
+        self.env["PATH"] = f"{self.bin}:{os.environ['PATH']}"
+
+    def transcript(self, *records, name="t.jsonl"):
+        path = self.tmp / name
+        path.write_bytes(b"".join(raw(*records)))
+        return path
+
+    def run_pc(self, *argv):
+        return self.cli("prompt-cache", "--repo", str(self.repo), *argv)
+
+    def clean(self):
+        return [call("a", creation=5000), call("b", read=5000, creation=10)]
+
+    def test_clean_transcript_exits_0(self):
+        code, out = self.run_pc("--transcript", str(self.transcript(*self.clean())))
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("calls: 2; input 20, cache read 5000, cache write 5010", out)
+        self.assertIn("hit ratio: 49.9%", out)
+        self.assertIn("keep-alive: none", out.splitlines()[-1])
+        self.assertIn("drift: none", out)
+
+    def test_each_miss_cause_is_reported_with_its_fix(self):
+        warm = call("a", creation=5000)
+        cases = {
+            "model_switch": [warm, call("b", model="claude-opus-5-5", creation=5000)],
+            "idle_gap": [warm, call("b", ts="2026-12-24T11:00:00Z", read=100)],
+            "prefix_change": [warm, call("b", read=100)],
+        }
+        for cause, recs in cases.items():
+            code, out = self.run_pc("--transcript", str(self.transcript(*recs)))
+            self.assertEqual(code, wf.CHANGES, out)
+            line = next(x for x in out.splitlines() if x.startswith("miss: call 2, " + cause))
+            self.assertIn("fix: " + wfpcache.REMEDIATION[cause], line)
+        recs = [warm, {"type": "system", "subtype": "compact_boundary"}, call("b", read=100)]
+        code, out = self.run_pc("--transcript", str(self.transcript(*recs)))
+        self.assertEqual(code, wf.OK, out)  # a compaction alone is expected
+        self.assertIn("miss: call 2, compaction", out)
+
+    def test_switch_cost_warns_without_failing(self):
+        t = self.transcript(call("a", creation=5000), call("b", read=5000, creation=20))
+        code, out = self.run_pc("--transcript", str(t))
+        self.assertEqual(code, wf.OK)
+        self.assertIn("switch cost: ~5030 tokens re-read uncached", out)
+        self.assertNotIn("hand off to a fresh session", out)
+        self.env["AW_CONTEXT_WARN"] = "1000"
+        code, out = self.run_pc("--transcript", str(t))
+        self.assertEqual(code, wf.OK)
+        self.assertIn("high (>= warn 1000): hand off to a fresh session instead", out)
+
+    def test_static_findings(self):
+        claude = self.home / ".claude"
+        (claude / "settings.json").write_text(json.dumps(
+            {"model": "opusplan", "env": {"DISABLE_PROMPT_CACHING_HAIKU": "SECRET-VALUE"}}))
+        code, out = self.run_pc()
+        self.assertEqual(code, wf.CHANGES)
+        self.assertIn("finding: opusplan:", out)
+        self.assertIn("finding: caching_disabled:", out)
+        self.assertNotIn("SECRET-VALUE", out)
+        self.assertIn("drift: unavailable (needs --transcript)", out)
+        self.assertIn("note: aw start passes --model opusplan", out)
+        data = json.loads(self.run_pc("--json")[1])
+        self.assertEqual([f["check"] for f in data["findings"]], ["opusplan", "caching_disabled"])
+        self.assertEqual(data["keep_alive"], "none")
+
+    def test_duplicate_load(self):
+        (self.home / ".claude" / "CLAUDE.md").write_text("same rules\n")
+        (self.repo / "CLAUDE.md").write_text("same rules\n")
+        code, out = self.run_pc()
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("finding: duplicate_load: identical files load at start", out)
+        (self.repo / "CLAUDE.md").write_text("other\n")
+        self.assertEqual(self.run_pc()[0], wf.OK)
+        marker = wf.render_block("global", "x")
+        (self.home / ".claude" / "CLAUDE.md").write_text(marker)
+        (self.repo / "CLAUDE.md").write_text("pre\n" + marker)
+        code, out = self.run_pc()
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("duplicate_load", out)
+
+    def test_drift_needs_transcript_and_flags_newer_files(self):
+        t = self.transcript(*self.clean())
+        past = time.time() - 3600
+        os.utime(t, (past, past))
+        settings = self.home / ".claude" / "settings.json"
+        settings.write_text("{}")
+        (self.repo / ".mcp.json").write_text("{}")
+        (self.repo / "CLAUDE.md").write_text("rules\n")
+        code, out = self.run_pc("--transcript", str(t))
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("drift: 3 file(s) changed", out)
+        self.assertIn("can invalidate the cache mid-session; change it between sessions", out)
+        self.assertIn("applies to new sessions", out)
+
+    def test_privacy(self):
+        t = self.transcript(*self.clean())
+        self.assertIn(SECRET.encode(), t.read_bytes())
+        for argv in ((), ("--json",)):
+            out = self.run_pc("--transcript", str(t), *argv)[1]
+            self.assertNotIn(SECRET, out)
+            self.assertNotIn(SECRET_PATH, out)
+
+    def test_empty_transcript(self):
+        code, out = self.run_pc("--transcript", str(self.transcript(name="e.jsonl")))
+        self.assertEqual(code, wf.OK)
+        self.assertIn("calls: 0", out)
+        self.assertIn("hit ratio: unavailable", out)
+
+    def test_other_providers_and_refusals(self):
+        for p in ("codex", "antigravity", "gemini"):
+            code, out = self.run_pc("--provider", p)
+            self.assertEqual(code, wf.OK)
+            self.assertIn(f"cache metrics: unavailable ({p} does not expose cache counts to aw)", out)
+            data = json.loads(self.run_pc("--provider", p, "--json")[1])
+            self.assertEqual(data["metrics"], "unavailable")
+        code, out = self.run_pc("--provider", "codex", "--transcript", "x")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertEqual(self.run_pc("--transcript", str(self.tmp / "missing"))[0], wf.REFUSED)
+        self.assertEqual(self.run_pc("--provider", "nope")[0], wf.REFUSED)
+
+    def test_never_runs_anything_and_never_writes(self):
+        t = self.transcript(*self.clean())
+        before = sorted(str(p) for p in self.home.rglob("*"))
+        self.run_pc()
+        self.run_pc("--transcript", str(t))
+        self.run_pc("--transcript", str(t), "--json")
+        self.assertFalse(self.log.exists(), self.log.read_text() if self.log.exists() else "")
+        self.assertEqual(before, sorted(str(p) for p in self.home.rglob("*")))
+
+    def test_ttl_line(self):
+        (self.home / ".claude" / "settings.json").write_text('{"promptCacheTtl": "1h"}')
+        self.env["FORCE_PROMPT_CACHING_5M"] = "SECRET-VALUE"
+        out = self.run_pc()[1]
+        self.assertIn("ttl: promptCacheTtl 1h; env set: FORCE_PROMPT_CACHING_5M", out)
+        self.assertNotIn("SECRET-VALUE", out)
 
 
 if __name__ == "__main__":
