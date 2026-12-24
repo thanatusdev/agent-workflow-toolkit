@@ -936,6 +936,10 @@ class ResumeRefusalTests(tw.ProviderAdapterTests):
                 self.assertEqual(code, 2, out)
                 self.assertIn("does not support conditional graphs", out)
                 self.assertIn("orca agent list", out)
+                self.assertIn("cancel the run", out)
+                self.assertIn("every agent the old run launched has stopped", out)
+                self.assertIn("rename it, do not delete it", out)
+                self.assertIn("keep the file and do not restart", out)
                 self.assertEqual(self.state_file().read_bytes(), before)
                 self.assertEqual(len(self.launches()), launched)
 
@@ -949,6 +953,27 @@ class ResumeRefusalTests(tw.ProviderAdapterTests):
         self.graph(when=False)
         self.assertTrue(any(e.get("skipped") for e in json.loads(self.state_file().read_text())["tasks"].values()))
         self.assert_refused(path, "stored skip")
+
+    def test_a_when_graph_with_no_stored_skip_is_refused(self):
+        self.in_tmp()
+        self.linked_checkouts()
+        path = self.graph(when=False)
+        with mock.patch.object(wf, "_verify_done", self.ok_verify):
+            self.run_apply(path, "done\n", None, "--concurrency", "1")  # ends while a task runs
+        self.assertFalse(any("skipped" in e for e in json.loads(self.state_file().read_text())["tasks"].values()))
+        self.graph()  # a `when` is added afterwards
+        self.assert_refused(path, "when, no stored skip")
+
+    def test_an_empty_stored_skip_label_still_refuses(self):
+        path = self.stored_run()
+        self.graph(when=False)
+
+        def blank(doc):
+            for e in doc["tasks"].values():
+                if "skipped" in e:
+                    e["skipped"] = ""
+        self.edit_state(blank)
+        self.assert_refused(path, "empty label")
 
     def test_a_pending_request_is_not_consumed_by_the_refusal(self):
         path = self.stored_run()
@@ -968,12 +993,13 @@ class ResumeRefusalTests(tw.ProviderAdapterTests):
             self.run_apply(path, "done\n", None, "--concurrency", "1")  # input ends while skip runs
             code, out = self.cli(*self.commands(path)["resume"])
         self.assertNotIn("conditional", out)
+        self.assertNotIn("start over", out)
 
     def test_starting_over_after_the_refusal_re_runs_finished_tasks(self):
         path = self.stored_run()
         before = len(self.launches())
         self.assert_refused(path, "when")
-        self.state_file().unlink()  # the advice for a run with a running task; a finished run needs nothing
+        self.state_file().rename(self.state_file().with_name("state.json.old"))  # the advice: aside, not deleted
         with mock.patch.object(wf, "_verify_done", self.ok_verify):
             code, out = self.run_apply(path, "done\ndone\n", None, "--concurrency", "1")
         self.assertEqual(code, 0, out)
@@ -988,7 +1014,7 @@ class ResumeRefusalTests(tw.ProviderAdapterTests):
         self.edit_state(pause)
         code, out = self.cli("workflow", "run", path, "--apply", "--concurrency", "1")
         self.assertEqual(code, 2, out)
-        self.assertIn("paused", out)
+        self.assertIn("does not support conditional graphs", out)  # not "resume lifts the pause"
         code, out = self.cli("workflow", "cancel", path, "--apply")
         self.assertEqual(code, 0, out)
         with mock.patch.object(wf, "_verify_done", self.ok_verify):
@@ -1010,7 +1036,8 @@ class ResumeRefusalTests(tw.ProviderAdapterTests):
                 code, out = self.cli("workflow", "run", path, "--apply", "--concurrency", "1")
                 self.assertEqual(code, 2, out)
                 self.assertIn("remove the file", out)
-                self.state_file().unlink()  # what the refusal asks for
+                f = self.state_file()
+                f.rename(f.with_name("state.json.old"))  # what the refusal asks for: aside
                 with mock.patch.object(wf, "_verify_done", self.ok_verify):
                     code, out = self.run_apply_keep(path, "done\ndone\n")
                 self.assertEqual(code, 0, out)

@@ -8185,8 +8185,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         return _findings_count(tasks[dep], Path(bases[dep]))
 
     def skip_task(tid: str, why_not: str) -> None:
-        """Record a bypassed task: completed without an attempt, its inputs fingerprinted so a
-        resume re-evaluates it when a dependency's output changes. No launch, slot or metrics."""
+        """Record a bypassed task: completed without an attempt, its inputs fingerprinted. The
+        `skipped` key makes a later resume refuse the run. No launch, slot or metrics."""
         if store:
             fp = wfgraph.runstore.fingerprints(data, base, bases)[tid]
             entry = state["tasks"][tid]
@@ -8248,7 +8248,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         persist()
         left = sorted(t for t in sessions if t != tid)
         raise Refused(f"budget: {exc}; {_plain(tid)} was not launched"
-                      + (f" (already launched, settle with `aw workflow resume`: "
+                      + (f" (already launched, settle with {_resume_note(data, resumed)}: "
                          f"{', '.join(map(_plain, left))})" if left else ""))
 
     def journal(tid: str, **fields) -> None:
@@ -8393,7 +8393,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             print(f"{tid}: {finish_task(tid, ok, retry=not unsure_t and tid in launches and tid not in timedout, inputs=j.get('inputs'))}")
             if tainted:
                 print("a task timed out, so a late reply could be taken for another task's: "
-                      "stopping; `aw workflow resume` settles the rest")
+                      f"stopping; {_resume_note(data, resumed)} settles the rest")
                 return True
             if control():
                 print(f"run {control()}: the tasks not yet settled are left running")
@@ -8460,7 +8460,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             if store and args.apply and quota and wfbudget.quota_exhausted(quota, time.time()):
                 reason = f"quota exhausted for {ln['agent']} ({quota.get('used')}/{quota.get('limit')} used)"
                 print(f"{tid}: {reason}: pausing the run; raise the quota with `aw usage`, then "
-                      "`aw workflow resume` (or cancel)")
+                      f"{_resume_note(data, state)} (or cancel)")
                 sched.defer(tid)
                 persist()  # the deferred start is saved with the pause: no phantom launch
                 pause_run(reason)
@@ -8589,7 +8589,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 left = [t for t in sorted(sessions) if t > tid]
                 print("a task timed out, so a late 'done' could be taken for another task's: "
                       "stopping" + (f"; left running, not asked about: {', '.join(left)}" if left else "")
-                      + ". `aw workflow resume` settles them")
+                      + f". {_resume_note(data, state)} settles them")
                 stopped = True
                 break
             if control():  # the tasks not yet asked about stay `running`; a resume settles them
@@ -8630,8 +8630,9 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     ctl = wfgraph.runstore.control_of(state)
     if ctl.get("state") == "paused":
         print("run paused" + (f" ({_visible(ctl['reason'])})" if ctl.get("reason") else "")
-              + f": `aw workflow resume {_plain(args.file)} --apply` continues; tasks left "
-              "running are settled first")
+              + (f": `aw workflow resume {_plain(args.file)} --apply` continues; tasks left "
+                 "running are settled first" if not _conditional(data, state) else
+                 ": resume is refused for a graph with `when` (see its refusal for how to start over)"))
         return CHANGES
     if ctl.get("state") == "cancelled":
         gone = sum(t["status"] == "cancelled" for t in state["tasks"].values())
@@ -8648,18 +8649,32 @@ def cmd_plan(args, env: dict, home: Path) -> int:
     return cmd_run(args, env, home)
 
 
+def _conditional(data: dict, stored: dict | None = None) -> bool:
+    """A graph with a `when` task, or a stored run with a `skipped` key (present, whatever its
+    value, also after the `when` was removed): resume does not support it (#113)."""
+    return any(t.get("when") for t in data["tasks"]) or any(
+        "skipped" in (e or {}) for e in ((stored or {}).get("tasks") or {}).values())
+
+
+def _resume_note(data: dict, stored: dict | None = None) -> str:
+    """What to tell the user about resuming: it is refused for a conditional graph."""
+    return ("`aw workflow resume` is refused for a graph with `when`; see its refusal for how to "
+            "start over" if _conditional(data, stored) else "`aw workflow resume` continues")
+
+
 def _refuse_resume_of_conditional(data: dict, stored: dict, file, state_path) -> None:
     """Resume does not support `when`: a skip is decided against the state of the run, which a
     resume cannot rebuild (#113). Covers a stored skip whose `when` was removed since."""
-    if any(t.get("when") for t in data["tasks"]) or any(
-            (e or {}).get("skipped") for e in stored["tasks"].values()):
+    if _conditional(data, stored):
         raise Refused(
             f"cannot resume {_plain(file)}: the graph has a task with `when`, or the stored run "
-            "has a skipped task, and resume does not support conditional graphs. To start over, "
-            "check `orca agent list` for agents the run left working, then cancel an unfinished "
-            f"run (`aw workflow cancel {_plain(file)} --apply`) and run again without --resume. "
-            "If a task is still running or not confirmed stopped, cancel is not enough: remove "
-            f"{_plain(state_path)} instead. Finished tasks run again")
+            "has a skipped task, and resume does not support conditional graphs. To start over: "
+            f"cancel the run (`aw workflow cancel {_plain(file)} --apply`), wait for the runner "
+            "to exit, confirm that every agent the old run launched has stopped (`orca agent "
+            "list` alone does not stop a writer), and only then move the stale state file "
+            f"{_plain(state_path)} aside (rename it, do not delete it) and run again without "
+            "--resume; finished tasks run again. A run that finished needs no cancel or move. "
+            "If you are unsure an agent has stopped, keep the file and do not restart")
 
 
 def cmd_run(args, env: dict, home: Path) -> int:
@@ -8701,6 +8716,8 @@ def cmd_run(args, env: dict, home: Path) -> int:
                         print("run: pause lifted")
                 ctl = R.control_of(stored).get("state")
                 if ctl == "paused":
+                    if _conditional(data, stored):
+                        _refuse_resume_of_conditional(data, stored, args.file, store.path)
                     raise Refused(f"the run is paused; `aw workflow resume {_plain(args.file)} "
                                   "--apply` lifts the pause and continues")
                 if not args.resume:
@@ -8840,7 +8857,8 @@ def cmd_control(args, env: dict, home: Path, kind: str) -> int:
                                  f"`orca agent list`): {', '.join(map(_plain, left))}"
                                  if left else ""))
     else:
-        print("run paused: `aw workflow resume FILE --apply` continues it")
+        print("run paused: `aw workflow resume FILE --apply` continues it (refused for a graph "
+              "with `when`)")
     return OK
 
 
