@@ -10,12 +10,12 @@ from __future__ import annotations
 import copy
 import re
 
-from . import graph
+from . import conditions, graph
 
 MAX_SHARDS = 16
 SHARD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,15}")
 SHARD_KEYS = {"id", "files", "objective", "docs", "outputs"}
-V2_KEYS = {"fan_out"}
+V2_KEYS = {"fan_out", "when"}
 
 
 def _tasks(data) -> list:
@@ -36,6 +36,8 @@ def check(data) -> list[str]:
             errors.append(f"{where}: unknown field {key!r}")
         if "fan_out" in t:
             _check_fan_out(t, where, errors)
+        if "when" in t:
+            conditions.check(t["when"], t, where, errors)
     return errors
 
 

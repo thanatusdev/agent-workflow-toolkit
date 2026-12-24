@@ -7678,6 +7678,17 @@ def _log_evidence(path: Path, tid: str, entry: dict) -> None:
     _write_budget_json(path, log)
 
 
+def _findings_count(task: dict, cwd: Path) -> int | None:
+    """The number of findings in an auditor's first output ({"findings": [...]}); None when the
+    file is missing, unreadable or lacks the list (_audit_problems' rules)."""
+    try:
+        doc = json.loads((cwd / task["outputs"][0]).read_text(encoding="utf-8"))
+    except (OSError, ValueError, IndexError, KeyError):
+        return None
+    found = doc.get("findings") if isinstance(doc, dict) else None
+    return len(found) if isinstance(found, list) else None
+
+
 def _audit_problems(task: dict, cwd: Path, peers: dict | None = None) -> list[str]:
     """An auditor's first output is its findings file ({"findings": [...]}), its optional second a
     verifier's verdicts ({finding id: {verifier: confirmed|refuted}}). Equivalent findings are
@@ -7816,6 +7827,7 @@ def _launch_order(data: dict, concurrency: int, launches: dict) -> list[str]:
     sched, order = wfgraph.Scheduler(data, concurrency), []
     sched.propagate_blocked()
     while True:
+        sched.bypass_false()  # a task whose static `when` is false never launches: no slot
         batch = sched.ready(set())
         if not batch:
             return order
@@ -8086,6 +8098,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             state["tasks"][tid].update(fp, inputs=inputs or launched or fp["inputs"])
             state["tasks"][tid]["checkpoint"] = {"commit": commits.get(tid)}
             state["tasks"][tid].pop("failure", None)
+            state["tasks"][tid].pop("skipped", None)
         elif store and not ok:
             state["tasks"][tid]["failure"] = why.get(tid) or "the agent reported failed"
         persist()
@@ -8097,6 +8110,27 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 sched.attempts[tid],
                 launched_at.get(tid))
         return res
+
+    def findings_of(dep: str) -> int | None:
+        """How many findings the auditor `dep` reported: 0 if it was skipped, None when unknown
+        (a dry run, or a missing or unreadable file), which counts as holding."""
+        if dep in sched.skipped:
+            return 0
+        if not args.apply or sched.status.get(dep) != "done":
+            return None
+        return _findings_count(tasks[dep], Path(bases[dep]) if bases.get(dep) else base)
+
+    def skip_task(tid: str, why_not: str) -> None:
+        """Record a bypassed task: completed without an attempt, its inputs fingerprinted so a
+        resume re-evaluates it when a dependency's output changes. No launch, slot or metrics."""
+        if store:
+            fp = wfgraph.runstore.fingerprints(data, base, bases)[tid]
+            entry = state["tasks"][tid]
+            entry.pop("launch", None)
+            entry.pop("failure", None)
+            entry.update(fp, skipped=why_not, checkpoint={"commit": None})
+        persist()
+        print(f"{tid}: skipped ({why_not})")
 
     def control() -> str | None:
         """'paused' or 'cancelled' once a pause or cancel was asked for (also by another process,
@@ -8313,6 +8347,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             sched.cap = min(args.concurrency, ctx["eff"]["concurrency"])
         skip = {i for i in launches if held and holder(selector[i])
                 or stale.intersection(tasks[i].get("depends_on", []))}  # never on stale work
+        for tid, why_not in sched.bypass_false(findings_of).items():
+            skip_task(tid, why_not)  # a false `when`: settled, never launched
         batch = sched.ready(skip)
         if not batch:
             break
@@ -8384,6 +8420,9 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 print(f"  note: {note}")
             planned += 1
             if not args.apply:
+                line = wfgraph.conditions.pending_findings(tasks[tid], tasks)
+                if line:
+                    print(f"{tid}: {line}")
                 dry.append(tid)  # a dry run assumes success, after the whole batch has started
                 continue
             # this attempt's checkout: the one the preflight pinned, launched into by path (the
@@ -8575,7 +8614,7 @@ def cmd_run(args, env: dict, home: Path) -> int:
                                   "tasks it left running)")
                 bases = _task_bases(data, args, env, stored)
                 lost = {tid for tid, e in stored["tasks"].items()
-                        if e.get("status") == "completed"
+                        if e.get("status") == "completed" and not e.get("skipped")
                         and isinstance(e.get("checkpoint"), dict)
                         and not (tid in bases
                                  and (not e["checkpoint"].get("commit")
@@ -8600,14 +8639,22 @@ def cmd_run(args, env: dict, home: Path) -> int:
     result = wfgraph.run_mock(data, args.concurrency, frozenset(args.fail))
     shown = {"pending": "retry"}  # a failed attempt with attempts left goes back to pending
     for n, rnd in enumerate(result["rounds"], 1):
-        print(f"round {n}: " + ", ".join(f"{i} {shown.get(rnd['results'][i], rnd['results'][i])}"
-                                         for i in rnd["start"]))
+        print(f"round {n}: " + ", ".join(
+            [f"{i} skipped" for i in rnd.get("skipped", ())]
+            + [f"{i} {shown.get(rnd['results'][i], rnd['results'][i])}" for i in rnd["start"]]))
+    by_id = {t["id"]: t for t in data["tasks"]}
+    for i in sorted(result["status"]):
+        if result["status"][i] == "done" and i not in result["skipped"]:
+            line = wfgraph.conditions.pending_findings(by_id[i], by_id)
+            if line:
+                print(f"{i}: {line}")
     status = result["status"]
     blocked = sorted(i for i, st in status.items() if st == "blocked")
     if blocked:
         print("blocked (a dependency failed, never started): " + ", ".join(blocked))
     counts = {k: sum(1 for v in status.values() if v == k) for k in wfgraph.STATUSES}
-    print("mock run: " + ", ".join(f"{n} {k}" for k, n in counts.items() if n))
+    print("mock run: " + ", ".join(f"{n} {k}" for k, n in counts.items() if n)
+          + (f" ({len(result['skipped'])} skipped)" if result["skipped"] else ""))
     return OK if all(v == "done" for v in status.values()) else CHANGES
 
 
@@ -8719,7 +8766,8 @@ def cmd_status(args, env: dict, home: Path) -> int:
         return CHANGES
     for tid in sorted(doc["tasks"]):
         t = doc["tasks"][tid]
-        print(f"{_plain(tid)}: {t['status']} (attempts {t['attempts']}"
+        print(f"{_plain(tid)}: {t['status']}{' (skipped)' if t.get('skipped') else ''}"
+              f" (attempts {t['attempts']}"
               + (", removed from the workflow)" if t.get("removed") else ")")
               + (f"; last failure: {_visible(t['failure'])}"
                  if t.get("failure") and t["status"] != "completed" else "")

@@ -1,4 +1,4 @@
-"""Workflow version 2: static fan-out / fan-in expansion (P1 of #65)."""
+"""Workflow version 2: static fan-out / fan-in expansion (P1 of #65) and conditional tasks (P2)."""
 from __future__ import annotations
 
 import copy
@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_workflow as tw  # noqa: E402
 
 wf = tw.wf
-graph, expand = wf.wfgraph.graph, wf.wfgraph.expand
+graph, expand, cond = wf.wfgraph.graph, wf.wfgraph.expand, wf.wfgraph.conditions
 
 
 def v2(*tasks, **kw):
@@ -97,7 +97,7 @@ class ExpandTests(unittest.TestCase):
         self.has(v2(api([shard(f"s{i}", f"f{i}") for i in range(17)])), "1 to 16 shards")
         self.has(v2(api([{"id": "a", "files": ["x"], "role": "docs"}])), "unknown field 'role'")
         self.has(v2(api(reuse="x")), "unknown field 'reuse'")
-        self.has(v2(tw.wf_task("a", when={"risk": "high"})), "unknown field 'when'")
+        self.has(v2(tw.wf_task("a", reuse="b")), "unknown field 'reuse'")
 
     def test_read_only_shards_need_no_files(self):
         data = v2(tw.wf_task("rev", role="reviewer", fan_out=[{"id": "a"}, {"id": "b"}]))
@@ -205,6 +205,236 @@ class RunTests(tw.ProviderAdapterTests):
 
 for _name in [n for n in dir(tw.ProviderAdapterTests) if n.startswith("test_")]:
     setattr(RunTests, _name, None)  # run only this file's tests
+
+
+def when_data(when, dep_kw=None, role="verifier", **kw):
+    return v2(tw.wf_task("dep", **(dep_kw or {})),
+              tw.wf_task("chk", ["dep"], role=role, when=when, **kw),
+              tw.wf_task("after", ["chk"]), tw.wf_task("solo"))
+
+
+class ConditionCheckTests(unittest.TestCase):
+    def errs(self, when, **kw):
+        return graph.validate(when_data(when, **kw))
+
+    def test_valid_forms(self):
+        for when in ({"risk": "high"}, {"files": ["src/*"]}, {"findings": True},
+                     {"risk": "high", "files": ["a"], "findings": True}):
+            self.assertEqual(self.errs(when, dep_kw={"role": "auditor", "outputs": ["f.json"]}), [], when)
+
+    def test_refusals(self):
+        cases = [({}, "at least one of"), ("high", "at least one of"), ({"nope": 1}, "unknown field 'nope'"),
+                 ({"risk": "low"}, 'must be "high"'), ({"files": []}, "non-empty list"),
+                 ({"files": [""]}, "non-empty list"), ({"findings": False}, "must be true")]
+        for when, text in cases:
+            self.assertTrue(any(text in e for e in self.errs(when)), (when, self.errs(when)))
+        self.assertTrue(any("only a checker role" in e for e in self.errs({"risk": "high"}, role="implementer",
+                                                                          files=["x.py"])))
+        nodeps = v2(tw.wf_task("chk", role="verifier", when={"risk": "high"}))
+        self.assertTrue(any("needs depends_on" in e for e in graph.validate(nodeps)))
+
+    def test_v1_refuses_when_with_hint(self):
+        data = tw.wf_data(tw.wf_task("a"), tw.wf_task("c", ["a"], role="verifier", when={"risk": "high"}))
+        self.assertIn("task c: unknown field 'when' (needs \"version\": 2)", graph.validate(data))
+
+    def test_when_survives_expansion_and_shards_copy_it(self):
+        data = v2(api(), tw.wf_task("rev", ["api"], role="reviewer", when={"files": ["src/*"]},
+                                    fan_out=[{"id": "x", "outputs": ["r/x"]}, {"id": "y", "outputs": ["r/y"]}]))
+        self.assertEqual(graph.validate(data), [])
+        out = {t["id"]: t for t in expand.expand(data)["tasks"]}
+        self.assertEqual(out["rev.x"]["when"], {"files": ["src/*"]})
+        self.assertEqual(out["rev.x"]["depends_on"], ["api.a", "api.b"])
+
+
+class HoldsTests(unittest.TestCase):
+    def table(self, when, dep=None, findings=None, role="verifier"):
+        dep = dict({"id": "dep"}, **(dep or {}))
+        chk = {"id": "chk", "role": role, "depends_on": ["dep"], "when": when}
+        tasks = {"dep": dep, "chk": chk}
+        return cond.holds(chk, tasks, lambda d: findings), cond.static(chk, tasks)
+
+    def test_risk(self):
+        self.assertEqual(self.table({"risk": "high"}, {"risk": "high"})[0], (True, "dep has risk high"))
+        self.assertEqual(self.table({"risk": "high"}, {"risk": "low"})[0][0], False)
+        self.assertEqual(self.table({"risk": "high"})[1], False)
+        self.assertEqual(self.table({"risk": "high"}, {"risk": "high"})[1], True)
+
+    def test_files_glob_edges(self):
+        def hit(glob, path):
+            return self.table({"files": [glob]}, {"files": [path]})[0][0]
+        self.assertTrue(hit("src/auth/*", "src/auth/login.py"))
+        self.assertTrue(hit("src/*", "src/auth/deep/x.py"))  # * also matches /
+        self.assertTrue(hit("SRC/Auth/*", "src/auth/x.py"))  # both sides are normalized and folded
+        self.assertTrue(hit("src/auth/*", "./src//auth/x.py"))
+        self.assertFalse(hit("src/auth/*", "src/other/x.py"))
+        self.assertFalse(hit("*.md", "src/x.py"))
+        self.assertFalse(self.table({"files": ["src/*"]}, {"docs": ["src/x.py"]})[0][0])  # owned files only
+
+    def test_findings(self):
+        aud = {"role": "auditor", "outputs": ["f.json"]}
+        when = {"findings": True}
+        self.assertEqual(self.table(when, aud, 0)[0][0], False)
+        self.assertEqual(self.table(when, aud, 2)[0], (True, "dep reports 2 findings"))
+        self.assertEqual(self.table(when, aud, 1)[0], (True, "dep reports 1 finding"))
+        self.assertEqual(self.table(when, aud, None)[0], (True, "dep's findings are unknown"))
+        self.assertIsNone(self.table(when, aud, 0)[1])  # only a run can tell
+        no_aud = self.table(when, {"role": "implementer"}, 5)
+        self.assertEqual((no_aud[0][0], no_aud[1]), (False, False))  # no auditor dependency: never
+
+    def test_any_condition_holds(self):
+        when = {"risk": "high", "files": ["src/*"]}
+        self.assertTrue(self.table(when, {"files": ["src/a.py"]})[0][0])
+        self.assertTrue(self.table(when, {"risk": "high"})[0][0])
+        ok, why = self.table(when, {"files": ["lib/a.py"]})[0]
+        self.assertFalse(ok)
+        self.assertIn("no dependency has risk high", why)
+        self.assertIn("no dependency file matches src/*", why)
+
+    def test_no_when_always_runs(self):
+        self.assertEqual(cond.holds({"id": "a"}, {}, lambda d: None), (True, ""))
+        self.assertTrue(cond.static({"id": "a"}, {}))
+
+
+class SchedulerBypassTests(unittest.TestCase):
+    def test_bypass_unblocks_dependents_and_records_reason(self):
+        s = wf.wfgraph.Scheduler(when_data({"risk": "high"}), 2)
+        self.assertEqual(s.ready(), ["dep", "solo"])
+        for t in ("dep", "solo"):
+            s.start(t)
+            s.finish(t, True)
+        self.assertEqual(s.bypass_false(), {"chk": "no dependency has risk high"})
+        self.assertEqual((s.status["chk"], s.attempts["chk"], s.ready()), ("done", 0, ["after"]))
+        self.assertEqual(s.skipped, {"chk": "no dependency has risk high"})
+        s.invalidate(["dep"])
+        self.assertEqual((s.skipped, s.status["chk"]), ({}, "pending"))
+
+    def test_bypass_refuses_a_task_that_is_not_ready(self):
+        s = wf.wfgraph.Scheduler(when_data({"risk": "high"}), 2)
+        with self.assertRaises(ValueError):
+            s.bypass("chk", "x")
+
+    def test_skip_cascades_to_a_conditional_dependent(self):
+        data = v2(tw.wf_task("dep"), tw.wf_task("c1", ["dep"], role="verifier", when={"risk": "high"}),
+                  tw.wf_task("c2", ["c1"], role="reviewer", when={"risk": "high"}), tw.wf_task("end", ["c2"]))
+        out = wf.wfgraph.run_mock(data, 2)
+        self.assertEqual(out["skipped"].keys(), {"c1", "c2"})
+        self.assertEqual([r["start"] for r in out["rounds"]], [["dep"], ["end"]])
+        self.assertEqual(out["rounds"][1]["skipped"], ["c1", "c2"])
+        self.assertEqual(set(out["status"].values()), {"done"})
+
+
+class ConditionMockTests(tw.Base):
+    def mock_run(self, data):
+        p = self.tmp / "wf.json"
+        p.write_text(json.dumps(data), encoding="utf-8")
+        return self.cli("workflow", "run", str(p), "--mock")
+
+    def test_false_condition_skips_and_dependent_and_unrelated_run(self):
+        code, text = self.mock_run(when_data({"risk": "high"}))
+        self.assertEqual(code, 0, text)
+        self.assertIn("round 1: dep done, solo done", text)
+        self.assertIn("round 2: chk skipped, after done", text)
+        self.assertIn("mock run: 4 done (1 skipped)", text)
+
+    def test_true_condition_runs(self):
+        code, text = self.mock_run(when_data({"risk": "high"}, dep_kw={"risk": "high"}))
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("skipped", text)
+        self.assertIn("round 2: chk done", text)
+        self.assertIn("mock run: 4 done\n", text)
+
+    def test_unknown_findings_hold_and_say_so(self):
+        code, text = self.mock_run(when_data({"findings": True}, dep_kw={"role": "auditor", "outputs": ["f.json"]}))
+        self.assertEqual(code, 0, text)
+        self.assertIn("chk: runs if dep reports findings", text)
+        self.assertIn("round 2: chk done", text)
+
+    def test_v1_output_has_no_new_lines(self):
+        code, text = self.mock_run(tw.wf_data(tw.wf_task("a"), tw.wf_task("b", ["a"])))
+        self.assertEqual(text.splitlines()[-1], "mock run: 2 done")
+        self.assertNotIn("skipped", text)
+
+
+class ConditionRunTests(tw.ProviderAdapterTests):
+    """Mocked Orca: an auditor's findings file decides whether the verifier launches."""
+
+    def wf_cond(self):
+        return self.write(v2(
+            tw.wf_task("aud", provider="codex", role="auditor", outputs=["f.json"]),
+            tw.wf_task("ver", ["aud"], provider="codex", role="verifier", when={"findings": True}),
+            tw.wf_task("after", ["ver"], provider="codex", role="reviewer"),
+            tw.wf_task("solo", provider="codex", role="reviewer")))
+
+    def verifier(self, count):
+        def fake(task, commit, sel, env, peers=None):
+            if task["id"] == "aud":
+                (Path(sel.split(":", 1)[1]) / "f.json").write_text(
+                    json.dumps({"findings": [{"id": f"F{i}"} for i in range(count)]}), encoding="utf-8")
+            return {"ok": True, "checks": []}
+        return fake
+
+    def run_cond(self, count, *extra):
+        self.in_tmp()
+        self.linked_checkouts()
+        path = self.wf_cond()
+        with mock.patch.object(wf, "_verify_done", self.verifier(count)):
+            code, out = self.run_apply(path, "done\n" * 4, None, "--concurrency", "1", *extra)
+        return path, code, out
+
+    def test_empty_findings_skip_the_verifier(self):
+        path, code, out = self.run_cond(0)
+        self.assertEqual(code, 0, out)
+        launched = " ".join(self.launches())
+        self.assertNotIn("task ver", launched)
+        self.assertIn("task aud", launched)
+        self.assertIn("task after", launched)
+        self.assertIn("ver: skipped (no auditor dependency reports findings)", out)
+        self.assertIn("run: 4 done", out)
+        _, status = self.cli("workflow", "status", path)
+        self.assertIn("ver: completed (skipped)", status)
+        self.assertEqual(len(self.launches()), 3)  # aud, after, solo: nothing for ver
+        R = wf.wfgraph.runstore
+        state = R.RunStore(self.tmp / "state" / "runs", R.run_id(Path(path)), wf.atomic_write).load()
+        self.assertEqual(state["tasks"]["ver"]["checkpoint"], {"commit": None})
+        self.assertNotIn("launch", state["tasks"]["ver"])
+        self.assertEqual(state["tasks"]["ver"]["attempts"], 0)
+
+    def test_a_finding_launches_the_verifier(self):
+        _, code, out = self.run_cond(1)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len([l for l in self.launches() if "task ver" in l]), 1)
+        self.assertNotIn("skipped", out)
+
+    def test_resume_keeps_the_skip(self):
+        path, code, out = self.run_cond(0)
+        before = len(self.launches())
+        with mock.patch.object(wf, "_verify_done", self.verifier(0)):
+            code, out = self.cli("workflow", "resume", path, "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.launches()), before, out)
+
+    def test_dry_run_says_it_depends_on_findings(self):
+        self.in_tmp()
+        self.linked_checkouts()
+        code, out = self.cli("workflow", "run", self.wf_cond())
+        self.assertIn("ver: runs if aud reports findings", out)
+        self.assertNotIn("skipped", out)
+
+    def test_static_false_condition_is_left_out_of_the_budget_order(self):
+        data = when_data({"risk": "high"})
+        data = dict(data, tasks=[dict(t, provider="codex") for t in data["tasks"]])
+        order = wf._launch_order(wf._load_workflow(mock.Mock(file=self.write_file(data), max_launches=None)),
+                                 2, {})
+        self.assertEqual(order, ["dep", "solo", "after"])
+
+    def write_file(self, data):
+        p = self.tmp / "o.json"
+        p.write_text(json.dumps(data), encoding="utf-8")
+        return str(p)
+
+
+for _name in [n for n in dir(tw.ProviderAdapterTests) if n.startswith("test_")]:
+    setattr(ConditionRunTests, _name, None)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import heapq
 
+from . import conditions
 from .graph import task_attempts
 
 DEAD = ("failed", "blocked")
@@ -20,6 +21,7 @@ class Scheduler:
         self.deps = {i: list(t.get("depends_on", [])) for i, t in self.tasks.items()}
         self.status = {i: t.get("status", "pending") for i, t in self.tasks.items()}
         self.attempts = {i: 0 for i in self.tasks}
+        self.skipped: dict[str, str] = {}  # tid -> why a `when` task was bypassed (never run)
         self.held: set = set()  # unknown launches: dead for the graph, still occupying a slot
         # Incremental readiness: every status change goes through _set, which keeps these in step.
         self._rank = {i: n for n, i in enumerate(sorted(self.tasks))}
@@ -103,6 +105,35 @@ class Scheduler:
         self._set(tid, "running")
         self.attempts[tid] += 1
 
+    def ready_ids(self) -> list[str]:
+        """Every pending task whose dependencies are all done, sorted, ignoring the cap."""
+        self.propagate_blocked()
+        return sorted(self._ready)
+
+    def bypass(self, tid: str, reason: str) -> None:
+        """Settle a ready task without running it (its `when` is false): done, no attempt, so
+        its dependents proceed. The reason is kept in `skipped`."""
+        self.propagate_blocked()
+        if tid not in self._ready:
+            raise ValueError(f"task {tid} is not ready")
+        self.skipped[tid] = reason
+        self._set(tid, "done")
+
+    def bypass_false(self, findings_of=lambda dep: None) -> dict[str, str]:
+        """Bypass every ready task whose `when` is false, to a fixed point (a skip can make a
+        conditional dependent ready). `findings_of` is conditions.holds' injected fact. Returns
+        {tid: reason} for what was bypassed now."""
+        out: dict[str, str] = {}
+        while True:
+            todo = [(i, conditions.holds(self.tasks[i], self.tasks, findings_of))
+                    for i in self.ready_ids() if self.tasks[i].get("when")]
+            todo = [(i, why) for i, (ok, why) in todo if not ok]
+            if not todo:
+                return out
+            for i, why in todo:
+                self.bypass(i, why)
+                out[i] = why
+
     def defer(self, tid: str) -> None:
         """Take back a start that never launched (the cap dropped meanwhile): pending again."""
         if self.status[tid] != "running":
@@ -143,6 +174,7 @@ class Scheduler:
         for tid in affected:
             self.status[tid] = "pending"
             self.attempts[tid] = 0
+            self.skipped.pop(tid, None)
         self._unmet = {i: sum(self.status[d] != "done" for d in ds) for i, ds in self.deps.items()}
         self._ready = {i for i, s in self.status.items() if s == "pending" and not self._unmet[i]}
         self._dead = [i for i, s in self.status.items() if s in DEAD]
@@ -157,17 +189,26 @@ def run_mock(data: dict, cap: int, fail: frozenset | set = frozenset()) -> dict:
     """Run the workflow with a mock provider: every launch succeeds unless its task ID is in
     `fail`. Each round starts the ready set and then completes it, so rounds show parallelism.
     Returns {"rounds": [{"start": [...], "results": {id: status}, "blocked": [...]}],
-    "status": {id: status}, "attempts": {id: n}}."""
+    "status": {id: status}, "attempts": {id: n}, "skipped": {id: reason}}. A ready task whose `when`
+    is false is bypassed (status done, never started) and listed under the round it preceded as
+    "skipped"; the mock cannot read findings, so an unknown finding counts as holding."""
     sched = Scheduler(data, cap)
-    rounds = []
+    rounds, skipped = [], {}
     while True:
+        bypassed = sched.bypass_false()  # a false `when` skips; an unknown finding holds
+        skipped.update(bypassed)
         batch = sched.ready()
         if not batch:
+            if bypassed:
+                rounds.append({"start": [], "results": {}, "blocked": [], "skipped": sorted(bypassed)})
             break
         for tid in batch:
             sched.start(tid)
         results = {tid: sched.finish(tid, tid not in fail) for tid in sorted(batch)}
         rounds.append({"start": batch, "results": results,
                        "blocked": sched.propagate_blocked()})
+        if bypassed:
+            rounds[-1]["skipped"] = sorted(bypassed)
     sched.propagate_blocked()
-    return {"rounds": rounds, "status": dict(sched.status), "attempts": dict(sched.attempts)}
+    return {"rounds": rounds, "status": dict(sched.status), "attempts": dict(sched.attempts),
+            "skipped": skipped}
