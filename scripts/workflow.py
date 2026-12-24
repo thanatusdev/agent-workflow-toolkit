@@ -38,6 +38,7 @@ sys.dont_write_bytecode = True  # importing the package must not write __pycache
 try:
     import wfbudget  # noqa: E402
     import wfcontext  # noqa: E402
+    import wfdiscover  # noqa: E402
     import wfowner  # noqa: E402
     import wfpcache  # noqa: E402
     import wfreport  # noqa: E402
@@ -3493,6 +3494,125 @@ def cmd_prune_artifacts(args, env: dict, home: Path) -> int:
     finally:
         if dfd is not None:
             os.close(dfd)
+
+
+def _discover_git(top, *argv: str, input: bytes | None = None, ok: tuple = (0,)) -> bytes:
+    """stdout of one local-only git call for `discover` (NUL-separated output where git has -z);
+    Refused naming the step on a timeout or an exit code outside `ok`: a manifest is never
+    printed from a failed step."""
+    step = argv[0]
+    kw = {"input": input} if input is not None else {"stdin": subprocess.DEVNULL}
+    try:
+        r = subprocess.run(["git", "-C", str(top), "--no-optional-locks", *argv],
+                           capture_output=True, timeout=GIT_STAMP_TIMEOUT, env=_local_git_env(),
+                           **kw)
+    except subprocess.TimeoutExpired:
+        raise Refused(f"git {step} timed out after {GIT_STAMP_TIMEOUT}s; no manifest was built") from None
+    except OSError as exc:
+        raise Refused(f"cannot run git {step}: {_visible(str(exc))}") from None
+    if r.returncode not in ok:
+        err = r.stderr.decode("utf-8", "replace").strip().splitlines()[:1]
+        raise Refused(f"git {step} failed (exit {r.returncode}"
+                      + (f": {_visible(err[0][:200])}" if err else "") + "); no manifest was built")
+    return r.stdout
+
+
+def _save_artifact(home: Path, env: dict, name: str, data: bytes) -> Path:
+    """Write `data` as the private artifact `name` (state dir, 0600); OSError when it cannot."""
+    adir = Path(os.path.abspath(_artifacts_dir(home, env)))
+    fd, tmp = _open_spool(adir, name)
+    try:
+        _write_all(fd, data)
+        os.fsync(fd)
+    except OSError:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+    os.close(fd)
+    path = adir / f"{name}.log"
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+    return path
+
+
+def cmd_discover(args, env: dict, home: Path) -> int:
+    """Read-mostly: a bounded manifest of the files to read first for a task, from paths, a diff
+    base and fixed-string queries. Git runs under the local-only environment and nothing else is
+    executed; the only write is the overflow artifact under the state directory."""
+    for flag in ("max_files", "max_lines", "max_bytes"):
+        if getattr(args, flag) < 1:
+            raise Refused(f"--{flag.replace('_', '-')} must be at least 1")
+    if not (args.path or args.base is not None or args.query):
+        raise Refused("no seeds; pass at least one of --path, --base or --query")
+    if args.base is not None and (not args.base or args.base.startswith("-")
+                                  or any(c.isspace() or not c.isprintable() for c in args.base)):
+        raise Refused("--base must be a ref name")
+    for q in args.query:
+        if not q or not q.isprintable():
+            raise Refused("--query must be non-empty text on one line")
+    repo = Path(args.repo).expanduser().resolve()
+    top = git_toplevel(repo)
+    if not top:
+        raise Refused(f"{_visible(str(repo))} is not inside a git work tree")
+    top = os.path.realpath(top)
+
+    def diff_git(*argv):
+        r = _own_git(top, *argv)  # compares with the working tree: a local filter is refused
+        if r is None or r.returncode != 0:
+            raise Refused(f"git {argv[0]} failed; no manifest was built")
+        return r.stdout
+    try:
+        m = wfdiscover.build(top, str(repo), lambda *a, **k: _discover_git(top, *a, **k), diff_git,
+                             args.path, args.base, args.query, env.get("PATH"))
+    except wfdiscover.DiscoverError as exc:
+        raise Refused(str(exc)) from None
+    name = wfspill.artifact_name(dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
+                                 "discover", os.urandom(3).hex())
+    total = len(m["files"])
+    if args.json:
+        pub = {k: v for k, v in m.items() if k != "unprintable"}
+
+        def dump(files, docs):
+            files = [{k: v for k, v in f.items() if k != "seed"} for f in files]
+            return json.dumps({**pub, "files": files, "docs": docs,
+                               "truncated": total - len(files)}, separators=(",", ":"))
+        pub["artifact"] = str(Path(os.path.abspath(_artifacts_dir(home, env))) / f"{name}.log")
+        files, docs = m["files"][:args.max_files], m["docs"]
+        out = dump(files, docs)
+        while len(out.encode("utf-8")) > args.max_bytes and (files or docs):
+            files, docs = (files[:len(files) // 2], docs) if files else ([], docs[:-1])
+            out = dump(files, docs)
+        if len(files) < total:
+            full = dump(m["files"], m["docs"]).encode("utf-8") + b"\n"
+            try:
+                _save_artifact(home, env, name, full)
+            except OSError as exc:
+                pub["artifact"] = None
+                pub["notes"] = pub["notes"] + [
+                    f"WARNING: full manifest was NOT saved ({_printable(str(exc))})"]
+        else:
+            pub["artifact"] = None
+        out = dump(files, docs)
+        print(out)
+        return OK
+    text, spilled, shown = wfdiscover.render(m, args.max_files, args.max_lines, args.max_bytes)
+    sys.stdout.write(text)
+    if spilled:
+        full = wfdiscover.render(m, None, None, None)[0].encode("utf-8")
+        try:
+            path = _save_artifact(home, env, name, full)
+            print(f"[aw discover] {shown} of {total} files shown; full manifest: "
+                  f"{_printable(str(path))} (aw inspect {name})")
+        except OSError as exc:
+            print(f"[aw discover] WARNING: full manifest was NOT saved ({_printable(str(exc))}); "
+                  f"{shown} of {total} files shown")
+    sys.stdout.flush()
+    return OK
 
 
 def cmd_report(args, env: dict, home: Path) -> int:
@@ -8046,6 +8166,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--grep", metavar="PATTERN", help="regular expression to match")
     p.add_argument("--max-matches", type=int, default=wfspill.INSPECT_DEFAULT_MATCHES)
     p.add_argument("--ignore-case", action="store_true")
+    p = common(sub.add_parser("discover", help="list the files to read first for a task, from "
+                                               "paths, a diff base and queries; bounded, "
+                                               "read-only apart from an overflow artifact"),
+               targets=False)
+    p.add_argument("repo", nargs="?", default=".", help="a directory inside the git work tree "
+                   "(default: .)")
+    p.add_argument("--path", action="append", default=[], metavar="P",
+                   help="a file or directory, relative to REPO (repeatable)")
+    p.add_argument("--base", metavar="REF", help="files changed since the merge base with REF, "
+                   "plus untracked files")
+    p.add_argument("--query", action="append", default=[], metavar="TEXT",
+                   help="a fixed string to search for (repeatable, OR; write --query=-x when it "
+                        "starts with a dash)")
+    p.add_argument("--max-files", type=int, default=40, help="rows to print (default: %(default)s)")
+    p.add_argument("--max-lines", type=int, default=wfspill.DEFAULT_MAX_LINES,
+                   help="print up to this many lines (default: %(default)s)")
+    p.add_argument("--max-bytes", type=int, default=wfspill.DEFAULT_MAX_BYTES,
+                   help="print up to this many bytes (default: %(default)s)")
+    p.add_argument("--json", action="store_true", help="print one JSON object")
     p = common(sub.add_parser("prune-artifacts", allow_abbrev=False,
                               help="remove exec artifacts older than DAYS (only with --apply; "
                                    "no backup)"), targets=False)
@@ -8209,6 +8348,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
             return cmd_claude_settings(args, env, home, args.cmd.split("-")[0])
         handler = {"check-global": cmd_check_global, "backups": cmd_backups,
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
+                   "discover": cmd_discover,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
                    "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "prune-artifacts": cmd_prune_artifacts, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
                    "review": cmd_review, "review-gate": cmd_review_gate,
