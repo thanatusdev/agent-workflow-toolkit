@@ -122,7 +122,19 @@ class AdvisorRecordTests(AdvisorBase):
             self.adv("--apply", findings=[{**GOOD, "description": f"distinct problem number {i} here"}])
         self.commit("later")
         code, out = self.adv(findings=[])
-        self.assertIn("blocked", out)
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("human decision", out)
+
+    def test_a_fourth_clean_recording_is_refused_and_stores_nothing(self):
+        for i in range(3):
+            self.commit(f"c{i}")
+            self.assertEqual(self.adv("--apply", findings=[])[0], wf.OK)
+        before = self.astate().read_text()
+        self.commit("fourth")
+        code, out = self.adv("--apply", findings=[])
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("3 rounds", out)
+        self.assertEqual(self.astate().read_text(), before)
 
     def test_review_record_without_advisor_is_unchanged(self):
         code, out = self.record("--apply", findings=[{"file": "x", "severity": "P1",
@@ -155,7 +167,8 @@ class AdvisorCmdTests(AdvisorBase):
         prompt = self.prompt()
         self.assertIn("TRIGGER failing-check", out)
         self.assertIn("Risk signal failing-check", prompt)
-        self.assertIn("check-bad", prompt)
+        self.assertIn("check 1 (id ", prompt)
+        self.assertNotIn("check-bad", prompt)
         self.assertIn(f"aw review-record 42 --advisor --base {self.base} --sha "
                       f"{wf.git(self.root, 'rev-parse', 'HEAD')} --findings FILE --apply", prompt)
         self.assertNotIn("## Handoff", prompt)
@@ -185,6 +198,42 @@ class AdvisorCmdTests(AdvisorBase):
         self.assertEqual(code, wf.CHANGES, out)
         self.assertIn("escalate to a human", out)
         self.assertFalse(self.launches())
+
+    def test_unmatched_quote_and_env_prefix_never_echo_check_text(self):
+        for cmd in ("check-bad 'SECRET_ARG", "DEMO_VAR=FAKE_VALUE check-bad", '""'):
+            for argv in (("advisor", "42", "claude"), ("watchdog", "42")):
+                code, out = self.cli(*argv, "--base", self.base, "--boundary", "manual",
+                                     "--check", cmd)
+                self.assertNotIn("SECRET_ARG", out)
+                self.assertNotIn("FAKE_VALUE", out)
+                self.assertNotIn("DEMO_VAR", out)
+                self.assertNotIn("check-bad", out)
+                if self.launches():
+                    for needle in ("SECRET_ARG", "FAKE_VALUE", "DEMO_VAR", "check-bad"):
+                        self.assertNotIn(needle, self.prompt())
+        code, out = self.run_adv("--check", "check-bad 'SECRET_ARG")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("check 1", out)
+
+    def test_prompt_carries_one_schema_for_both_specialists(self):
+        for sensitive in (False, True):
+            if self.log.exists():
+                self.log.unlink()
+            if sensitive:
+                (self.root / "src" / "auth").mkdir()
+                (self.root / "src" / "auth" / "x.py").write_text("y = 1\n")
+            code, out = self.run_adv("--owns", "src/", "--opt-in")
+            self.assertEqual(code, wf.OK, out)
+            prompt = self.prompt()
+            self.assertEqual("security" in prompt.lower(), sensitive)
+            for stale in ('"verdict"', "verdict", "scenario:", "threat:", "Done when",
+                          "fenced json block"):
+                self.assertNotIn(stale, prompt)
+            self.assertEqual(prompt.count("`failure_scenario`"), 1)
+            self.assertIn('{"findings": [...]}', prompt)
+        # the shape the prompt asks for is accepted by review-record
+        code, out = self.adv(findings=[])
+        self.assertEqual(code, wf.OK, out)
 
     def test_open_blocker_is_fix_and_does_not_launch(self):
         self.adv("--apply", findings=[GOOD])

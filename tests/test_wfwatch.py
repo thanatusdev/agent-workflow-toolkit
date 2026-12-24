@@ -160,7 +160,8 @@ class CheckTriggerTests(unittest.TestCase):
     def test_first_failure_is_not_regression(self):
         ts = wfwatch.check_triggers([("pytest", False, "boom")], hist())
         self.assertEqual(self.kinds(ts), ["failing-check"])
-        self.assertTrue(ts[0]["evidence"][0].startswith("command: pytest (arguments not shown"))
+        self.assertTrue(ts[0]["evidence"][0].startswith("command: check 1 (id "))
+        self.assertNotIn("pytest", json.dumps(ts))
         self.assertFalse(any("regression" in e for e in ts[0]["evidence"]))
         self.assertNotIn("boom", json.dumps(ts))
 
@@ -196,7 +197,8 @@ class CheckTriggerTests(unittest.TestCase):
                                                           [(cmd, False, out)]))
         for leak in ("DEMO_ARG", "s3cret", "DEMO_OUT", "ran-bad"):
             self.assertNotIn(leak, text)
-        self.assertIn("check-bad", text)
+        self.assertNotIn("check-bad", text)  # not even the program name
+        self.assertIn("check 1", text)
 
 
 class HistoryTests(unittest.TestCase):
@@ -337,13 +339,14 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(set(rep), {"version", "task", "head", "base", "boundary", "triggers",
                                     "skipped", "checks"})
         self.assertEqual(rep["version"], 1)
-        self.assertEqual(rep["checks"], [{"command": wfwatch.cmd_label("pytest -q"), "ok": False}])
+        self.assertEqual(rep["checks"], [{"command": wfwatch.cmd_label(1, "pytest -q"), "ok": False}])
         json.dumps(rep)
         text = wfwatch.render(rep)
         self.assertIn("TRIGGER sensitive-path", text)
         self.assertIn("  src/auth/x.py: word 'auth'", text)
         self.assertIn("skipped: out-of-scope: no --owns given", text)
-        self.assertIn("check FAILED: pytest (arguments not shown", text)
+        self.assertIn("check FAILED: check 1 (id ", text)
+        self.assertNotIn("pytest", text)
         self.assertNotIn("-q", text)
 
     def test_no_triggers(self):

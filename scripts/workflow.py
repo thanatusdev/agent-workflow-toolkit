@@ -1697,11 +1697,11 @@ def _load_role(name: str) -> tuple[dict, str]:
         raise Refused(str(exc)) from None
 
 
-def _specialist(name: str) -> tuple[dict, str]:
+def _specialist(name: str, schema: bool = True) -> tuple[dict, str]:
     """(contract, the brief to append to a launch prompt) for one invoked specialist role.
     Loaded before the budget gate, so a broken role file launches and charges nothing."""
     contract, body = _load_role(name)
-    return contract, wfspecialist.brief(contract, body)
+    return contract, wfspecialist.brief(contract, body, schema)
 
 
 def _specialist_note(contract: dict, agent: str) -> str:
@@ -4581,7 +4581,8 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
               cfg_role: str | None = None, spec_role: str | None = None,
               base_prompt: str | None = None) -> int:
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
-    spec = _specialist(spec_role or role) if role == "reviewer" else None  # before any budget or orca call
+    spec = (_specialist(spec_role or role, schema=base_prompt is None)  # advisor: one schema
+            if role == "reviewer" else None)  # before any budget or orca call
     if role == "takeover":
         _check_selector(selector)
     # the budget and ledger are the target repo's; with a context already printed, that context's
@@ -6554,13 +6555,13 @@ def _review_store(args, home: Path, env: dict, advisor: bool | None = None):
 def _run_checks(commands: list[str], top: Path, env: dict, head: str) -> list[tuple]:
     """Run each deterministic check (no shell) in the repo; (command, ok, output tail)."""
     out = []
-    for cmd in commands:
+    for n, cmd in enumerate(commands, 1):
         try:
             argv = shlex.split(cmd)
-        except ValueError as exc:
-            raise Refused(f"check {cmd!r}: {exc}")
+        except ValueError:  # never echo the text or the parser's message: it can hold a secret
+            raise Refused(f"check {n} cannot be parsed (an unmatched quote?); text not shown")
         if not argv:
-            raise Refused("an empty --check")
+            raise Refused(f"check {n} is empty")
         try:
             r = subprocess.run(argv, cwd=str(top), env=env, capture_output=True, text=True,
                                timeout=CHECK_TIMEOUT_SECONDS)
@@ -6758,6 +6759,9 @@ def cmd_review_record(args, env: dict, home: Path) -> int:
                 raise Refused(f"a round for commit {sha[:9]} is already recorded; "
                               "recording it again would spend another round")
             if getattr(args, "advisor", False):
+                if rev.round >= rev.policy["max_rounds"]:  # the fixed limit holds for recording too
+                    raise Refused(f"the advisor has used its {rev.policy['max_rounds']} rounds; "
+                                  "nothing recorded: human decision")
                 data = dict(data, findings=_screen_advisor(
                     args, home, env, top, state, data.get("findings", []),
                     bool(resolves or rejects or settles)))

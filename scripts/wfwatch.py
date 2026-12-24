@@ -245,15 +245,10 @@ def failure_fp(tail: str) -> str:
     return hashlib.sha256(s.encode("utf-8", "replace")).hexdigest()
 
 
-def cmd_label(cmd: str) -> str:
-    """What may be shown of a check command: the program's base name and a short id of the whole
-    command. Arguments and output can hold secrets, so they are never echoed."""
-    try:
-        argv = shlex.split(cmd)
-    except ValueError:
-        argv = []
-    prog = os.path.basename(argv[0]) if argv else "check"
-    return f"{prog} (arguments not shown, id {cmd_key(cmd)[:8]})"
+def cmd_label(n: int, cmd: str = "") -> str:
+    """How a check is named in any output: its position only. Nothing taken from the command
+    (program name, arguments, parser errors) or its output is echoed: all of it can hold secrets."""
+    return f"check {n} (id {cmd_key(cmd)[:8]})" if cmd else f"check {n}"
 
 
 def make_run(results, head: str, boundary: str, at: str) -> dict:
@@ -277,12 +272,12 @@ def _stamp(run: dict) -> str:
 def check_triggers(results, history: dict) -> list:
     """failing-check (with regression note) and repeated-failure for this run's results."""
     out = []
-    for cmd, ok, tail in results:
+    for idx, (cmd, ok, tail) in enumerate(results, 1):
         if ok:
             continue
         key, fp = cmd_key(cmd), failure_fp(tail)
         past = list(_seen(history, key))
-        label = cmd_label(cmd)
+        label = cmd_label(idx, cmd)
         ev = [f"command: {label}"]
         if past and past[-1][1]["ok"]:
             ev.append(f"regression: passed at {_stamp(past[-1][0])}")
@@ -421,7 +416,8 @@ def report(task: str, head: str, base: str, boundary: str, triggers: list, skipp
     failing-check evidence)."""
     return {"version": VERSION, "task": task, "head": head, "base": base, "boundary": boundary,
             "triggers": triggers, "skipped": [_clean(s) for s in skipped],
-            "checks": [{"command": _clean(cmd_label(c)), "ok": bool(ok)} for c, ok, _ in checks]}
+            "checks": [{"command": cmd_label(i, c), "ok": bool(ok)}
+                       for i, (c, ok, _) in enumerate(checks, 1)]}
 
 
 def render(rep: dict) -> str:
