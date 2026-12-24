@@ -4578,7 +4578,8 @@ def _selector_repo(selector: str | None, env: dict | None = None,
 
 def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str = "",
               ctx: dict | None = None, role_line: str | None = None,
-              cfg_role: str | None = None, spec_role: str | None = None) -> int:
+              cfg_role: str | None = None, spec_role: str | None = None,
+              base_prompt: str | None = None) -> int:
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
     spec = _specialist(spec_role or role) if role == "reviewer" else None  # before any budget or orca call
     if role == "takeover":
@@ -4599,7 +4600,8 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
         tl = ck.top if ck else (git_toplevel(target) if target else None)
         role_line = _role_defaults(args, cfg_role, Path(tl) if tl else _cwd_top(), home, env)
         _need_agent(args, "switch")
-    prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
+    prompt = (base_prompt if base_prompt is not None
+              else fill_prompt(launch_prompts(root)[role], args.task_id)) + note
     if spec:
         prompt += "\n\n" + spec[1]
     supervised = role == "reviewer" and any(env.get(v) for v in ORCA_SESSION_ENVS)
@@ -6597,6 +6599,15 @@ def _review_state(args, home: Path, env: dict, top: Path):
             return wfreview.Review(args.complexity, cfg["overrides"], **kw)
 
         state, notes = store.load(new, sha, scope)
+        if advisor:  # the limits are code, not data: a stored state cannot raise them
+            fixed = wfreview.Review(ADVISOR_COMPLEXITY, stagnation=ADVISOR_STAGNATION)
+            r = state.review
+            if (r.complexity, r.policy, r.stagnation) != (
+                    fixed.complexity, fixed.policy, fixed.stagnation):
+                raise Refused(f"the advisor state {store.path} has limits other than the fixed "
+                              f"ones (complexity {ADVISOR_COMPLEXITY}, {fixed.policy['max_rounds']} "
+                              f"rounds, stagnation {ADVISOR_STAGNATION}); it was edited or damaged: "
+                              "fix or move it aside")
         if cfg["sources"]:
             notes.append("review limits from " + ", ".join(cfg["sources"]))
     except wfreview.ReviewError as exc:
@@ -6698,7 +6709,7 @@ def _screen_advisor(args, home: Path, env: dict, top: Path, state, findings: lis
         names = run("diff", "--name-status", "-z", "--no-renames", "--no-ext-diff",
                     "--no-textconv", mb, "--", ".")
         untracked = run("ls-files", "--others", "--exclude-standard", "-z")
-        tracked = run("ls-files", "-z", cap=wfdiscover.LISTING_BYTES)
+        tracked = run("ls-tree", "-r", "-z", "--name-only", "HEAD", cap=wfdiscover.LISTING_BYTES)
         if getattr(tracked, "truncated", False):
             raise Refused("the tracked-file listing passed "
                           f"{wfdiscover.LISTING_BYTES >> 20} MiB; the findings could not be "
@@ -6945,8 +6956,11 @@ def _watchdog_run(args, home: Path, env: dict, record: bool) -> dict:
                 mb, "--", ".")
     untracked = run("ls-files", "--others", "--exclude-standard", "-z")
     files = wfwatch.changed(bytes(names), bytes(untracked))
-    diff = run("diff", "--unified=0", "--no-renames", "--no-ext-diff", "--no-textconv", mb, "--",
-               ".", cap=wfwatch.DIFF_CAP)
+    # explicit prefixes and no color: diff.noprefix, diff.srcPrefix and color.diff must not
+    # change the header the scanner reads
+    diff = run("diff", "--unified=0", "--no-renames", "--no-ext-diff", "--no-textconv",
+               "--src-prefix=a/", "--dst-prefix=b/", "--no-color", mb, "--", ".",
+               cap=wfwatch.DIFF_CAP)
     hpath = state_dir(home, env) / "watchdog" / f"{key}.json"
     history = wfwatch.load_history(hpath, key)
     results = _run_checks(args.check, top, env, head) if args.check else []
@@ -6981,9 +6995,14 @@ def cmd_watchdog(args, env: dict, home: Path) -> int:
     return CHANGES if rep["triggers"] else OK
 
 
+ADVISOR_PROMPT = (
+    "Advise on task {id}. Read the task record ({task}) and the diff named below, and apply "
+    "docs/agent/REVIEW_CHECKLIST.md. You are an advisor, not the implementer: edit nothing, run "
+    "only read-only commands, and post nothing anywhere (no issue comment, no pull request "
+    "comment, no push). Your answer is the only output.")
 ADVISOR_NOTE = (
-    "\nYou are an advisor, not the implementer. Edit nothing: read only. Report only real "
-    "problems you can show. Each finding needs `file`, `line` (an integer >= 1), `severity` "
+    "\nReport only real problems you can show. End your answer with one JSON object "
+    '{"findings": [...]}. Each finding needs `file`, `line` (an integer >= 1), `severity` '
     "(P0, P1 or P2 for a problem, P3 for a note), `description`, `evidence` and "
     "`failure_scenario` (concrete input or state, then the wrong result). A finding without "
     "them is rejected. Prefer no finding to a vague one.")
@@ -7005,10 +7024,12 @@ def cmd_advisor(args, env: dict, home: Path) -> int:
                 existing = _review_store(args, home, env, advisor=True).peek()
             except wfreview.ReviewError as exc:
                 raise Refused(str(exc))
-            open_ids = [f["id"] for f in existing.review.blockers()] if existing else []
-            if open_ids:
-                return _advisor_stop(f"open advisor findings {', '.join(open_ids)}: resolve or "
-                                     "reject them first")
+            if existing:  # open blockers and rejected-but-unsettled (disputed) ones both stop
+                rev = existing.review
+                ids = sorted({f["id"] for f in rev.blockers() + rev.disputed()})
+                if ids:
+                    return _advisor_stop(f"open or disputed advisor findings {', '.join(ids)}: "
+                                         "resolve them or settle the dispute first")
         print("no risk signals; no advisor launched")
         return OK
     top = Path(git_toplevel(Path.cwd()) or "")
@@ -7042,13 +7063,20 @@ def cmd_advisor(args, env: dict, home: Path) -> int:
         ev += [f"  {e}" for e in t["evidence"]]
     if not triggers:
         ev.append("Opted in: no risk signal fired.")
+    tid, n = shlex.quote(args.task_id), issue_number(args.task_id)
+    record = (f"aw review-record {tid} --advisor --base {state.base} --sha {head} "
+              "--findings FILE --apply")
     note = (ADVISOR_NOTE + "\n" + "\n".join(ev) + "\n"
             + wfreview.launch_note(state, head, [c["command"] for c in rep["checks"] if c["ok"]])
-            + f"\nWhen done, write the findings to a JSON file and run: aw review-record "
-            f"{args.task_id} --advisor --findings FILE --apply")
+            + f"\nThe caller saves your JSON to FILE and records it with: {record}")
+    base_prompt = ADVISOR_PROMPT.format(
+        id=f"#{n}" if n else args.task_id,
+        task=f"GitHub issue #{n}, read with `gh issue view {n} --comments`" if n
+        else f"docs/agent/tasks/{args.task_id}/TASK.md")
     _head_unchanged(top, head)
     return _relaunch(args, env, "reviewer", note, home, ctx=ctx, role_line=args.role_line,
-                     spec_role="security-reviewer" if sensitive else None)
+                     spec_role="security-reviewer" if sensitive else None,
+                     base_prompt=base_prompt)
 
 
 # --------------------------------------------------------------------------- extra skills

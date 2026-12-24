@@ -156,8 +156,13 @@ class AdvisorCmdTests(AdvisorBase):
         self.assertIn("TRIGGER failing-check", out)
         self.assertIn("Risk signal failing-check", prompt)
         self.assertIn("check-bad", prompt)
-        self.assertIn("review-record 42 --advisor --findings FILE --apply", prompt)
-        self.assertIn("Edit nothing", prompt)
+        self.assertIn(f"aw review-record 42 --advisor --base {self.base} --sha "
+                      f"{wf.git(self.root, 'rev-parse', 'HEAD')} --findings FILE --apply", prompt)
+        self.assertNotIn("## Handoff", prompt)
+        self.assertNotIn("Report in a", prompt)
+        self.assertIn("post nothing", prompt)
+        self.assertNotIn("#42 --advisor", prompt)
+        self.assertIn("edit nothing", prompt)
         self.assertNotIn("security reviewer", prompt.lower())
         self.assertFalse(self.astate().exists())  # launching writes no advisor state
 
@@ -213,8 +218,44 @@ class AdvisorCmdTests(AdvisorBase):
         self.adv("--apply", findings=[GOOD])
         code, out = self.run_adv("--owns", "src/", boundary="pre-merge")
         self.assertEqual(code, wf.CHANGES, out)
-        self.assertIn("open advisor findings F-001", out)
+        self.assertIn("open or disputed advisor findings F-001", out)
         self.assertFalse(self.launches())
+
+    def test_no_argument_or_output_reaches_stdout_or_the_prompt(self):
+        exe = self.bin / "check-leaky"
+        exe.write_text("#!/bin/sh\necho ran-bad-output\nexit 1\n")
+        exe.chmod(0o755)
+        code, out = self.run_adv("--check", "check-leaky DEMO_ARG")
+        self.assertEqual(code, wf.OK, out)
+        for text in (out, self.prompt()):
+            self.assertNotIn("DEMO_ARG", text)
+            self.assertNotIn("ran-bad-output", text)
+
+    def test_pre_merge_stops_on_a_rejected_unsettled_blocker(self):
+        self.adv("--apply", findings=[GOOD])
+        self.adv("--apply", "--reject", "F-001=not a bug")
+        code, out = self.run_adv("--owns", "src/", boundary="pre-merge")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("F-001", out)
+        self.assertFalse(self.launches())
+
+    def test_edited_limits_are_refused(self):
+        self.adv("--apply", findings=[GOOD])
+        doc = json.loads(self.astate().read_text())
+        doc["review"]["policy"].update(followups=3, max_rounds=4)
+        self.astate().write_text(json.dumps(doc))
+        self.commit("more")
+        code, out = self.adv(findings=[])
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("limits other than the fixed", out)
+        code, out = self.run_adv("--check", "check-bad")
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertFalse(self.launches())
+
+    def test_file_added_since_base_and_staged_for_deletion_is_known(self):
+        tw.git(self.root, "rm", "-q", "src/a.py")  # tracked at HEAD, gone from the index
+        code, out = self.adv(findings=[GOOD])
+        self.assertNotIn("is not tracked", out)
 
     def test_dry_run_prints_the_command_and_records_nothing(self):
         code, out = self.run_adv("--check", "check-bad", "--dry-run")
@@ -229,6 +270,23 @@ class AdvisorCmdTests(AdvisorBase):
             body = src[start:src.index("\ndef ", start + 1)]
             self.assertNotIn("cmd_advisor", body)
             self.assertNotIn("wfwatch", body)
+
+
+class InterfaceHeaderConfigTests(AdvisorBase):
+    def test_removed_def_is_seen_with_noprefix_and_odd_names(self):
+        tw.git(self.root, "config", "diff.noprefix", "true")
+        for name in ("two words.py", "caf\u00e9.py"):
+            (self.root / name).write_text("def run(x):\n    return x\n")
+            tw.git(self.root, "add", name)
+        self.commit("add odd names")
+        base = wf.git(self.root, "rev-parse", "HEAD")
+        for name in ("two words.py", "caf\u00e9.py"):
+            (self.root / name).write_text("y = 1\n")
+        code, out = self.cli("watchdog", "42", "--base", base)
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertIn("interface-change", out)
+        self.assertIn("two words.py", out)
+        self.assertIn("caf\u00e9.py", out)
 
 
 class WatchBaseFallbackTests(AdvisorBase):

@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import tempfile
 from pathlib import Path
@@ -167,6 +168,25 @@ def _is_schema(path: str) -> bool:
     return any(fnmatch.fnmatchcase(base, g) for g in SCHEMA_GLOBS)
 
 
+_ESC = re.compile(r'\\([0-7]{3}|.)', re.S)
+_ESC_MAP = {"n": b"\n", "t": b"\t", '"': b'"', "\\": b"\\", "a": b"\a", "b": b"\b",
+            "f": b"\f", "r": b"\r", "v": b"\v"}
+
+
+def _diff_name(raw: str) -> str:
+    """The path in a `--- a/<path>` header: git appends a tab after a name with a space and
+    C-quotes one with special or non-ASCII characters."""
+    name = raw.rstrip("\t")
+    if len(name) >= 2 and name[0] == '"' and name[-1] == '"':
+        def one(m):
+            t = m.group(1)
+            return (bytes([int(t, 8) & 255]) if len(t) == 3 and t.isdigit()
+                    else _ESC_MAP.get(t, t.encode()))
+        name = _ESC.sub(lambda m: one(m).decode("latin-1"), name[1:-1]).encode(
+            "latin-1", "replace").decode("utf-8", "replace")
+    return name
+
+
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? ")
 
 
@@ -184,7 +204,7 @@ def interface(diff_text: str, truncated: bool, changed_files: dict) -> dict | No
         if line.startswith("diff --git "):
             lang, cur = None, None
         elif line.startswith("--- "):
-            name = line[4:]
+            name = _diff_name(line[4:])  # the caller passes --src-prefix=a/
             cur = name[2:] if name.startswith("a/") else None
             lang = _EXT.get(os.path.splitext(cur)[1]) if cur else None
         elif line.startswith("+++ "):
@@ -225,6 +245,17 @@ def failure_fp(tail: str) -> str:
     return hashlib.sha256(s.encode("utf-8", "replace")).hexdigest()
 
 
+def cmd_label(cmd: str) -> str:
+    """What may be shown of a check command: the program's base name and a short id of the whole
+    command. Arguments and output can hold secrets, so they are never echoed."""
+    try:
+        argv = shlex.split(cmd)
+    except ValueError:
+        argv = []
+    prog = os.path.basename(argv[0]) if argv else "check"
+    return f"{prog} (arguments not shown, id {cmd_key(cmd)[:8]})"
+
+
 def make_run(results, head: str, boundary: str, at: str) -> dict:
     """One history run from check results [(command, ok, tail)]. Hashes only."""
     return {"head": head, "boundary": boundary, "at": at,
@@ -251,15 +282,16 @@ def check_triggers(results, history: dict) -> list:
             continue
         key, fp = cmd_key(cmd), failure_fp(tail)
         past = list(_seen(history, key))
-        ev = [f"command: {cmd}"]
+        label = cmd_label(cmd)
+        ev = [f"command: {label}"]
         if past and past[-1][1]["ok"]:
             ev.append(f"regression: passed at {_stamp(past[-1][0])}")
-        ev.append(f"output tail: {tail.strip()[-LINE_CAP * 2:]}" if tail.strip() else "no output")
+        ev.append("output not shown (it may hold secrets); rerun the check to read it")
         out.append(_trigger("failing-check", ev))
         same = [r for r, c in past if not c["ok"] and c["fp"] == fp]
         if len(same) + 1 >= REPEAT_THRESHOLD:
             out.append(_trigger("repeated-failure", [
-                f"command: {cmd}", f"same failure {len(same) + 1} times (this run included)",
+                f"command: {label}", f"same failure {len(same) + 1} times (this run included)",
                 f"first: {_stamp(same[0])}", f"last earlier: {_stamp(same[-1])}"]))
     return out
 
@@ -272,18 +304,43 @@ def _refuse(why: str, path) -> None:
     raise WatchError(f"{why}; fix or move {path} aside")
 
 
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_HEAD = re.compile(r"[0-9a-f]{7,64}")
+_AT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+BOUNDARIES = ("post-check", "pre-handoff", "pre-merge", "manual")
+
+
+def _valid_check(c) -> bool:
+    if not isinstance(c, dict) or set(c) != {"cmd", "ok", "fp"} or type(c["ok"]) is not bool:
+        return False
+    if not isinstance(c["cmd"], str) or not _HEX64.fullmatch(c["cmd"]):
+        return False
+    if c["ok"]:
+        return c["fp"] is None
+    return isinstance(c["fp"], str) and bool(_HEX64.fullmatch(c["fp"]))
+
+
 def _valid_run(r) -> bool:
-    return (isinstance(r, dict) and all(isinstance(r.get(k), str) for k in ("head", "boundary", "at"))
-            and isinstance(r.get("checks"), list)
-            and all(isinstance(c, dict) and isinstance(c.get("cmd"), str)
-                    and isinstance(c.get("ok"), bool)
-                    and (c.get("fp") is None or isinstance(c["fp"], str)) for c in r["checks"]))
+    """Exactly the fields `make_run` writes, every value in its expected shape: anything else is
+    damage, and a stored non-hash value would otherwise be kept and printed."""
+    return (isinstance(r, dict) and set(r) == {"head", "boundary", "at", "checks"}
+            and isinstance(r["head"], str) and bool(_HEAD.fullmatch(r["head"]))
+            and r["boundary"] in BOUNDARIES
+            and isinstance(r["at"], str) and bool(_AT.fullmatch(r["at"]))
+            and isinstance(r["checks"], list) and all(_valid_check(c) for c in r["checks"]))
 
 
 def load_history(path, key: str) -> dict:
     """The task's failure history; a fresh one when the file is absent. A symlinked, damaged,
     oversized, foreign or newer-version file is refused, never reset."""
     path = Path(path)
+    try:
+        if not stat.S_ISDIR(os.lstat(path.parent).st_mode):
+            _refuse("the history directory is a symlink or not a directory", path)
+    except FileNotFoundError:
+        return _fresh(key)
+    except OSError as exc:
+        _refuse(f"cannot open the failure history ({exc.strerror})", path)
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
@@ -303,6 +360,8 @@ def load_history(path, key: str) -> dict:
         doc = json.loads(data)
     except (ValueError, RecursionError):
         _refuse("the failure history is not valid JSON", path)
+    if isinstance(doc, dict) and doc.get("version") == VERSION and set(doc) != {"version", "task", "runs"}:
+        _refuse("the failure history has unknown fields", path)
     if not isinstance(doc, dict) or doc.get("version") != VERSION:
         _refuse("the failure history has an unknown or newer version", path)
     if doc.get("task") != key or not isinstance(doc.get("runs"), list) \
@@ -362,7 +421,7 @@ def report(task: str, head: str, base: str, boundary: str, triggers: list, skipp
     failing-check evidence)."""
     return {"version": VERSION, "task": task, "head": head, "base": base, "boundary": boundary,
             "triggers": triggers, "skipped": [_clean(s) for s in skipped],
-            "checks": [{"command": _clean(c), "ok": bool(ok)} for c, ok, _ in checks]}
+            "checks": [{"command": _clean(cmd_label(c)), "ok": bool(ok)} for c, ok, _ in checks]}
 
 
 def render(rep: dict) -> str:
@@ -421,7 +480,7 @@ def _reject_reason(f, known) -> str | None:
         return "line must be a positive integer"
     path = re.sub(r"^(?:\./)+", "", f["file"].strip().replace("\\", "/"))
     if path not in known:
-        return f"file {path} is not tracked at HEAD or changed"
+        return f"file {_clean(path)} is not tracked at HEAD or changed"
     return None
 
 
@@ -452,7 +511,8 @@ def screen(findings, known, other_fps=(), cap: int = MAX_NOTES_PER_BOUNDARY):
             rejected.append((raw, why))
             continue
         f = _shape(raw)
-        if _noise(f["severity"], f["description"]):
+        if (not wfreview.is_blocking(f["severity"], f.get("violates_gate", False))
+                and _noise(f["severity"], f["description"])):
             dropped.append((raw, "noise"))
             continue
         kept.append((raw, f))

@@ -160,9 +160,9 @@ class CheckTriggerTests(unittest.TestCase):
     def test_first_failure_is_not_regression(self):
         ts = wfwatch.check_triggers([("pytest", False, "boom")], hist())
         self.assertEqual(self.kinds(ts), ["failing-check"])
-        self.assertEqual(ts[0]["evidence"][0], "command: pytest")
+        self.assertTrue(ts[0]["evidence"][0].startswith("command: pytest (arguments not shown"))
         self.assertFalse(any("regression" in e for e in ts[0]["evidence"]))
-        self.assertIn("output tail: boom", ts[0]["evidence"])
+        self.assertNotIn("boom", json.dumps(ts))
 
     def test_regression_names_last_pass(self):
         h = hist(run([("pytest", True, "")], head=H2, at="2026-02-02T00:00:00Z"))
@@ -187,10 +187,16 @@ class CheckTriggerTests(unittest.TestCase):
         ts = wfwatch.check_triggers([("pytest", False, "FAIL in 9.80s")], h)
         self.assertIn("repeated-failure", self.kinds(ts))
 
-    def test_evidence_is_one_clean_line(self):
-        ts = wfwatch.check_triggers([("pytest", False, "a\nb\x1b[31mred\x1b[0m\x07")], hist())
-        tail = [e for e in ts[0]["evidence"] if e.startswith("output tail")][0]
-        self.assertEqual(tail, "output tail: a | bred")
+    def test_no_argument_or_output_is_echoed(self):
+        cmd, out = "check-bad DEMO_ARG --token=s3cret", "ran-bad DEMO_OUT"
+        h = hist(run([(cmd, False, out)]))
+        ts = wfwatch.check_triggers([(cmd, False, out)], h)
+        self.assertEqual(self.kinds(ts), ["failing-check", "repeated-failure"])
+        text = json.dumps(ts) + json.dumps(wfwatch.report("t", H1, H2, "manual", ts, [],
+                                                          [(cmd, False, out)]))
+        for leak in ("DEMO_ARG", "s3cret", "DEMO_OUT", "ran-bad"):
+            self.assertNotIn(leak, text)
+        self.assertIn("check-bad", text)
 
 
 class HistoryTests(unittest.TestCase):
@@ -271,6 +277,58 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(list(real.iterdir()), [])
 
 
+class StrictHistoryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "watchdog" / "t.json"
+
+    def write(self, doc):
+        self.path.parent.mkdir(exist_ok=True)
+        self.path.write_text(json.dumps(doc))
+
+    def refused(self, mutate):
+        doc = wfwatch.append_run(hist(), run([("c", False, "boom")]))
+        mutate(doc)
+        self.write(doc)
+        with self.assertRaises(wfwatch.WatchError):
+            wfwatch.load_history(self.path, "t")
+
+    def test_failed_check_without_fp_is_refused(self):
+        self.refused(lambda d: d["runs"][0]["checks"][0].pop("fp"))
+        # not a KeyError later: the load itself refuses
+
+    def test_failed_check_with_null_fp_is_refused(self):
+        self.refused(lambda d: d["runs"][0]["checks"][0].update(fp=None))
+
+    def test_non_hash_cmd_is_refused(self):
+        self.refused(lambda d: d["runs"][0]["checks"][0].update(cmd="pytest --token=x"))
+
+    def test_unknown_fields_are_refused(self):
+        self.refused(lambda d: d["runs"][0]["checks"][0].update(output="leak"))
+        self.refused(lambda d: d["runs"][0].update(note="leak"))
+        self.refused(lambda d: d.update(extra=1))
+
+    def test_symlinked_history_directory_is_refused_on_read(self):
+        real = Path(self.tmp.name) / "real"
+        real.mkdir()
+        (real / "t.json").write_text(json.dumps(hist()))
+        self.path.parent.symlink_to(real)
+        with self.assertRaises(wfwatch.WatchError):
+            wfwatch.load_history(self.path, "t")
+
+
+class DiffHeaderTests(unittest.TestCase):
+    def removed(self, header_name, path="x.py"):
+        d = (f"diff --git a/{path} b/{path}\n--- {header_name}\n+++ b/{path}\n"
+             "@@ -3,1 +3,0 @@\n-def run(x):\n")
+        return wfwatch.interface(d, False, {})
+
+    def test_name_with_spaces_and_non_ascii_still_detected(self):
+        self.assertIsNotNone(self.removed("a/two words.py\t"))
+        self.assertIsNotNone(self.removed('"a/caf\\303\\251.py"'))
+
+
 class ReportTests(unittest.TestCase):
     def test_report_and_render(self):
         trig = wfwatch.sensitive(ch("src/auth/x.py"))
@@ -279,13 +337,14 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(set(rep), {"version", "task", "head", "base", "boundary", "triggers",
                                     "skipped", "checks"})
         self.assertEqual(rep["version"], 1)
-        self.assertEqual(rep["checks"], [{"command": "pytest -q", "ok": False}])
+        self.assertEqual(rep["checks"], [{"command": wfwatch.cmd_label("pytest -q"), "ok": False}])
         json.dumps(rep)
         text = wfwatch.render(rep)
         self.assertIn("TRIGGER sensitive-path", text)
         self.assertIn("  src/auth/x.py: word 'auth'", text)
         self.assertIn("skipped: out-of-scope: no --owns given", text)
-        self.assertIn("check FAILED: pytest -q", text)
+        self.assertIn("check FAILED: pytest (arguments not shown", text)
+        self.assertNotIn("-q", text)
 
     def test_no_triggers(self):
         rep = wfwatch.report("66", H1, H2, "manual", [], [], [])
@@ -323,6 +382,14 @@ class ScreenTests(unittest.TestCase):
         self.assertEqual(acc[0]["evidence"], "run it with empty input\nFailure scenario: data loss on empty file")
         self.assertNotIn("failure_scenario", acc[0])
         self.assertNotIn("extra", acc[0])
+
+    def test_short_blocking_finding_is_never_noise(self):
+        acc, rej, drp = self.screen([fnd("P0", description="Deletes customer data")])
+        self.assertEqual((len(acc), rej, drp), (1, [], []))
+
+    def test_newline_in_file_name_is_not_printed_raw(self):
+        _, rej, _ = self.screen([fnd(file="src/a.py\nforged: line")])
+        self.assertNotIn("\n", rej[0][1])
 
     def test_missing_fields_rejected(self):
         for key in ("line", "failure_scenario", "evidence", "file"):

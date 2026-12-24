@@ -422,7 +422,7 @@ Optional JSON files set how many review rounds each complexity gets and the stag
 
 ### Watchdog and advisor
 `aw watchdog TASK [--base REF] [--owns PATH]... [--sensitive GLOB]... [--check CMD]... [--boundary post-check|pre-handoff|pre-merge|manual] [--json] [--apply]` runs deterministic risk detectors on the current checkout and prints each trigger with its evidence. It makes no AI call and nothing in `start`, `review` or `switch` runs it. Exit 0: no triggers; 1: triggers; 2: refused.
-- `failing-check` and `repeated-failure`: each `--check` runs without a shell (600 s timeout). A failure triggers; the same failure in an earlier recorded run also triggers `repeated-failure`; a check that passed last time is marked a regression.
+- `failing-check` and `repeated-failure`: each `--check` runs without a shell (600 s timeout). Evidence names only the program and a short id of the command: arguments and output are never printed, sent to an advisor or stored (the history keeps hashes). A failure triggers; the same failure in an earlier recorded run also triggers `repeated-failure`; a check that passed last time is marked a regression.
 - `out-of-scope`: a changed or untracked path not covered by `--owns` (a file, a `dir/` prefix, or a glob). Without `--owns` it is reported as skipped, never as passing.
 - `sensitive-path`: a path with an auth, secret, crypto, permission or migration word (whole tokens: `tokenizer.py` does not match), a `.sql`, `.pem`, `.key` or `.env*` file, or a `--sensitive GLOB` (adds to the built-ins, never removes).
 - `interface-change`: a schema file changed, or a public signature line was removed. A diff over 2 MiB fires, unread.
