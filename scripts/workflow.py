@@ -40,6 +40,7 @@ try:
     import wfbudget  # noqa: E402
     import wfcontext  # noqa: E402
     import wfdiscover  # noqa: E402
+    import wfhooks  # noqa: E402
     import wfowner  # noqa: E402
     import wfpcache  # noqa: E402
     import wfmetrics  # noqa: E402
@@ -1929,10 +1930,59 @@ def _launch_identity(text: str) -> str | None:
     return None
 
 
+def _policy_hooks(home: Path, env: dict) -> list | None:
+    """The global hooks.json hooks, or None when there is no file. An invalid or unsafe file
+    refuses (fail closed). Global only: a project file is never read."""
+    path = routing_config_paths(None, home, env, name="hooks.json")[0]
+    try:
+        return wfhooks.load(str(path))
+    except wfhooks.HookError as exc:
+        raise Refused(f"policy hooks: {_visible(exc)}") from None
+
+
+def _run_policy(event: str, payload: dict, home: Path, env: dict, dry_run: bool,
+                cwd: str | None, hooks: list | None = None) -> None:
+    """Run each hook for `event` in file order. A warn is printed (stderr) and goes on; a block
+    raises Refused. A dry run prints what would run and runs nothing. No hooks.json: no output.
+    Callers hold no ledger, launch or owner lock."""
+    if hooks is None:
+        hooks = _policy_hooks(home, env)
+    for hook in hooks or []:
+        if hook["event"] != event:
+            continue
+        if dry_run:
+            print(wfhooks.describe_dry(hook))
+            continue
+        full = dict(payload, version=1, event=event)
+        out = wfhooks.run(hook, full, env, cwd or str(home))
+        shown = f"policy hook {event} {_visible(hook['name'])}"
+        if out.verdict == "block":
+            raise Refused(f"{shown}: block"
+                          + (f" (exit {out.code})" if out.code is not None else "")
+                          + (f": {out.line}" if out.line else "") + "; nothing was launched")
+        if out.verdict == "warn":
+            print(f"{shown}: warn (exit {out.code}): {out.line}", file=sys.stderr)
+
+
+def _cmd_opt(cmd: list, flag: str) -> str | None:
+    """The value after `flag` in a launch command, before its --prompt."""
+    end = cmd.index("--prompt") if "--prompt" in cmd else len(cmd)
+    at = cmd.index(flag) if flag in cmd[:end] else -1
+    return cmd[at + 1] if 0 <= at < end - 1 else None
+
+
+def _launch_hook(home: Path, args, agent: str, role: str, worktree: str, repo, cwd) -> tuple:
+    """The `hook=` argument of _run_orca: (event, payload, cwd, home). The prompt is never sent."""
+    payload = {"task": args.task_id, "agent": agent, "model": args.model, "effort": args.effort,
+               "role": role, "worktree": worktree, "repo": str(repo) if repo else None}
+    return ("pre-launch", payload, str(cwd) if cwd else None, home)
+
+
 def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
               supervised: bool = False, reserve=None, after=None, hold=None,
-              child_depth=None) -> int:
-    """`child_depth` is (home, depth) for a launch whose child's depth is to be recorded: orca is
+              child_depth=None, hook=None) -> int:
+    """`hook` is (event, payload, cwd, home): the policy hooks run after the orca check and
+    before anything is reserved. `child_depth` is (home, depth) for a launch whose child's depth is to be recorded: orca is
     run with --json (not shown above), its reply is passed on as printed, and the identity it
     names goes into the session index. A reply without one is said so, never guessed."""
     # shell quoting is not terminal escaping: show control characters escaped (the prompt's own
@@ -1944,12 +1994,16 @@ def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
         line = line.encode(enc, "backslashreplace").decode(enc)
     print(line)
     if dry_run:
+        if hook:
+            _run_policy(hook[0], hook[1], hook[3], env, True, hook[2])
         print("Dry run: nothing launched.")
         return OK
     exe = shutil.which(exe_name, path=env.get("PATH", ""))
     if not exe:
         raise Refused(f"'{exe_name}' is not on PATH; run the command above from a shell where it "
                       "is, or use --dry-run")
+    if hook:  # before reserve(): a block leaves no ledger entry, lease or launch
+        _run_policy(hook[0], hook[1], hook[3], env, False, hook[2])
     out = None
     if child_depth:  # before reserve(): a failure here must not leave a charged launch
         try:
@@ -4550,7 +4604,11 @@ def cmd_start(args, env: dict, home: Path) -> int:
     for note in dropped:
         print(note)
     rc = _run_orca(cmd, env, args.dry_run, reserve=reserve, after=fence.after,
-                   hold=lambda: fence.launch_fd, child_depth=(home, args.child_depth))
+                   hold=lambda: fence.launch_fd, child_depth=(home, args.child_depth),
+                   hook=_launch_hook(home, args, args.agent,
+                                     ROLE_BUDGET.get(args.role, "implementer") if args.role
+                                     else KIND_ROLES.get(args.kind, "implementer"),
+                                     f"name:{name}", repo, repo))
     if rc == OK:
         tid = n or args.task_id
         print(f"Next: when it stops, it runs aw release {tid} --handoff <comment URL or "
@@ -4660,13 +4718,15 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
         print("note: " + _specialist_note(spec[0], args.agent))
     for line in dropped:
         print(line)
+    hook = _launch_hook(home, args, args.agent, role,
+                        (args.worktree or "current") if supervised else selector, root, root)
     if supervised:
         return _run_worker(args.worktree or "current", args.agent, args.model, args.effort, prompt,
-                           env, args.dry_run, reserve, (home, args.child_depth))
+                           env, args.dry_run, reserve, (home, args.child_depth), hook=hook)
     return _run_orca(cmd, env, args.dry_run, reserve=reserve,
                      after=fence.after if fence else None,
                      hold=(lambda: fence.launch_fd) if fence else None,
-                     child_depth=(home, args.child_depth))
+                     child_depth=(home, args.child_depth), hook=hook)
 
 
 # Orca documents no single "inside an agent session" marker. ORCA_TERMINAL_HANDLE is documented
@@ -4676,13 +4736,13 @@ ORCA_SESSION_ENVS = ("ORCA_TERMINAL_HANDLE", "ORCA_AGENT_SESSION_ID")
 
 
 def _run_worker(selector: str, agent: str, model: str | None, effort: str | None, prompt: str,
-                env: dict, dry_run: bool, reserve=None, child_depth=None) -> int:
+                env: dict, dry_run: bool, reserve=None, child_depth=None, hook=None) -> int:
     """Inside an Orca agent session the reviewer is a supervised worker, so the caller can wait
     for its result. The prompt goes in a spec file; a dry run prints a placeholder, writes none."""
     cmd = ["orca", "orchestration", "worker-start", "--environment", "local", "--spec-file",
            "<spec file>", "--worktree", selector, "--agent", agent, *_model_opts(model, effort)]
     if dry_run:
-        return _run_orca(cmd, env, True, supervised=True)
+        return _run_orca(cmd, env, True, supervised=True, hook=hook)
     path = None
     try:
         fd, path = tempfile.mkstemp(prefix="aw-review-spec-", suffix=".md")
@@ -4697,7 +4757,7 @@ def _run_worker(selector: str, agent: str, model: str | None, effort: str | None
         # Orca exports ORCA_CLI_COMMAND in sessions it starts; its guides say to use that
         # executable and never fall back to another. Only the supervised launch does so.
         return _run_orca(cmd, env, False, env.get("ORCA_CLI_COMMAND") or "orca",
-                         supervised=True, reserve=reserve, child_depth=child_depth)
+                         supervised=True, reserve=reserve, child_depth=child_depth, hook=hook)
     finally:
         _unlink_quietly(path)
 
@@ -7963,6 +8023,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 t["status"] = "pending"
         print("re-running dependents of " + ", ".join(sorted(args.changed)) + ": "
               + (", ".join(sorted(reset)) or "none"))
+    policy_hooks = _policy_hooks(home, env)  # an invalid hooks.json refuses before any launch
     target = _workflow_target(data, args, env)  # a workflow aimed at another repo uses its budget
     ctx = _budget_ctx(args, env, home, target)
     ctx["scope"] = scope  # a workflow's measurements are kept under its own scope
@@ -8438,6 +8499,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 print(f"  note: {note}")
             planned += 1
             if not args.apply:
+                _run_policy("pre-launch", {}, home, env, True, None, hooks=policy_hooks)
                 dry.append(tid)  # a dry run assumes success, after the whole batch has started
                 continue
             # this attempt's checkout: the one the preflight pinned, launched into by path (the
@@ -8461,6 +8523,18 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 print(f"{tid}: {changed_since}")
                 ledger = _release_slot(ctx, scope, ledger)  # the slot was reserved above
                 why[tid] = changed_since
+                print(f"{tid}: {finish_task(tid, False, retry=False)}")
+                continue
+            try:  # before the journal entry and the launch; no lock is held here
+                _run_policy("pre-launch",
+                            {"task": tid, "agent": ln["agent"], "model": _cmd_opt(ln["cmd"], "--model"),
+                             "effort": _cmd_opt(ln["cmd"], "--effort"), "role": ln["role"],
+                             "worktree": f"path:{pin.top}", "repo": str(base)},
+                            home, env, False, str(base), hooks=policy_hooks)
+            except Refused as exc:
+                print(f"{tid}: {exc}")
+                ledger = _release_slot(ctx, scope, ledger)  # the slot was reserved above
+                why[tid] = str(exc)
                 print(f"{tid}: {finish_task(tid, False, retry=False)}")
                 continue
             i = ln["cmd"].index("--worktree") + 1
