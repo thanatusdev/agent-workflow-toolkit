@@ -2553,7 +2553,7 @@ def _pc_settings(path: Path, notes: list) -> dict | None:
             notes.append(f"{_visible(str(path))}: skipped, larger than 1 MiB")
             return None
         doc = json.loads(path.read_text("utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         notes.append(f"{_visible(str(path))}: skipped, unreadable")
         return None
     return doc if isinstance(doc, dict) else None
@@ -2658,7 +2658,10 @@ def cmd_prompt_cache(args, env: dict, home: Path) -> int:
         why = f"{provider} does not expose cache counts to aw"
         if args.json:
             print(json.dumps({"version": 1, "provider": provider, "metrics": "unavailable",
-                              "reason": why, "keep_alive": "none"}, ensure_ascii=True,
+                              "reason": why, "main": None, "subagents": None, "models": [],
+                              "model_switches": 0, "misses": [], "switch_cost": None,
+                              "ttl": {"promptCacheTtl": None, "env": []}, "findings": [],
+                              "notes": [], "keep_alive": "none"}, ensure_ascii=True,
                              sort_keys=True))
         else:
             print(f"cache metrics: unavailable ({provider} does not expose cache counts to aw)")
@@ -2678,7 +2681,7 @@ def cmd_prompt_cache(args, env: dict, home: Path) -> int:
             raise Refused(f"cannot read the transcript {_visible(str(path))}: "
                           f"{_visible(exc.strerror or 'error')}") from None
     summary = wfpcache.summarize(parsed) if parsed else None
-    model = args.model or (summary["models"][-1] if summary and summary["models"] else None)
+    model = args.model or (summary["last_model"] if summary else None)
     warn = guard.resolve(provider, model, gdoc, pdoc, env)[0]["warn"]
     notes: list[str] = []
     findings, drift_line = _pc_findings(top_path, home, env, parsed["start"] if parsed else None,
@@ -2712,8 +2715,9 @@ def cmd_prompt_cache(args, env: dict, home: Path) -> int:
             print(f"calls: {m['calls']}; input {m['input']}, cache read {m['cache_read']}, "
                   f"cache write {m['cache_creation']}")
             print(f"hit ratio: {ratio}")
+            sratio = "unavailable" if s["hit_ratio"] is None else f"{s['hit_ratio']:.1%}"
             print(f"subagent calls: {s['calls']}; input {s['input']}, cache read "
-                  f"{s['cache_read']}, cache write {s['cache_creation']}")
+                  f"{s['cache_read']}, cache write {s['cache_creation']}; hit ratio: {sratio}")
             print("models: " + (", ".join(_visible(x) for x in summary["models"]) or "none")
                   + f"; main-thread switches: {summary['model_switches']}")
             if summary["skipped"]:
@@ -6196,8 +6200,9 @@ def plan_claude_settings(args, env: dict, home: Path, mode: str) -> tuple[list[d
         if args.model and args.model != "none":
             wanted["model"] = args.model
         ttl = getattr(args, "prompt_cache_ttl", None)
-        if ttl is None and isinstance(owned.get("promptCacheTtl"), str):
-            wanted["promptCacheTtl"] = owned["promptCacheTtl"]  # a rerun keeps what it set
+        kept = owned.get("promptCacheTtl")
+        if ttl is None and isinstance(kept, str) and kept in wfpcache.RETENTION["claude"][1]:
+            wanted["promptCacheTtl"] = kept  # a rerun keeps what it set (a bad record is dropped)
         elif ttl not in (None, "none"):
             try:
                 wanted[wfpcache.check_retention("claude", ttl)] = ttl

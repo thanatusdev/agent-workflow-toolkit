@@ -147,7 +147,10 @@ class CommandTests(tw.Base):
         return self.cli("prompt-cache", "--repo", str(self.repo), *argv)
 
     def clean(self):
-        return [call("a", creation=5000), call("b", read=5000, creation=10)]
+        recs = [call("a", creation=5000), call("b", read=5000, creation=10)]
+        recs[0][0]["message"]["content"].append(
+            {"type": "tool_use", "id": "u", "name": "Read", "input": {"file_path": SECRET_PATH}})
+        return recs
 
     def test_clean_transcript_exits_0(self):
         code, out = self.run_pc("--transcript", str(self.transcript(*self.clean())))
@@ -232,6 +235,7 @@ class CommandTests(tw.Base):
     def test_privacy(self):
         t = self.transcript(*self.clean())
         self.assertIn(SECRET.encode(), t.read_bytes())
+        self.assertIn(SECRET_PATH.encode(), t.read_bytes())
         for argv in ((), ("--json",)):
             out = self.run_pc("--transcript", str(t), *argv)[1]
             self.assertNotIn(SECRET, out)
@@ -254,6 +258,10 @@ class CommandTests(tw.Base):
         self.assertEqual(code, wf.REFUSED)
         self.assertEqual(self.run_pc("--transcript", str(self.tmp / "missing"))[0], wf.REFUSED)
         self.assertEqual(self.run_pc("--provider", "nope")[0], wf.REFUSED)
+        keys = set(json.loads(self.run_pc("--json", "--transcript", str(self.transcript(*self.clean())))[1]))
+        for p in ("codex", "gemini"):
+            data = json.loads(self.run_pc("--provider", p, "--json")[1])
+            self.assertEqual(set(data), keys | {"reason"})
 
     def test_never_runs_anything_and_never_writes(self):
         t = self.transcript(*self.clean())
@@ -263,6 +271,34 @@ class CommandTests(tw.Base):
         self.run_pc("--transcript", str(t), "--json")
         self.assertFalse(self.log.exists(), self.log.read_text() if self.log.exists() else "")
         self.assertEqual(before, sorted(str(p) for p in self.home.rglob("*")))
+
+    def test_deep_nesting_is_skipped_not_fatal(self):
+        deep = b'{"usage": ' + b"[" * 200000 + b"]" * 200000 + b"}\n"
+        t = self.tmp / "deep.jsonl"
+        t.write_bytes(deep + b"".join(raw(*self.clean())))
+        code, out = self.run_pc("--transcript", str(t))
+        self.assertEqual(code, wf.OK, out)
+        self.assertIn("skipped lines: 1", out)
+        (self.home / ".claude" / "settings.json").write_bytes(b"[" * 200000 + b"]" * 200000)
+        code, out = self.run_pc()
+        self.assertIn("unreadable", out)
+
+    def test_switch_cost_uses_last_main_call_model(self):
+        # A/B/A with a sidechain on B: the model for the threshold is A, the last main call's.
+        (self.home / ".config" / "agent-workflow").mkdir(parents=True)
+        policy = {"version": 1, "providers": {"claude": {"models": {
+            "model-a": {"warn": 100000, "compact": 150000, "handoff": 200000},
+            "model-b": {"warn": 160000, "compact": 170000, "handoff": 200000}}}}}
+        (self.home / ".config" / "agent-workflow" / "context.json").write_text(json.dumps(policy))
+        t = self.transcript(call("a", model="model-a", creation=1000),
+                            call("b", model="model-b", read=1000, creation=1000),
+                            call("s", model="model-b", read=1, side=True),
+                            call("c", model="model-a", read=2000, creation=118000))
+        with open(t, "rb") as fh:
+            s = wfpcache.summarize(wfpcache.parse(fh))
+        self.assertEqual(s["last_model"], "model-a")
+        code, out = self.run_pc("--transcript", str(t))
+        self.assertIn("high (>= warn 100000)", out, out)
 
     def test_ttl_line(self):
         (self.home / ".claude" / "settings.json").write_text('{"promptCacheTtl": "1h"}')
@@ -302,6 +338,18 @@ class TtlFlagTests(tw.Base):
         self.cli("uninstall-claude-settings", "--apply")
         self.assertIsNone(self.ttl())
         self.assertEqual(json.loads(self.settings.read_text()), {"theme": "dark"})
+
+    def test_a_bad_owned_record_is_not_restored(self):
+        self.install("--prompt-cache-ttl", "1h")
+        owned = self.home / ".claude" / "agent-workflow" / "settings-owned.json"
+        doc = json.loads(owned.read_text())
+        doc["promptCacheTtl"] = "2h"
+        owned.write_text(json.dumps(doc))
+        s = json.loads(self.settings.read_text())
+        s.pop("promptCacheTtl")
+        self.settings.write_text(json.dumps(s))
+        self.install()
+        self.assertIsNone(self.ttl())
 
     def test_a_value_the_user_set_is_kept(self):
         self.settings.write_text(json.dumps({"promptCacheTtl": "5m"}))

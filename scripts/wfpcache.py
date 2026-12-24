@@ -84,7 +84,7 @@ def parse(lines: Iterable[bytes]) -> dict:
             continue
         try:
             rec = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             skipped += 1
             continue
         if not isinstance(rec, dict):
@@ -158,6 +158,7 @@ def summarize(parsed: dict) -> dict:
         misses.append({"call": n, "cause": cause, "reprocessed": expected - cur["cache_read"]})
     last = main[-1][1] if main else None
     cost = (last["input"] + last["cache_read"] + last["cache_creation"]) if last else None
-    return {"main": _totals([c for _, c in main]), "subagents": _totals(subs), "models": models,
+    return {"last_model": last["model"] if last else None,
+            "main": _totals([c for _, c in main]), "subagents": _totals(subs), "models": models,
             "model_switches": switches, "misses": misses, "switch_cost": cost,
             "skipped": parsed["skipped"]}
