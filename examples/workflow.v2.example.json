@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "name": "example-v2",
+  "max_launches": 8,
+  "tasks": [
+    {"id": "api", "objective": "Implement the API", "role": "implementer", "provider": "codex",
+     "risk": "high",
+     "fan_out": [
+       {"id": "a", "files": ["src/auth/login.py"], "objective": "login"},
+       {"id": "b", "files": ["src/billing/pay.py"], "objective": "payments"}
+     ]},
+    {"id": "review", "objective": "Review the result", "role": "reviewer", "provider": "codex",
+     "depends_on": ["api"]},
+    {"id": "sec", "objective": "Review the crypto changes", "role": "security-reviewer", "provider": "claude",
+     "depends_on": ["api", "review"], "when": {"files": ["src/crypto/*"]}},
+    {"id": "verify", "objective": "Verify the high-risk change", "role": "verifier", "provider": "codex",
+     "depends_on": ["api", "review"], "when": {"risk": "high"}}
+  ]
+}
