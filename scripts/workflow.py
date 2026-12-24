@@ -8130,9 +8130,6 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         for tid, e in state["tasks"].items():
             if tid in sched.attempts:
                 sched.attempts[tid] = e["attempts"]
-            if e.get("status") == "completed" and e.get("skipped") and sched.status.get(tid) == "done":
-                sched.skipped[tid] = e["skipped"]  # a skip decided again on resume stays a skip
-                print(f"{tid}: skipped ({e['skipped']})")
     base = Path.cwd()
     if bases is None:
         bases = _task_bases(data, args, env) if store else {}
@@ -8383,14 +8380,11 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 print(f"{tid}: its definition or inputs changed after it was launched; "
                       "it will run again on the next resume")
                 stale.add(tid)
-            elif ok and (j.get("inputs") and j["inputs"] != now_inputs
-                         or any(sched.status[d] != "done" for d in sched.deps[tid])):
-                # the agent worked from an older definition, or on a dependency that runs again
-                # (a skip decided the other way): its work stands as that, but this task, as it
-                # is defined now, has not run
-                print(f"{tid}: " + ("its definition or inputs changed after it was launched"
-                                   if j.get("inputs") and j["inputs"] != now_inputs
-                                   else "a task it depends on runs again") + "; it will run again")
+            elif ok and j.get("inputs") and j["inputs"] != now_inputs:
+                # the agent worked from an older definition: its work stands as that, but this
+                # task, as it is defined now, has not run
+                print(f"{tid}: its definition or inputs changed after it was launched; "
+                      "it will run again")
                 sched.defer(tid)  # running -> pending through the scheduler's own bookkeeping
                 sched.attempts[tid] = 0
                 state["tasks"][tid].pop("launch", None)
@@ -8654,6 +8648,20 @@ def cmd_plan(args, env: dict, home: Path) -> int:
     return cmd_run(args, env, home)
 
 
+def _refuse_resume_of_conditional(data: dict, stored: dict, file, state_path) -> None:
+    """Resume does not support `when`: a skip is decided against the state of the run, which a
+    resume cannot rebuild (#113). Covers a stored skip whose `when` was removed since."""
+    if any(t.get("when") for t in data["tasks"]) or any(
+            (e or {}).get("skipped") for e in stored["tasks"].values()):
+        raise Refused(
+            f"cannot resume {_plain(file)}: the graph has a task with `when`, or the stored run "
+            "has a skipped task, and resume does not support conditional graphs. To start over, "
+            "check `orca agent list` for agents the run left working, then cancel an unfinished "
+            f"run (`aw workflow cancel {_plain(file)} --apply`) and run again without --resume. "
+            "If a task is still running or not confirmed stopped, cancel is not enough: remove "
+            f"{_plain(state_path)} instead. Finished tasks run again")
+
+
 def cmd_run(args, env: dict, home: Path) -> int:
     if args.mock and args.apply:
         raise Refused("--mock and --apply cannot be combined")
@@ -8682,6 +8690,9 @@ def cmd_run(args, env: dict, home: Path) -> int:
             with store.lock():
                 stored = store.load()
                 R = wfgraph.runstore
+                if stored is not None and args.resume:
+                    # before take_request, which saves: a refusal leaves the state file untouched
+                    _refuse_resume_of_conditional(data, stored, args.file, store.path)
                 if stored is not None:
                     store.take_request(stored)  # a request a crashed live run never applied
                     if getattr(args, "clear_pause", False) and R.clear_pause(stored):
@@ -8703,23 +8714,18 @@ def cmd_run(args, env: dict, home: Path) -> int:
                                   "tasks it left running)")
                 bases = _task_bases(data, args, env, stored)
                 lost = {tid for tid, e in stored["tasks"].items()
-                        if e.get("status") == "completed" and not e.get("skipped")
+                        if e.get("status") == "completed"
                         and isinstance(e.get("checkpoint"), dict)
                         and not (tid in bases
                                  and (not e["checkpoint"].get("commit")
                                       or _commit_in(e["checkpoint"]["commit"], bases[tid])))}
-                by_task = {t["id"]: t for t in data["tasks"]}
                 for tid in sorted(lost):
-                    if not isinstance(stored["tasks"][tid].get("checkpoint"), dict):
-                        continue
                     commit = stored["tasks"][tid]["checkpoint"].get("commit")
                     print(f"{_plain(tid)}: " + (
                         f"its checkpoint commit {commit[:12]} is not in its checkout any more"
                         if commit else "its checkout is gone, so its checkpoint cannot be verified")
                           + ": it runs again")
-                report = lambda d: (_findings_count(by_task[d], Path(bases[d]))
-                                    if d in bases else None)  # as _run_real.findings_of
-                status, recover = R.reconcile(stored, data, Path.cwd(), bases, lost, report)
+                status, recover = R.reconcile(stored, data, Path.cwd(), bases, lost)
                 seeded = dict(data, tasks=[dict(t, status=status[t["id"]]) for t in data["tasks"]])
                 return _run_real(seeded, args, env, home, store, stored, recover, bases)
         except wfgraph.runstore.RunStoreError as exc:
@@ -8852,6 +8858,7 @@ def cmd_resume(args, env: dict, home: Path) -> int:
         state = wfgraph.runstore.control_of(doc).get("state")
         if state == "cancelled":
             raise Refused("the run was cancelled and cannot be resumed")
+        _refuse_resume_of_conditional(_load_workflow(args), doc, args.file, store.path)
         print("Dry run: would " + ("lift the pause and " if state == "paused" else "")
               + "continue the stored run. Add --apply.")
         return CHANGES
