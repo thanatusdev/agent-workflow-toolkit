@@ -486,6 +486,19 @@ Who writes and who reviews, in any direction (here Codex writes, Claude reviews)
 - Presets pick *which model*; budget `--profile` (also eco, balanced, deep) limits *how many launches*. They are independent. `aw route <kind>`, `aw start --kind` and `workflow run` use the fixed table and never read this file (so graph `implementer`/`reviewer` tasks do not follow it either).
 - A role is *configured* when a config layer (not the built-in table) sets it for the active preset; `aw route --role R` prints `configured: yes|no`. Only then do `aw review <ID>` (role `reviewer`), `aw switch <ID>` (`implementer`) and `aw start <ID>` with no agent or words (`implementer`) default to it, printing a `Role ...` line. Flags win; naming a different agent than the configured provider keeps that provider's defaults. A missing file, or one that only sets `preset`, leaves every command as before, and without an agent and no configured role `aw review`/`aw switch` refuse (exit 2). An invalid `routing.json` in either layer refuses `review`, `switch` and non-`--kind` `start` before anything launches: correct the file or move it aside.
 
+### Custom provider adapters
+Optional `adapters.json` files describe a provider CLI the toolkit does not ship, so `aw doctor` reports it and `start`, `switch` and `review` drop a `--model` or `--effort` it cannot take. Order: global `~/.config/agent-workflow/adapters.json` (`$XDG_CONFIG_HOME` if set), then project `<repo root>/.agent-workflow/adapters.json`. The file is data only: it carries no code and no free text.
+```json
+{"version": 1,
+ "adapters": {"qwen": {"executable": "qwen", "orca_agent": "qwen",
+                       "capabilities": {"launch": "supported", "model": "unavailable", "resume": "manual"},
+                       "result": "orca-json"}}}
+```
+- `executable` (looked up on `PATH`) and `orca_agent` are single tokens (`A-Za-z0-9._-`). The name is lowercase (`a-z0-9-`, at most 32), is not a built-in name and is not reused by the project layer. At most 16 adapters. Unknown keys, duplicate keys, `NaN`, files over 64 KiB and non-regular files are refused.
+- Only `launch`, `model` and `effort` may be `supported`, since the toolkit does the rest only where Orca does it. Any capability you leave out is `unavailable`. `result` can only be `orca-json`.
+- `doctor` lists each adapter as `<name> (custom, global|project)`, with the same host degradation as a built-in (CLI not on `PATH`, Orca does not list the agent); `doctor --json` adds `custom_providers` and `adapter_errors`. An invalid file makes `doctor` print the report and exit 2.
+- Only a launch of an agent that is not built-in reads the file; a broken one refuses that launch (exit 2). `aw start 42 codex` never opens it. A custom adapter is never an install target, a fallback, a routing provider or a workflow-graph provider.
+
 ## Tests and demo
 ```sh
 python3 -m unittest discover -s tests -v   # temp dirs + fake HOME, never your real config

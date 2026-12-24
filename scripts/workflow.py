@@ -2092,8 +2092,9 @@ def routing_config_paths(top: Path | None, home: Path, env: dict,
     return paths
 
 
-def _read_routing_config(path: Path) -> dict | None:
-    """The validated file, or None when it does not exist; any other failure is a refusal."""
+def _read_routing_config(path: Path, validate=None) -> dict | None:
+    """The validated file, or None when it does not exist; any other failure is a refusal.
+    `validate(doc, path)` (default wfroles.validate) may raise ValueError."""
     try:
         # O_NONBLOCK so a named pipe cannot hang the open; regular files only, bounded read
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
@@ -2111,9 +2112,28 @@ def _read_routing_config(path: Path) -> dict | None:
     except (OSError, ValueError) as exc:  # bad UTF-8, bad JSON, duplicate keys, too deep
         raise Refused(f"{path}: cannot read as JSON: {exc}") from None
     try:
-        return wfroles.validate(doc, str(path))
-    except wfroles.RolesError as exc:
+        return (validate or wfroles.validate)(doc, str(path))
+    except (wfroles.RolesError, ValueError) as exc:
         raise Refused(str(exc)) from None
+
+
+def _custom_adapters(top: Path | None, home: Path, env: dict) -> tuple[dict, list[str]]:
+    """({name: Adapter}, errors) from the global then the project adapters.json. A broken or
+    colliding layer adds an error and contributes nothing; the other layer still loads."""
+    P = wfgraph.providers
+    found: dict = {}
+    errors: list[str] = []
+    paths = routing_config_paths(top, home, env, name="adapters.json")
+    for source, path in zip(("global", "project"), paths):
+        try:
+            specs = _read_routing_config(
+                path, lambda doc, p: P.validate_adapters(doc, p, reserved=tuple(found)))
+        except Refused as exc:
+            errors.append(str(exc))
+            continue
+        for name, spec in (specs or {}).items():
+            found[name] = P.custom_adapter(name, spec, source, path)
+    return found, errors
 
 
 def _routing_layers(top: Path | None, home: Path, env: dict) -> tuple[list, list[Path]]:
@@ -4384,11 +4404,22 @@ def _launch_opts(args) -> list[str]:
     return _model_opts(args.model, args.effort)
 
 
-def _degrade(args) -> list[str]:
+def _degrade(args, top: Path | None = None, home: Path | None = None,
+             env: dict | None = None) -> list[str]:
     """Drop the --model or --effort the agent cannot take (the capability table), and return the
-    notes to print after the budget summary."""
-    args.model, args.effort, notes = wfgraph.providers.launch_options(args.agent, args.model,
-                                                                      args.effort)
+    notes to print after the budget summary. adapters.json is read only for an agent that is not
+    built-in; a broken file then refuses the launch."""
+    P = wfgraph.providers
+    adapter = None
+    if args.agent and args.agent not in P.BUILTINS and home is not None:
+        custom, errors = _custom_adapters(top, home, env or {})
+        if errors:
+            raise Refused("; ".join(errors))
+        adapter = custom.get(args.agent)
+    if adapter is not None:
+        args.model, args.effort, notes = adapter.launch_options(args.model, args.effort)
+    else:
+        args.model, args.effort, notes = P.launch_options(args.agent, args.model, args.effort)
     return [_visible(f"note: {n}") for n in notes]
 
 
@@ -4485,7 +4516,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
         route_line = _role_defaults(args, "implementer", top, home, env)
         if route_line is None:  # the legacy default only when no configured role applies
             args.model = args.model or START_MODELS.get(args.agent)
-    dropped = _degrade(args)
+    dropped = _degrade(args, top, home, env)
     cmd = ["orca", "worktree", "create", "--repo", f"path:{repo}", "--name", name,
            "--branch", branch]
     if args.base:
@@ -4602,7 +4633,7 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
     if spec:
         prompt += "\n\n" + spec[1]
     supervised = role == "reviewer" and any(env.get(v) for v in ORCA_SESSION_ENVS)
-    dropped = _degrade(args)
+    dropped = _degrade(args, root, home, env)
     reserve = _budget_gate(args, env, home, _task_scope(args.task_id, target),
                            "reviewer" if role == "reviewer" else "implementer", args.agent,
                            args.task_id, target, ctx)
@@ -7326,7 +7357,7 @@ def _host_state(env: dict) -> dict:
     return {"cli": found, "orca": shutil.which("orca", path=path)}
 
 
-def _doctor_report(env: dict) -> dict:
+def _doctor_report(env: dict, home: Path) -> dict:
     """What `doctor` prints, as the versioned document `--json` writes. Reads PATH and
     `orca agent installed` only; a missing CLI or Orca is part of the report, never an error."""
     P = wfgraph.providers
@@ -7340,17 +7371,32 @@ def _doctor_report(env: dict) -> dict:
         providers[prov] = {"installed": bool(path), "orca_listed": in_orca, "executable": exe,
                            "path": path, "orca_agent": orca_id,
                            "capabilities": P.describe(prov, bool(path), in_orca)}
+    top = _cwd_top()
+    custom, errors = _custom_adapters(top, home, env)
+    cfg_paths = dict(zip(("global", "project"),
+                         routing_config_paths(top, home, env, name="adapters.json")))
+    custom_providers = {}
+    for name, ad in custom.items():
+        path = shutil.which(ad.executable, path=env.get("PATH", ""))
+        in_orca = ad.orca_id in listed if usable else None
+        custom_providers[name] = {"installed": bool(path), "orca_listed": in_orca,
+                                  "executable": ad.executable, "path": path,
+                                  "orca_agent": ad.orca_id, "source": ad.source,
+                                  "config": _visible(str(cfg_paths[ad.source])),
+                                  "capabilities": P.describe(ad, bool(path), in_orca)}
     return {"schema": "agent-workflow/doctor", "version": DOCTOR_SCHEMA_VERSION,
             "orca": {"path": host["orca"], "agent_list_readable": listed is not None,
                      "capabilities": P.describe_orca(bool(host["orca"]), usable)},
-            "providers": providers}
+            "providers": providers, "custom_providers": custom_providers,
+            "adapter_errors": errors}
 
 
 def cmd_doctor(args, env: dict, home: Path) -> int:
-    report = _doctor_report(env)
+    report = _doctor_report(env, home)
+    code = REFUSED if report["adapter_errors"] else OK
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
-        return OK
+        return code
 
     def table(caps: dict) -> None:
         for c in wfgraph.providers.CAPABILITIES:
@@ -7367,7 +7413,15 @@ def cmd_doctor(args, env: dict, home: Path) -> int:
                   None: "no orca agent list"}[info["orca_listed"]]
         print(_visible(f"{prov}: {local}; {listed}"))
         table(info["capabilities"])
-    return OK  # a missing CLI is a report, not a failure
+    for prov, info in report["custom_providers"].items():
+        local = info["path"] or f"{info['executable']} not on PATH"
+        listed = {True: "orca lists it", False: "orca does not list it",
+                  None: "no orca agent list"}[info["orca_listed"]]
+        print(_visible(f"{prov} (custom, {info['source']}): {local}; {listed}"))
+        table(info["capabilities"])
+    for err in report["adapter_errors"]:
+        print(_visible(f"adapters: {err}"), file=sys.stderr)
+    return code  # a missing CLI is a report, not a failure; an invalid adapters.json is
 
 
 def _host_key(env: dict) -> str:

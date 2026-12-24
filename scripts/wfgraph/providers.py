@@ -14,6 +14,7 @@ was not installed, so what only its own CLI would do is `unavailable`, not guess
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 
 CAPABILITIES = ("launch", "model", "effort", "usage", "context", "compaction", "cancel",
@@ -150,6 +151,79 @@ BUILTINS = {
 }
 
 
+ADAPTER_MAX = 16
+_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+_TOKEN_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_ADAPTER_KEYS = ("executable", "orca_agent", "capabilities", "result")
+
+
+def validate_adapters(doc, source: str, reserved: tuple = ()) -> dict:
+    """The adapters of one `adapters.json` (`source` names the file in messages), as
+    {name: spec}. Pure; raises ValueError naming the file and the field. `reserved` holds names
+    already taken (built-ins, the other layer). Nothing in a spec is free text."""
+    def bad(field, why):
+        raise ValueError(f"{source}: {field}: {why}")
+
+    if not isinstance(doc, dict):
+        bad("(top level)", "must be an object")
+    for k in doc:
+        if k not in ("version", "adapters"):
+            bad(k, "unknown key")
+    if doc.get("version") != 1 or isinstance(doc.get("version"), bool):
+        bad("version", "must be 1")
+    adapters = doc.get("adapters")
+    if not isinstance(adapters, dict):
+        bad("adapters", "must be an object")
+    if len(adapters) > ADAPTER_MAX:
+        bad("adapters", f"at most {ADAPTER_MAX} adapters")
+    taken = set(BUILTINS) | set(reserved)
+    out = {}
+    for name, spec in adapters.items():
+        if not _NAME_RE.match(name):
+            bad(f"adapters.{visible(name)}", "name must match ^[a-z][a-z0-9-]{0,31}$")
+        if name in taken:
+            bad(f"adapters.{name}", "name is a built-in or already declared")
+        where = f"adapters.{name}"
+        if not isinstance(spec, dict):
+            bad(where, "must be an object")
+        for k in spec:
+            if k not in _ADAPTER_KEYS:
+                bad(f"{where}.{visible(k)}", "unknown key")
+        for k in ("executable", "orca_agent"):
+            v = spec.get(k)
+            if not (isinstance(v, str) and _TOKEN_RE.match(v)):
+                bad(f"{where}.{k}", "must be one token matching ^[A-Za-z0-9._-]{1,64}$")
+        caps = spec.get("capabilities", {})
+        if not isinstance(caps, dict):
+            bad(f"{where}.capabilities", "must be an object")
+        for cap, level in caps.items():
+            if cap not in CAPABILITIES:
+                bad(f"{where}.capabilities.{visible(cap)}", "unknown capability")
+            if level not in LEVELS:
+                bad(f"{where}.capabilities.{cap}", f"level must be one of {', '.join(LEVELS)}")
+            if level == "supported" and cap not in ORCA_BOUND:
+                bad(f"{where}.capabilities.{cap}",
+                    "only launch, model and effort may be supported")
+        if spec.get("result", "orca-json") != "orca-json":
+            bad(f"{where}.result", "must be orca-json")
+        out[name] = spec
+    return out
+
+
+def custom_adapter(name: str, spec: dict, source: str, path) -> Adapter:
+    """An Adapter from a validated spec. An undeclared capability is unavailable; the notes are
+    fixed text, never taken from the file."""
+    declared = spec.get("capabilities", {})
+    caps = {}
+    for cap in CAPABILITIES:
+        if cap in declared:
+            caps[cap] = (declared[cap], f"declared in {path}")
+        else:
+            caps[cap] = ("unavailable", f"not declared in {path}")
+    return Adapter(name, spec["executable"], spec["orca_agent"], caps, source,
+                   spec.get("result", "orca-json"))
+
+
 def _supporting(capability: str) -> tuple[str, ...]:
     return tuple(p for p in PROVIDERS if TABLE[p][capability][0] == "supported")
 
@@ -159,15 +233,19 @@ MODEL_PROVIDERS = _supporting("model")
 EFFORT_PROVIDERS = _supporting("effort")
 
 
-def describe(provider: str, cli_found: bool,
+def describe(provider, cli_found: bool,
              orca_listed: bool | None) -> dict[str, dict[str, str]]:
-    """Capability -> {level, note} for one provider on this host. `cli_found` (the CLI is on the
+    """Capability -> {level, note} for one provider on this host. `provider` is a built-in name
+    or an Adapter (a custom one). `cli_found` (the CLI is on the
     local PATH) and `orca_listed` (Orca lists the agent; None: Orca's list cannot be had) are
     separate states, since Orca may list a custom or remote agent, or leave out a disabled one.
     ORCA_BOUND follows Orca's list, and is manual for a local CLI when there is no list."""
-    if provider not in BUILTINS:
+    if isinstance(provider, Adapter):
+        adapter = provider
+    elif provider in BUILTINS:
+        adapter = BUILTINS[provider]
+    else:
         raise ValueError(f"unknown provider {provider!r}")
-    adapter = BUILTINS[provider]
     exe = adapter.executable
     out = {}
     for cap in CAPABILITIES:
