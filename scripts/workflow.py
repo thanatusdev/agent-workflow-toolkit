@@ -4237,6 +4237,35 @@ def _metrics_transcript(args, flags: dict, state: Path, now: float) -> int:
     return OK
 
 
+def _metrics_task_event(home: Path, env: dict, checkout: str | None, tid: str, agent: str,
+                        role: str | None, model: str | None, status: str, attempts: int,
+                        launched_at: float | None) -> None:
+    """Record one automatic event when a `workflow run --apply` task ends: `validation` pass or
+    fail, `rework` (attempts beyond the first) and wall-clock `duration_s` from its launch
+    (waiting for the answer included). Counts and a verdict only; a failed write never fails the
+    run, it prints a note."""
+    try:
+        now = time.time()
+        ev = {"v": wfmetrics.VERSION, "at": now, "task": worktree_name(tid), "provider": agent,
+              "validation": "pass" if status == "done" else "fail",
+              "rework": max(attempts - 1, 0)}
+        if model:
+            ev["model"] = model
+        if role:
+            ev["role"] = role
+        root = _repo_root(Path(checkout)) if checkout else None
+        ev["project"] = _repo_tag(root)
+        name = wfmetrics.safe_name(root.name) if root is not None else None
+        if name:
+            ev["project_name"] = name
+        if launched_at is not None:
+            ev["duration_s"] = max(now - launched_at, 0.0)
+        wfmetrics.check_event(ev, now)
+        wfmstore.append(state_dir(home, env), [ev], now)
+    except (wfmetrics.MetricsError, wfmstore.StoreError, OSError, Refused) as exc:
+        print(f"note: metrics not recorded ({_visible(exc)})")
+
+
 START_MODELS = {"claude": "opusplan"}  # start's default when no --model: plan on Opus, build on Sonnet
 
 
@@ -7915,6 +7944,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         if store:
             store.record(state, sched.status, sched.attempts)
 
+    ran: set = set()  # tasks an agent was launched for (this run or a recovered one)
+    launched_at: dict = {}  # tid -> time of this run's launch, for the metrics event's duration
     why: dict = {}  # tid -> why the last failed attempt failed (verification, timeout, ...)
     commits: dict = {}  # tid -> the commit a verified claim covered
 
@@ -7933,6 +7964,12 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         elif store and not ok:
             state["tasks"][tid]["failure"] = why.get(tid) or "the agent reported failed"
         persist()
+        if args.apply and store and tid in ran and res in ("done", "failed"):
+            _metrics_task_event(
+                home, env, bases.get(tid), tid,
+                (state["tasks"][tid].get("agent") or (launches.get(tid) or {}).get("agent") or ""),
+                tasks[tid].get("role"), tasks[tid].get("model"), res, sched.attempts[tid],
+                launched_at.get(tid))
         return res
 
     def control() -> str | None:
@@ -8071,6 +8108,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         for tid in sorted(recover or {}):
             j = recover[tid]
             ref, session, unsure_t = j.get("reference"), j.get("session", True), j.get("state") != "launched"
+            if j.get("state") != "refused":
+                ran.add(tid)
             if j.get("state") == "refused":  # a definite refusal, saved before the crash: no agent
                 print(f"{tid}: its launch was refused before the run stopped")
                 print(f"{tid}: {finish_task(tid, False, retry=False)}")
@@ -8251,6 +8290,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             launched_in[tid] = f"path:{Path(pin.top).resolve()}"
             if store:  # the provider outlives the journal: a retry, pause or resume stays on it
                 state["tasks"][tid]["agent"] = ln["agent"]
+            ran.add(tid)
+            launched_at[tid] = time.time()
             journal(tid, state="launching", cmd=ln["cmd"], selector=launched_in[tid],
                     cwd=str(base), depth=_budget_depth(ctx)[0],
                     host=_host_key(env), attempt=sched.attempts[tid], operation_id=None,
@@ -8278,6 +8319,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                     sched.held.add(tid)
                 else:
                     print(f"{tid}: launch failed: {_visible(exc)}")
+                    ran.discard(tid)  # a refused launch ran nothing
                     if getattr(exc, "not_started", False):  # orca never ran: give the slot back
                         ledger = _release_slot(ctx, scope, ledger)
                     why[tid] = f"launch refused: {_visible(exc)}"

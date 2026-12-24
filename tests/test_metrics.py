@@ -921,3 +921,63 @@ class UndatedCallTests(Base):
         self.assertEqual(len(wfmstore.read(state, 2 * __import__("time").time())), 2)
         rows = json.loads(self.cli("report", "--by", "model", "--since", "2026-12-01", "--json")[1])["rows"]
         self.assertEqual(rows[0]["requests"], {"value": 1, "observed": 1})
+
+
+import test_workflow as tw  # noqa: E402
+
+
+class AutoEventTests(tw.ProviderAdapterTests):
+    """Part 4: `workflow run --apply` records one event per finished task, never failing the run."""
+
+    def events(self):
+        return wfmstore.read(self.tmp / "state", time.time() + 5)
+
+    def two(self):
+        return self.write(tw.wf_data(tw.wf_task("a", provider="codex", role="implementer"),
+                                     tw.wf_task("b", provider="codex", model="gpt-6.3-astra")))
+
+    def test_a_pass_and_a_fail_each_record_one_event(self):
+        self.in_tmp()
+        code, out = self.run_apply(self.two(), "done\nfailed\n")
+        self.assertEqual(code, wf.CHANGES, out)
+        evs = {e["task"]: e for e in self.events()}
+        self.assertEqual(set(evs), {"a", "b"})
+        self.assertEqual((evs["a"]["validation"], evs["a"]["rework"]), ("pass", 0))
+        self.assertEqual((evs["b"]["validation"], evs["b"]["rework"]), ("fail", 0))
+        self.assertEqual((evs["a"]["provider"], evs["a"]["role"]), ("codex", "implementer"))
+        self.assertEqual(evs["b"]["model"], "gpt-6.3-astra")
+        for e in evs.values():
+            self.assertRegex(e["project"], "^[0-9a-f]{8}$")
+            self.assertGreaterEqual(e["duration_s"], 0)
+            self.assertLessEqual(set(e), set(m.ALLOWED))
+
+    def test_a_retried_task_records_only_its_final_outcome_with_rework(self):
+        self.in_tmp()
+        path = self.write(tw.wf_data(tw.wf_task("a", provider="codex", retry={"max_attempts": 2})))
+        code, out = self.run_apply(path, "failed\ndone\n")
+        self.assertEqual(code, 0, out)
+        (ev,) = self.events()
+        self.assertEqual((ev["validation"], ev["rework"]), ("pass", 1))
+
+    def test_dry_run_and_mock_record_nothing(self):
+        self.in_tmp()
+        path = self.two()
+        self.cli("workflow", "run", path)
+        self.cli("workflow", "run", path, "--mock")
+        self.assertFalse((self.tmp / "state" / "metrics").exists())
+
+    def test_a_broken_store_never_fails_the_run(self):
+        self.in_tmp()
+        (self.tmp / "state").mkdir(exist_ok=True)
+        target = self.tmp / "elsewhere"
+        target.mkdir()
+        os.symlink(target, self.tmp / "state" / "metrics")
+        code, out = self.run_apply(self.two(), "done\ndone\n")
+        self.assertEqual(code, 0, out)
+        self.assertIn("note: metrics not recorded", out)
+        self.assertEqual(list(target.iterdir()), [])
+
+
+for _name in dir(tw.ProviderAdapterTests):  # the parent's tests run in their own class
+    if _name.startswith("test_"):
+        setattr(AutoEventTests, _name, None)
