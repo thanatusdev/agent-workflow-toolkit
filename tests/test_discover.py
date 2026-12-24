@@ -480,5 +480,200 @@ class RefusalTests(DiscoverBase):
         self.assertIn("Files: none", out)
 
 
+class CacheTests(DiscoverBase):
+    """Issue #63 (63b): --dependents and the inventory cache."""
+
+    def setUp(self):
+        super().setUp()
+        self.cdir = self.tmp / "state" / "discover"
+        write(self.repo, "lib.py", "X = 1\n")
+        write(self.repo, "a.py", "import lib\n")
+        write(self.repo, "b.py", "from lib import X\n")
+        write(self.repo, "c.py", "import os\n")
+        self.commit()
+
+    def dep(self, *extra):
+        return self.as_json("--path", "lib.py", "--dependents", *extra)
+
+    def racy_off(self):
+        p = mock.patch.object(wd, "RACY_NS", 0)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_dependents_lists_direct_importers_of_the_seed(self):
+        out = self.dep()
+        self.assertEqual(self.paths(out), ["lib.py", "a.py", "b.py"])
+        self.assertEqual(out["files"][1]["reasons"], ["imports lib.py"])
+        self.assertEqual(self.paths(self.as_json("--path", "lib.py")), ["lib.py"])
+
+    def test_dependent_that_is_also_a_seed_gets_the_reason(self):
+        out = self.as_json("--path", "lib.py", "--path", "a.py", "--dependents")
+        a = [f for f in out["files"] if f["path"] == "a.py"][0]
+        self.assertIn("imports lib.py", a["reasons"])
+        self.assertEqual(self.paths(out), ["lib.py", "a.py", "b.py"])
+
+    def test_second_identical_run_is_a_hit(self):
+        self.racy_off()
+        first = self.dep()
+        self.assertEqual(first["cache"], "miss")
+        second = self.dep()
+        self.assertEqual((second["cache"], second["reparsed"]), ("hit", 0))
+        self.assertEqual(self.paths(first), self.paths(second))
+        self.assertEqual(stat_mode(self.cdir), 0o700)
+        self.assertEqual(stat_mode(next(self.cdir.glob("*.json"))), 0o600)
+
+    def test_new_head_is_a_miss(self):
+        self.racy_off()
+        self.dep()
+        write(self.repo, "d.py", "import lib\n")
+        self.commit()
+        out = self.dep()
+        self.assertEqual(out["cache"], "miss")
+        self.assertIn("d.py", self.paths(out))
+
+    def test_gitignore_edit_is_a_miss_and_the_ignored_file_disappears(self):
+        self.racy_off()
+        self.dep()
+        write(self.repo, ".gitignore", "b.py\n")
+        plain(self.repo, "rm", "-q", "--cached", "b.py")
+        out = self.dep()
+        self.assertEqual(out["cache"], "miss")
+        self.assertNotIn("b.py", self.paths(out))
+        self.assertIn("a.py", self.paths(out))
+
+    def test_gitattributes_edit_is_a_miss(self):
+        self.racy_off()
+        self.dep()
+        write(self.repo, ".gitattributes", "a.py linguist-generated\n")
+        out = self.dep()
+        self.assertEqual(out["cache"], "miss")
+        self.assertNotIn("a.py", self.paths(out))
+
+    def test_editing_one_file_is_partial(self):
+        self.racy_off()
+        self.dep()
+        write(self.repo, "a.py", "import lib\n# edited\n")
+        out = self.dep()
+        self.assertEqual((out["cache"], out["reparsed"]), ("partial", 1))
+        self.assertIn("a.py", self.paths(out))
+
+    def test_adding_a_file_resolves_imports_again(self):
+        self.racy_off()
+        write(self.repo, "e.py", "import newmod\n")
+        self.commit()
+        self.as_json("--path", "e.py", "--dependents")
+        write(self.repo, "newmod.py", "Y = 1\n")
+        out = self.as_json("--path", "e.py", "--dependents")
+        self.assertIn("newmod.py", self.paths(out))
+        out = self.as_json("--path", "newmod.py", "--dependents")
+        self.assertIn("e.py", self.paths(out))
+
+    def test_same_second_edit_is_not_missed(self):
+        """A same-size rewrite with the old mtime inside the racy window is re-read."""
+        f = self.repo / "a.py"
+        before = os.stat(f)
+        self.dep()
+        f.write_text("import xib\n")  # same size as "import lib\n"
+        write(self.repo, "xib.py", "Z = 1\n")
+        os.utime(f, ns=(before.st_atime_ns, before.st_mtime_ns))
+        out = self.as_json("--path", "xib.py", "--dependents")
+        self.assertIn("a.py", self.paths(out))
+
+    def test_edit_past_the_racy_window_is_caught_by_ctime(self):
+        self.racy_off()
+        f = self.repo / "a.py"
+        before = os.stat(f)
+        self.dep()
+        f.write_text("import xib\n")
+        os.utime(f, ns=(before.st_atime_ns, before.st_mtime_ns))  # ctime still moves
+        out = self.dep()
+        self.assertEqual(out["cache"], "partial")
+        self.assertNotIn("a.py", self.paths(out))
+
+    def test_bad_caches_are_a_miss_without_a_crash(self):
+        self.racy_off()
+        self.dep()
+        cache = next(self.cdir.glob("*.json"))
+        good = cache.read_text()
+        for label, text in (("corrupt", "{not json"), ("version", good.replace(
+                '"version":1', '"version":99', 1)), ("shape", '{"version":1}'),
+                ("entry", good.replace('"entries":{', '"entries":{"x":[1],', 1))):
+            cache.write_text(text)
+            out = self.dep()
+            self.assertEqual(out["cache"], "miss", label)
+            self.assertEqual(self.paths(out), ["lib.py", "a.py", "b.py"], label)
+
+    def test_oversized_cache_is_a_miss(self):
+        self.racy_off()
+        self.dep()
+        with mock.patch.object(wd, "CACHE_MAX_BYTES", 10):
+            self.assertEqual(self.dep()["cache"], "miss")
+
+    def test_symlinked_cache_file_and_directory_are_a_miss(self):
+        self.racy_off()
+        self.dep()
+        cache = next(self.cdir.glob("*.json"))
+        real = self.tmp / "real.json"
+        real.write_text(cache.read_text())
+        cache.unlink()
+        cache.symlink_to(real)
+        self.assertEqual(self.dep()["cache"], "miss")
+        self.assertTrue(real.read_text())  # the target was not written through
+        moved = self.tmp / "elsewhere"
+        self.cdir.rename(moved)
+        self.cdir.symlink_to(moved)
+        out = self.dep()
+        self.assertEqual(out["cache"], "miss")
+        self.assertIn("cache not saved", " ".join(out["notes"]))
+        self.assertEqual(self.paths(out), ["lib.py", "a.py", "b.py"])
+
+    def test_no_cache_neither_reads_nor_writes(self):
+        out = self.dep("--no-cache")
+        self.assertEqual(out["cache"], "off")
+        self.assertEqual(self.paths(out), ["lib.py", "a.py", "b.py"])
+        self.assertFalse(self.cdir.exists())
+        self.racy_off()
+        self.dep()
+        cache = next(self.cdir.glob("*.json"))
+        cache.write_text("{not json")
+        self.dep("--no-cache")
+        self.assertEqual(cache.read_text(), "{not json")
+
+    def test_without_dependents_no_cache_is_used(self):
+        out = self.as_json("--path", "lib.py")
+        self.assertEqual(out["cache"], "off")
+        self.assertFalse(self.cdir.exists())
+
+    def test_a_file_changed_outside_a_seed_never_hides_behind_the_cache(self):
+        self.racy_off()
+        self.dep()
+        write(self.repo, "b.py", "import os\n")  # b no longer imports lib
+        self.assertNotIn("b.py", self.paths(self.dep()))
+
+    def test_text_output_does_not_depend_on_the_cache(self):
+        self.racy_off()
+        _, first = self.run_discover("--path", "lib.py", "--dependents")
+        _, second = self.run_discover("--path", "lib.py", "--dependents")
+        self.assertEqual(first, second)
+
+    def test_excluded_directories_are_not_read_for_the_inventory(self):
+        write(self.repo, "node_modules/p/z.py", "import lib\n")
+        self.commit()
+        seen = []
+        real = os.lstat
+
+        def spy(path, *a, **k):
+            seen.append(str(path))
+            return real(path, *a, **k)
+        with mock.patch("os.lstat", spy):
+            out = self.dep()
+        self.assertEqual(self.paths(out), ["lib.py", "a.py", "b.py"])
+        self.assertFalse([p for p in seen if "node_modules" in p])
+
+
+def stat_mode(path) -> int:
+    return os.stat(path).st_mode & 0o777
+
+
 if __name__ == "__main__":
     unittest.main()

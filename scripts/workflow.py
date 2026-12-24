@@ -3561,6 +3561,9 @@ def cmd_discover(args, env: dict, home: Path) -> int:
         raise Refused(f"{_visible(str(repo))} is not inside a git work tree")
     top = os.path.realpath(top)
 
+    cpath = (None if args.no_cache else
+             wfdiscover.cache_file(state_dir(home, env), top))  # --no-cache: neither read nor write
+
     def diff_git(*argv):
         r = _own_git(top, *argv)  # compares with the working tree: a local filter is refused
         if r is None or r.returncode != 0:
@@ -3568,7 +3571,8 @@ def cmd_discover(args, env: dict, home: Path) -> int:
         return r.stdout
     try:
         m = wfdiscover.build(top, str(repo), lambda *a, **k: _discover_git(top, *a, **k), diff_git,
-                             args.path, args.base, args.query, env.get("PATH"))
+                             args.path, args.base, args.query, env.get("PATH"),
+                             dependents=args.dependents, cache_path=cpath)
     except wfdiscover.DiscoverError as exc:
         raise Refused(str(exc)) from None
     name = wfspill.artifact_name(dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
@@ -8184,6 +8188,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="print up to this many lines (default: %(default)s)")
     p.add_argument("--max-bytes", type=int, default=wfspill.DEFAULT_MAX_BYTES,
                    help="print up to this many bytes (default: %(default)s)")
+    p.add_argument("--dependents", action="store_true",
+                   help="also list the files that directly import a seed (reads every source "
+                        "file once; memoized in a cache under the state directory)")
+    p.add_argument("--no-cache", action="store_true",
+                   help="with --dependents: neither read nor write the inventory cache")
     p.add_argument("--json", action="store_true", help="print one JSON object")
     p = common(sub.add_parser("prune-artifacts", allow_abbrev=False,
                               help="remove exec artifacts older than DAYS (only with --apply; "

@@ -7,10 +7,13 @@ exclusion test (`classify`), the import scanners and the renderer are pure.
 from __future__ import annotations
 
 import errno
+import hashlib
+import json
 import os
 import posixpath
 import re
 import shutil
+import time
 
 import wfspill
 
@@ -21,6 +24,9 @@ MAX_DOCS = 10
 LISTING_CAP = 200_000
 GREP_CAP = 4 * 1024 * 1024
 REASONS_SHOWN = 3
+CACHE_VERSION = 1
+CACHE_MAX_BYTES = 32 * 1024 * 1024
+RACY_NS = 2_000_000_000  # an entry this close to the cache's write time may hide a later edit
 
 EXCLUDED_DIRS = ("node_modules", "vendor", "third_party", "bower_components", ".venv", "venv",
                  "__pycache__", "dist", "build", "out", "target", ".next", ".nuxt", "coverage",
@@ -358,6 +364,195 @@ def render(m: dict, max_files: int | None, max_lines: int | None,
     return text, spilled, shown
 
 
+def load_attrs(git, attrs: dict, candidates) -> None:
+    """Fill attrs[path] with the linguist attributes that are on, for the candidates that a
+    path-only test does not already decide (one `git check-attr` call)."""
+    todo = [p for p in candidates if p not in attrs and classify(p, (), None) in
+            (None, "lockfile", "generated suffix")]
+    if not todo:
+        return
+    out = _split_z(git("check-attr", "-z", "--stdin", "linguist-generated", "linguist-vendored",
+                       input=b"".join(p.encode("utf-8") + b"\0" for p in todo)))
+    for p in todo:
+        attrs[p] = set()
+    for path, attr, value in zip(out[0::3], out[1::3], out[2::3]):
+        if value in (b"set", b"true"):
+            attrs.setdefault(_decode(path), set()).add(attr.decode("ascii", "replace"))
+
+
+# ------------------------------------------------------------------------------ inventory cache
+
+def cache_file(state_dir, top: str) -> str:
+    return os.path.join(str(state_dir), "discover",
+                        hashlib.sha256(top.encode("utf-8", "surrogateescape")).hexdigest()[:16]
+                        + ".json")
+
+
+def _stamp(st) -> list:
+    return [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino]
+
+
+def ignore_stamp(top: str, listing, git) -> list:
+    """[[path, stamp or None]] of every file that decides what is ignored or generated: each
+    listed .gitignore and .gitattributes, git's info/exclude and info/attributes, and the files
+    core.excludesFile and core.attributesFile name (with git's default global ones)."""
+    files = [os.path.join(top, p) for p in listing
+             if posixpath.basename(p) in (".gitignore", ".gitattributes")]
+    for gp in ("info/exclude", "info/attributes"):
+        out = git("rev-parse", "--git-path", gp).decode("utf-8", "surrogateescape").strip()
+        files.append(os.path.join(top, out))
+    for key in ("core.excludesFile", "core.attributesFile"):
+        out = git("config", "--get", key, ok=(0, 1)).decode("utf-8", "surrogateescape").strip()
+        if out:
+            files.append(os.path.expanduser(out))
+    files += [os.path.expanduser("~/.config/git/ignore"),
+              os.path.expanduser("~/.config/git/attributes")]
+    stamps = []
+    for f in sorted(set(files)):
+        try:
+            stamps.append([f, _stamp(os.lstat(f))])
+        except OSError:
+            stamps.append([f, None])
+    return stamps
+
+
+def _valid_entry(e) -> bool:
+    return (isinstance(e, list) and len(e) == 7
+            and all(isinstance(x, int) and not isinstance(x, bool) for x in e[:4])
+            and (e[4] is None or isinstance(e[4], str)) and isinstance(e[5], str)
+            and isinstance(e[6], list) and all(isinstance(i, str) for i in e[6]))
+
+
+def load_cache(path: str) -> dict | None:
+    """The cache document, or None for anything wrong with it (absent, a symlink, too large,
+    not JSON, the wrong version or shape): a miss, never an error."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        parent = os.path.dirname(path)
+        for d in (os.path.dirname(parent), parent):
+            if not os.path.isdir(d) or os.path.islink(d):
+                return None
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if (st.st_mode & 0o170000) != 0o100000 or st.st_size > CACHE_MAX_BYTES:
+                return None
+            raw = os.read(fd, CACHE_MAX_BYTES + 1) if st.st_size else b""
+            while len(raw) < st.st_size:
+                more = os.read(fd, st.st_size - len(raw))
+                if not more:
+                    break
+                raw += more
+        finally:
+            os.close(fd)
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not (isinstance(doc, dict) and doc.get("version") == CACHE_VERSION
+            and isinstance(doc.get("top"), str) and isinstance(doc.get("head"), str)
+            and isinstance(doc.get("listing"), str) and isinstance(doc.get("ignore"), list)
+            and isinstance(doc.get("written_ns"), int) and isinstance(doc.get("entries"), dict)):
+        return None
+    if not all(isinstance(k, str) and _valid_entry(v) for k, v in doc["entries"].items()):
+        return None
+    return doc
+
+
+def save_cache(path: str, doc: dict) -> None:
+    """Write the cache (directory 0700, file 0600, temp file then replace); OSError if unusable."""
+    d = os.path.dirname(path)
+    sd = os.path.dirname(d)
+    os.makedirs(sd, exist_ok=True)
+    if os.path.islink(sd) or os.path.islink(d):
+        raise OSError("the cache directory is a symlink")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    if not os.path.isdir(d) or os.path.islink(d):
+        raise OSError("the cache path is not a directory")
+    tmp = os.path.join(d, f".{os.path.basename(path)}.{os.getpid()}.{os.urandom(3).hex()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        data = json.dumps(doc, separators=(",", ":")).encode("utf-8")
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp, path)
+    except OSError:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def inventory(top: str, listing, head: str, git, cache_path: str | None):
+    """(entries, status, reparsed, notes): {path: (class, lang, imports, size)} for every listed
+    file of a parsed language, from the cache where a file's stamp (size, mtime, ctime, inode) is
+    unchanged. The cache is dropped whole when HEAD, the listing or an ignore/attributes file
+    changed; it only memoizes per-file work, so the listing itself is always fresh. status is
+    hit, partial, miss or (cache_path None) off."""
+    cands = sorted(p for p in listing if lang_of(p) in _SCANNERS)
+    notes = []
+    digest = hashlib.sha256("\0".join(sorted(listing)).encode("utf-8", "surrogateescape")
+                            ).hexdigest()
+    ign = ignore_stamp(top, listing, git) if cache_path else []
+    old = None
+    if cache_path:
+        doc = load_cache(cache_path)
+        if (doc and doc["top"] == top and doc["head"] == head and doc["listing"] == digest
+                and doc["ignore"] == ign):
+            old = doc["entries"]
+    stored, result, todo = {}, {}, []
+    for p in cands:
+        try:
+            st = os.lstat(os.path.join(top, p))
+        except OSError:
+            continue
+        stamp = _stamp(st)
+        prev = old.get(p) if old else None
+        if prev is not None and prev[:4] == stamp:
+            stored[p] = prev
+            result[p] = (prev[4], prev[5], prev[6], prev[0])
+        else:
+            todo.append((p, stamp, st))
+    attrs: dict = {}
+    load_attrs(git, attrs, [p for p, _, _ in todo])
+    now = time.time_ns()
+    for p, stamp, st in todo:
+        lang = lang_of(p)
+        why, imports = classify(p, (), None), []
+        if why is None:
+            r = read_prefix(top, p, IMPORT_BYTES)
+            if r == "symlink":
+                why = "symlink"
+            elif isinstance(r, str):
+                continue  # vanished or not a regular file since the listing
+            else:
+                why = classify(p, attrs.get(p, ()), r[1])
+                if why is None:
+                    imports = scan_imports(p, lang, r[1].decode("utf-8", "replace"),
+                                           listing) or []
+        racy = (abs(now - stamp[1]) < RACY_NS or abs(now - stamp[2]) < RACY_NS)
+        keep = [stamp[0], -1, -1, 0] if racy else stamp  # never matches: re-read next run
+        stored[p] = keep + [why, lang, imports]
+        result[p] = (why, lang, imports, stamp[0])
+    status = "off" if not cache_path else "miss" if old is None else (
+        "partial" if todo else "hit")
+    if cache_path and status != "hit":
+        try:
+            save_cache(cache_path, {"version": CACHE_VERSION, "top": top, "head": head,
+                                    "ignore": ign, "listing": digest,
+                                    "written_ns": now, "entries": stored})
+        except OSError as exc:
+            notes.append(f"cache not saved: {exc}")
+    return result, status, len(todo), notes
+
+
 # ------------------------------------------------------------------------------ building
 
 class DiscoverError(Exception):
@@ -385,7 +580,8 @@ def _rel(top: str, repo_dir: str, given: str) -> str:
     return rel
 
 
-def build(top: str, repo_dir: str, git, diff_git, paths, base, queries, path_env) -> dict:
+def build(top: str, repo_dir: str, git, diff_git, paths, base, queries, path_env,
+          dependents: bool = False, cache_path: str | None = None) -> dict:
     """The manifest for the seeds. `git(*argv, input=None, ok=(0,))` returns stdout bytes (the
     caller refuses on any other exit code); `diff_git` is the same for the one call that compares
     with the working tree."""
@@ -410,6 +606,7 @@ def build(top: str, repo_dir: str, git, diff_git, paths, base, queries, path_env
         parts = parts[:LISTING_CAP]
     add_listing(parts, tracked)
     listing = set(tracked)
+    base_listing = frozenset(listing)  # what the inventory resolves imports against
 
     explicit, not_found = [], []
     for given in paths:
@@ -462,20 +659,6 @@ def build(top: str, repo_dir: str, git, diff_git, paths, base, queries, path_env
 
     attrs: dict = {}
 
-    def load_attrs(candidates):
-        todo = [p for p in candidates if p not in attrs and classify(p, (), None) in
-                (None, "lockfile", "generated suffix")]
-        if not todo:
-            return
-        out = _split_z(git("check-attr", "-z", "--stdin", "linguist-generated",
-                           "linguist-vendored", input=b"".join(p.encode("utf-8") + b"\0"
-                                                               for p in todo)))
-        for p in todo:
-            attrs[p] = set()
-        for path, attr, value in zip(out[0::3], out[1::3], out[2::3]):
-            if value in (b"set", b"true"):
-                attrs.setdefault(_decode(path), set()).add(attr.decode("ascii", "replace"))
-
     info: dict = {}
     excluded: dict = {}
 
@@ -506,7 +689,7 @@ def build(top: str, repo_dir: str, git, diff_git, paths, base, queries, path_env
         else:
             info[path] = {"size": size, "lang": lang, "mark": None, "data": data}
 
-    load_attrs(p for p, _ in ranked)
+    load_attrs(git, attrs, (p for p, _ in ranked))
     for path, _ in ranked:
         examine(path, True)
     seeds_in = [(p, rs) for p, rs in ranked if p in info]
@@ -523,7 +706,7 @@ def build(top: str, repo_dir: str, git, diff_git, paths, base, queries, path_env
         for t in imports[src] or ():
             targets.setdefault(t, []).append(f"imported by {src}")
     new = sorted(t for t in targets if t not in info and t not in {p for p, _ in ranked})
-    load_attrs(new)
+    load_attrs(git, attrs, new)
     for t in new:
         examine(t, False)
 
@@ -537,11 +720,33 @@ def build(top: str, repo_dir: str, git, diff_git, paths, base, queries, path_env
         if t in info and t not in {p for p, _ in seeds_in}:
             files.append({"path": t, "reasons": targets[t], "size": info[t]["size"],
                           "lang": info[t]["lang"], "imports": [], "seed": False})
+    status, reparsed = "off", 0
+    if dependents:
+        entries, status, reparsed, cnotes = inventory(top, base_listing, head, git, cache_path)
+        notes += cnotes
+        rev: dict = {}
+        for path in sorted(entries):
+            why, _lang, imps, _size = entries[path]
+            if why is None:
+                for t in imps:
+                    rev.setdefault(t, []).append(path)
+        dep: dict = {}
+        for seed, _ in seeds_in:
+            for d in rev.get(seed, ()):
+                if d != seed:
+                    dep.setdefault(d, []).append(f"imports {seed}")
+        index = {f["path"]: f for f in files}
+        for d in sorted(dep):
+            if d in index:
+                index[d]["reasons"] += [r for r in dep[d] if r not in index[d]["reasons"]]
+            else:
+                files.append({"path": d, "reasons": dep[d], "size": entries[d][3],
+                              "lang": entries[d][1], "imports": [], "seed": False})
     docs = docs_for([p for p, _ in seeds_in], listing)
     langs = {f["lang"] for f in files}
     return {"version": 1, "repo": top, "head": head or "(none)",
             "seeds": {"paths": list(paths), "base": base, "queries": list(queries)},
             "docs": docs, "files": files, "excluded": dict(sorted(excluded.items())),
             "lsp": detect_lsp(langs, path_env), "truncated": 0, "artifact": None,
-            "cache": "off", "not_found": sorted(set(not_found)), "unprintable": unprintable,
+            "cache": status, "reparsed": reparsed, "not_found": sorted(set(not_found)), "unprintable": unprintable,
             "notes": notes}
