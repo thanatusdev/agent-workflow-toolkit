@@ -151,6 +151,13 @@ def _looks_secret(s: str) -> bool:
     return any(m in s for m in wfmetrics.SECRET_MARKERS) or bool(wfmetrics._LONG_RUN.search(s))
 
 
+def _safe_key(a: str) -> bool:
+    """True when `a` is KEY=VALUE with a short, plain KEY (nothing secret-shaped in it) and a
+    non-empty VALUE, so the key may be shown and only the value hidden."""
+    key, eq, val = a.partition("=")
+    return bool(eq and val) and len(key) <= 32 and not _looks_secret(key)
+
+
 def redact_argv(argv: list) -> list:
     """argv with secret-shaped arguments replaced: a value that looks like a credential, the value
     of `--token=VALUE` or `KEY=VALUE` when the key names a secret (or the value looks like one),
@@ -161,14 +168,12 @@ def redact_argv(argv: list) -> list:
         if hide_next:
             out.append(REDACTED)
             hide_next = False
+        elif _looks_secret(a) and not _safe_key(a):  # the whole argument first: no part is shown
+            out.append(REDACTED)
         elif "=" in a and not a.startswith("="):
             key, _, val = a.partition("=")
-            if _SECRET_KEY.search(key) or _looks_secret(val):
-                out.append(f"{key}={REDACTED}")
-            else:  # the text may be one secret whose trailing `=` padding looks like a key/value
-                out.append(REDACTED if _looks_secret(a) else a)
-        elif _looks_secret(a):
-            out.append(REDACTED)
+            hide = _SECRET_KEY.search(key) or _looks_secret(val) or _looks_secret(a)
+            out.append(f"{key}={REDACTED}" if hide else a)
         else:
             out.append(a)
             hide_next = a.startswith("-") and bool(_SECRET_KEY.search(a))

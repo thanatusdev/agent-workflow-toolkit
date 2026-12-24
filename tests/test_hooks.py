@@ -158,6 +158,17 @@ class ReviewRegressionTests(HookCase):
         for keep in ("/opt/policy", "--token=[redacted]", "--mode=strict", "plain"):
             self.assertIn(keep, line)
 
+    def test_no_part_of_a_secret_shaped_argument_is_printed(self):
+        stem = "A" * 20 + "pwd" + "B" * 19  # 'pwd' inside a long run: the key part is secret too
+        args = [stem + "==", "--x=" + stem + "==", "K=" + stem, "--k=" + stem + "==",
+                "short=" + "C" * 28 + "==", stem + "=v"]
+        line = h.describe_dry({"name": "p", "event": "pre-launch", "timeout_seconds": 10,
+                               "argv": ["/opt/policy", *args, "plain"]})
+        for frag in ("A" * 6, "B" * 6, "C" * 6):
+            self.assertNotIn(frag, line)
+        self.assertIn("K=[redacted]", line)
+        self.assertIn("plain", line)
+
     def test_names_refuse_a_trailing_newline(self):
         doc = {"version": 1, "hooks": [{"name": "pol\n", "event": "pre-launch",
                                         "argv": ["/opt/policy"]}]}
