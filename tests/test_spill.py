@@ -921,6 +921,41 @@ class Issue102(unittest.TestCase):
                 s.feed(b"1;" * 32768)
                 self.assertLessEqual(len(s._buf), wfspill.LINE_HOLD)
 
+    STRINGS = ((b"\x1b]", b"\x07"), (b"\x1b]", b"\xc2\x9c"), (b"\xc2\x9d", b"\xc2\x9c"),
+               (b"\x1bP", b"\xc2\x9c"), (b"\xc2\x90", b"\xc2\x9c"), (b"\x1bX", b"\xc2\x9c"),
+               (b"\xc2\x98", b"\xc2\x9c"), (b"\x1b^", b"\xc2\x9c"), (b"\xc2\x9e", b"\xc2\x9c"),
+               (b"\x1b_", b"\xc2\x9c"), (b"\xc2\x9f", b"\xc2\x9c"))
+    VISIBLE = "ERROR \u00e9\u4e2d\U0001F600"
+
+    def test_st_split_at_the_hold_boundary(self):
+        hold = wfspill.LINE_HOLD
+        for op, term in self.STRINGS:
+            for fills in (1, 2, 3):
+                # the payload ends so that the first byte of the terminator is the last
+                # byte of a fill (and neighbours, so every alignment is hit)
+                for adj in (-3, -2, -1, 0, 1, 2):
+                    n = fills * hold - len(op) - len(term) + (1 if len(term) == 2 else 0) + adj
+                    for tail in (b"", b"\nnext\n"):
+                        d = op + b"S" * n + term + self.VISIBLE.encode() + tail
+                        want = self.VISIBLE + ("\nnext\n" if tail else "")
+                        for step in (1000, 4096, hold, len(d)):
+                            self.assertEqual(self.san(d, step), want, (op, term, fills, adj, step))
+
+
+class Issue102Exec(SpillBase):
+    def test_st_split_inline_and_saved(self):
+        hold = wfspill.LINE_HOLD
+        visible = Issue102.VISIBLE
+        for op, term in Issue102.STRINGS[:5]:
+            raw = op + b"S" * (hold - len(op) - 1) + term + visible.encode() + b"\nnext\n"
+            body = f"import sys;sys.stdout.buffer.write({raw!r});sys.stdout.flush()"
+            code, out = self.exec(body)
+            self.assertEqual(out, visible + "\nnext\n", (op, term))
+            before = set(self.logs())
+            self.exec("for i in range(5000): print('line', i)\n" + body)
+            log = (set(self.logs()) - before).pop().read_text()
+            self.assertIn(visible + "\nnext\n", log, (op, term))
+
 
 needs_fd = unittest.skipUnless(wf._PRUNE_FD, "no descriptor-relative calls: --apply is refused here")
 

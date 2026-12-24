@@ -185,7 +185,11 @@ class Sanitizer:
                 text = self._buf.decode("utf-8", "surrogateescape")  # one byte, one character
                 cut_at, keep = self._split(text)
                 if keep:
-                    self._buf[:] = text[:keep].encode("utf-8", "surrogateescape")
+                    # keep the incomplete character at the end too: it may be the C2 of an
+                    # ST (C2 9C) split here, which must still end the string
+                    raw = bytes(self._buf)
+                    self._buf[:] = (text[:keep].encode("utf-8", "surrogateescape")
+                                    + raw[len(whole_chars(raw)):])
                     continue
                 head = text[:cut_at].encode("utf-8", "surrogateescape")
                 out.append(sanitize(head)[:-1])
