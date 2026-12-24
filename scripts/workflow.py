@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import threading
 import copy
 import datetime as dt
 import difflib
@@ -38,6 +39,7 @@ sys.dont_write_bytecode = True  # importing the package must not write __pycache
 try:
     import wfbudget  # noqa: E402
     import wfcontext  # noqa: E402
+    import wfdiscover  # noqa: E402
     import wfowner  # noqa: E402
     import wfpcache  # noqa: E402
     import wfreport  # noqa: E402
@@ -3495,6 +3497,240 @@ def cmd_prune_artifacts(args, env: dict, home: Path) -> int:
             os.close(dfd)
 
 
+class _Capped(bytes):
+    """stdout read up to a cap; `truncated` says git had more."""
+    truncated = False
+
+
+DISCOVER_CALL_CAP = 64 * 1024 * 1024  # any git call of discover that has no cap of its own
+DISCOVER_ERR_CAP = 64 * 1024
+
+
+def _discover_run(argv: list, env: dict, input: bytes | None, cap: int, step: str,
+                  ok: tuple) -> _Capped:
+    """Run git, reading at most `cap` bytes of stdout (and 64 KiB of stderr) as it arrives: past
+    the cap git is killed and the result is marked truncated, so a huge output is never held."""
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE if input is not None
+                                else subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env)
+    except OSError as exc:
+        raise Refused(f"cannot run git {step}: {_visible(str(exc))}") from None
+    box = {"out": bytearray(), "err": bytearray(), "over": False}
+
+    def pump(stream, key, limit):
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    return
+                room = limit - len(box[key])
+                box[key] += chunk[:max(room, 0)]
+                if len(chunk) > room and key == "out":
+                    box["over"] = True
+                    proc.kill()
+                    return
+        except (OSError, ValueError):
+            pass
+
+    def feed():
+        try:
+            proc.stdin.write(input)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+    threads = [threading.Thread(target=pump, args=(proc.stdout, "out", cap), daemon=True),
+               threading.Thread(target=pump, args=(proc.stderr, "err", DISCOVER_ERR_CAP),
+                                daemon=True)]
+    if input is not None:
+        threads.append(threading.Thread(target=feed, daemon=True))
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + GIT_STAMP_TIMEOUT
+    for t in threads:
+        t.join(max(deadline - time.monotonic(), 0))
+    if any(t.is_alive() for t in threads):
+        proc.kill()
+        proc.wait()
+        raise Refused(f"git {step} timed out after {GIT_STAMP_TIMEOUT}s; no manifest was built")
+    try:
+        proc.wait(max(deadline - time.monotonic(), 0.01))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        raise Refused(f"git {step} timed out after {GIT_STAMP_TIMEOUT}s; no manifest was built") from None
+    for stream in (proc.stdout, proc.stderr):
+        with contextlib.suppress(OSError):
+            stream.close()
+    out = _Capped(bytes(box["out"]))
+    out.truncated = box["over"]
+    if box["over"]:
+        return out
+    if proc.returncode not in ok:
+        err = bytes(box["err"]).decode("utf-8", "replace").strip().splitlines()[:1]
+        raise Refused(f"git {step} failed (exit {proc.returncode}"
+                      + (f": {_visible(err[0][:200])}" if err else "") + "); no manifest was built")
+    return out
+
+
+def _discover_git(top, *argv: str, input: bytes | None = None, ok: tuple = (0,),
+                  cap: int | None = None, env: dict | None = None) -> bytes:
+    """stdout of one local-only git call for `discover` (NUL-separated output where git has -z);
+    Refused naming the step on a timeout or an exit code outside `ok`: a manifest is never
+    printed from a failed step. `cap` bounds what is read: past it the bytes returned have
+    `.truncated` set; a call with no cap of its own is refused instead of cut."""
+    step = argv[0]
+    out = _discover_run(["git", "-C", str(top), "--no-optional-locks", *argv],
+                        env=_local_git_env() if env is None else env, input=input,
+                        cap=cap or DISCOVER_CALL_CAP, step=step, ok=ok)
+    if out.truncated and cap is None:
+        raise Refused(f"git {step} printed more than {DISCOVER_CALL_CAP >> 20} MiB; no manifest "
+                      "was built")
+    return out
+
+
+def _save_artifact(home: Path, env: dict, name: str, data: bytes) -> Path:
+    """Write `data` as the private artifact `name` (state dir, 0600); OSError when it cannot."""
+    adir = Path(os.path.abspath(_artifacts_dir(home, env)))
+    fd, tmp = _open_spool(adir, name)
+    try:
+        _write_all(fd, data)
+        os.fsync(fd)
+    except OSError:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+    os.close(fd)
+    path = adir / f"{name}.log"
+    try:
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+    return path
+
+
+def cmd_discover(args, env: dict, home: Path) -> int:
+    """Read-mostly: a bounded manifest of the files to read first for a task, from paths, a diff
+    base and fixed-string queries. Git runs under the local-only environment and nothing else is
+    executed; the only write is the overflow artifact under the state directory."""
+    for flag in ("max_files", "max_lines", "max_bytes"):
+        if getattr(args, flag) < 1:
+            raise Refused(f"--{flag.replace('_', '-')} must be at least 1")
+    if not (args.path or args.base is not None or args.query):
+        raise Refused("no seeds; pass at least one of --path, --base or --query")
+    if args.base is not None and (not args.base or args.base.startswith("-")
+                                  or any(c.isspace() or not c.isprintable() for c in args.base)):
+        raise Refused("--base must be a ref name")
+    for q in args.query:
+        if not q or not q.isprintable():
+            raise Refused("--query must be non-empty text on one line")
+    repo = Path(args.repo).expanduser().resolve()
+    top = git_toplevel(repo)
+    if not top:
+        raise Refused(f"{_visible(str(repo))} is not inside a git work tree")
+    top = os.path.realpath(top)
+
+    cpath = (None if args.no_cache else
+             wfdiscover.cache_file(state_dir(home, env), top))  # --no-cache: neither read nor write
+
+    def diff_git(*argv):
+        # compares with the working tree: a filter in this checkout's config is refused, and so
+        # is a populated submodule (git would open it and run what its own config names)
+        env2 = _own_git_env(top)
+        def index_listing(t):
+            raw = _discover_git(t, "ls-files", "--stage", "-z", env=env2,
+                                cap=wfdiscover.LISTING_BYTES)
+            if raw.truncated:  # an unread rest could hold a populated submodule: refuse
+                raise Refused("the index listing passed "
+                              f"{wfdiscover.LISTING_BYTES >> 20} MiB; the submodules could not "
+                              "be checked, so no manifest was built")
+            return raw
+        _refuse_populated_submodules(top, env2, index_listing)
+        return _discover_git(top, argv[0], "--ignore-submodules=dirty", *argv[1:], env=env2)
+    try:
+        m = wfdiscover.build(top, str(repo), lambda *a, **k: _discover_git(top, *a, **k), diff_git,
+                             args.path, args.base, args.query, env.get("PATH"),
+                             dependents=args.dependents, cache_path=cpath)
+    except wfdiscover.DiscoverError as exc:
+        raise Refused(str(exc)) from None
+    name = wfspill.artifact_name(dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
+                                 "discover", os.urandom(3).hex())
+    total = len(m["files"])
+    apath = str(Path(os.path.abspath(_artifacts_dir(home, env))) / f"{name}.log")
+
+    def save(full: bytes):
+        """(artifact path or None, warning or None)."""
+        try:
+            _save_artifact(home, env, name, full)
+            return apath, None
+        except OSError as exc:
+            return None, f"full manifest was NOT saved ({_printable(str(exc))[:60]})"
+    if args.json:
+        pub = {k: v for k, v in m.items() if k not in ("unprintable", "seed")}
+        pub["files"] = [{k: v for k, v in f.items() if k != "seed"} for f in m["files"]]
+
+        def dump(obj):
+            return json.dumps(obj, separators=(",", ":"))
+
+        def size(obj):
+            return len(dump(obj).encode("utf-8"))
+        lists = ("files", "docs", "not_found", "notes")
+
+        def build(cuts: dict, artifact, warning):
+            """The whole documented object: every key of v1, the lists cut as `cuts` says."""
+            o = {**pub, **{k: pub[k][:n] for k, n in cuts.items()}}
+            o["truncated"] = total - len(o["files"])
+            o["artifact"] = artifact
+            if warning:
+                o["warning"] = warning
+            return o
+        full_cuts = {k: len(pub[k]) for k in lists}
+        full_cuts["files"] = min(total, args.max_files)
+        cuts = dict(full_cuts)
+        smallest = {k: 0 for k in lists}
+        if total <= args.max_files and size(build(cuts, None, None)) <= args.max_bytes:
+            print(dump(build(cuts, None, None)))
+            return OK
+        # something is cut: the artifact (the whole object) holds all of it, and its path or a
+        # warning is part of what must fit
+        floor = size(build(smallest, apath, None))
+        if floor > args.max_bytes:
+            raise Refused(f"--json needs at least {floor} bytes for this repository (every list "
+                          f"emptied, the full manifest in an artifact); --max-bytes is "
+                          f"{args.max_bytes}")
+        path, warning = save(dump({**pub, "artifact": apath, "truncated": 0}).encode("utf-8")
+                             + b"\n")
+        # drop, in this order, whatever does not fit; halve the files, then one item at a time
+        for key in lists:
+            while size(build(cuts, path, warning)) > args.max_bytes and cuts[key]:
+                cuts[key] = cuts[key] // 2 if key == "files" else cuts[key] - 1
+        out = build(cuts, path, warning)
+        if size(out) > args.max_bytes:  # only a long warning can still make it too big
+            out = build(smallest, path, warning[:20] if warning else None)
+        if size(out) > args.max_bytes:
+            raise Refused(f"--json needs at least {size(out)} bytes for this repository; "
+                          f"--max-bytes is {args.max_bytes}")
+        print(dump(out))
+        return OK
+    text, spilled, shown, clipped = wfdiscover.render(m, args.max_files, args.max_lines,
+                                                      args.max_bytes)
+    sys.stdout.write(text)
+    if spilled:
+        path, warning = save(wfdiscover.render(m, None, None, None, full=True)[0].encode("utf-8"))
+        note = f"{shown} of {total} files shown" + ("; some lines shortened" if clipped else "")
+        if path:
+            print(f"[aw discover] {note}; full manifest: {_printable(path)} (aw inspect {name})")
+        else:
+            print(f"[aw discover] WARNING: {warning}; {note}")
+    sys.stdout.flush()
+    return OK
+
+
 def cmd_report(args, env: dict, home: Path) -> int:
     """Read-only: launch counts per profile from the ledgers; nothing is estimated."""
     ledgers_dir = _budget_dir(home, env) / "ledgers"
@@ -4108,14 +4344,15 @@ def _own_git_env(top) -> dict:
     return _git_env(_GIT_BASE_CONFIG)
 
 
-def _refuse_populated_submodules(cwd, env: dict) -> None:
+def _refuse_populated_submodules(cwd, env: dict, ls_files=None) -> None:
     """Refuse (Refused) a checkout with a populated submodule: an index entry of mode 160000
     whose directory holds a checkout of its own (a `.git` inside). git status descends into one,
     reads its config and runs a filter that config names, which _refuse_local_filters (it reads
     this checkout's config only) cannot see; accepting its dirty or moved state unread would
     vouch for what nobody looked at. A submodule that is not initialized (an empty directory)
     is never opened and verifies. ls-files reads the index and does not descend; a listing that
-    cannot be read refuses."""
+    cannot be read refuses. `ls_files(top)` replaces the plain ls-files call (discover passes its
+    capped runner; it raises Refused itself, an over-cap listing included)."""
     def fail(why):
         return Refused(f"cannot read the submodules of {_visible(cwd)} ({why}); nothing was "
                        "verified.")
@@ -4123,11 +4360,15 @@ def _refuse_populated_submodules(cwd, env: dict) -> None:
     if r is None or r.returncode != 0:
         raise fail("not a git checkout")
     top = os.fsdecode(r.stdout[:-1] if r.stdout.endswith(b"\n") else r.stdout)
-    r = _own_git(top, "ls-files", "--stage", "-z", env=env)
-    if r is None or r.returncode != 0:
-        raise fail("git ls-files failed")
+    if ls_files is not None:
+        listing = ls_files(top)
+    else:
+        r = _own_git(top, "ls-files", "--stage", "-z", env=env)
+        if r is None or r.returncode != 0:
+            raise fail("git ls-files failed")
+        listing = r.stdout
     found = []
-    for entry in r.stdout.split(b"\0"):
+    for entry in listing.split(b"\0"):
         meta, _, rel = entry.partition(b"\t")
         if meta.startswith(b"160000 ") and os.path.lexists(
                 os.path.join(os.fsencode(top), rel, b".git")):
@@ -8046,6 +8287,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--grep", metavar="PATTERN", help="regular expression to match")
     p.add_argument("--max-matches", type=int, default=wfspill.INSPECT_DEFAULT_MATCHES)
     p.add_argument("--ignore-case", action="store_true")
+    p = common(sub.add_parser("discover", help="list the files to read first for a task, from "
+                                               "paths, a diff base and queries; bounded, "
+                                               "read-only apart from an overflow artifact"),
+               targets=False)
+    p.add_argument("repo", nargs="?", default=".", help="a directory inside the git work tree "
+                   "(default: .)")
+    p.add_argument("--path", action="append", default=[], metavar="P",
+                   help="a file or directory, relative to REPO (repeatable)")
+    p.add_argument("--base", metavar="REF", help="files changed since the merge base with REF, "
+                   "plus untracked files")
+    p.add_argument("--query", action="append", default=[], metavar="TEXT",
+                   help="a fixed string to search for (repeatable, OR; write --query=-x when it "
+                        "starts with a dash)")
+    p.add_argument("--max-files", type=int, default=40, help="rows to print (default: %(default)s)")
+    p.add_argument("--max-lines", type=int, default=wfspill.DEFAULT_MAX_LINES,
+                   help="print up to this many lines (default: %(default)s)")
+    p.add_argument("--max-bytes", type=int, default=wfspill.DEFAULT_MAX_BYTES,
+                   help="print up to this many bytes (default: %(default)s)")
+    p.add_argument("--dependents", action="store_true",
+                   help="also list the files that directly import a seed (reads every source "
+                        "file once; memoized in a cache under the state directory)")
+    p.add_argument("--no-cache", action="store_true",
+                   help="with --dependents: neither read nor write the inventory cache")
+    p.add_argument("--json", action="store_true", help="print one JSON object")
     p = common(sub.add_parser("prune-artifacts", allow_abbrev=False,
                               help="remove exec artifacts older than DAYS (only with --apply; "
                                    "no backup)"), targets=False)
@@ -8209,6 +8474,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
             return cmd_claude_settings(args, env, home, args.cmd.split("-")[0])
         handler = {"check-global": cmd_check_global, "backups": cmd_backups,
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
+                   "discover": cmd_discover,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
                    "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "prune-artifacts": cmd_prune_artifacts, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
                    "review": cmd_review, "review-gate": cmd_review_gate,
