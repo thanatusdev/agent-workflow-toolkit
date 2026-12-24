@@ -55,7 +55,7 @@ Give file, line, failure scenario and evidence (code read or command output); a 
 **Takeover**
 ```
 Take over task <ID>. Read the task record, <TASK>, and its latest handoff, and check out the branch at the HEAD recorded there.
-Confirm the state with `git status` and the listed checks before you continue. Don't redo finished work.
+Confirm the state with `git status` and the listed checks, then, before you edit, record the takeover as the task-handoff skill says: a `## Takeover` comment on the issue, or a section appended to `HANDOFF.md` for a local task, naming the HEAD you read now (the old session waits for one newer than any before your launch). Don't redo finished work.
 Continue from the pending actions. Report with <REPORT>.
 ```
 
