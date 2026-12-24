@@ -4195,7 +4195,7 @@ class WorkflowValidateTests(Base):
         self.assertEqual(self.errors(data), ["planned launches 4 exceed the cap 2"])
 
     def test_schema_shape_errors(self):
-        self.assertIn("version must be 1, got 2", self.errors({"version": 2, "tasks": [wf_task("a")]}))
+        self.assertIn("version must be 1 or 2, got 3", self.errors({"version": 3, "tasks": [wf_task("a")]}))
         self.assertIn("task a: unknown field 'x'", self.errors(wf_data(wf_task("a", x=1))))
         self.assertTrue(self.errors(wf_data(wf_task("a", files=["../etc/passwd"]))))
         self.assertTrue(self.errors(wf_data(wf_task("a", retry={"max_attempts": 9}))))

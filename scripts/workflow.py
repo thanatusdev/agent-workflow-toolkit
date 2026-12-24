@@ -7235,7 +7235,7 @@ def _load_workflow(args) -> dict:
         errors = exc.errors
     if errors:
         raise Refused(f"{_plain(path)} is not a valid workflow:\n" + "\n".join(f"  - {e}" for e in errors))
-    return data
+    return wfgraph.expand.expand(data)  # version 2 becomes plain tasks; version 1 is unchanged
 
 
 def cmd_validate(args, env: dict, home: Path) -> int:
