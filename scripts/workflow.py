@@ -42,6 +42,8 @@ try:
     import wfdiscover  # noqa: E402
     import wfowner  # noqa: E402
     import wfpcache  # noqa: E402
+    import wfmetrics  # noqa: E402
+    import wfmstore  # noqa: E402
     import wfreport  # noqa: E402
     import wfspill  # noqa: E402
     import wfgraph  # noqa: E402
@@ -4019,17 +4021,249 @@ def cmd_discover(args, env: dict, home: Path) -> int:
     return OK
 
 
+REPORT_FILTERS = ("project", "task", "provider", "model", "role", "profile")
+REPORT_METRICS_FLAGS = (*REPORT_FILTERS, "by", "since", "until")
+
+
+def _report_date(flag: str, text: str) -> str:
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        raise Refused(f"{flag} must be a date as YYYY-MM-DD")
+    try:
+        return dt.date.fromisoformat(text).isoformat()
+    except ValueError:
+        raise Refused(f"{flag} must be a date as YYYY-MM-DD")
+
+
+def _report_metrics(args, env: dict, home: Path, ledgers: list) -> int:
+    """The metrics view: events from the local store plus launches from the ledgers. Read-only."""
+    keys = [k for part in (args.by or "").split(",") for k in [part.strip()] if part]
+    if args.by is not None and not keys:
+        raise Refused("--by needs at least one key")
+    for k in keys:
+        if k not in wfmetrics.GROUP_KEYS:
+            raise Refused(f"--by key must be one of {', '.join(wfmetrics.GROUP_KEYS)}")
+    lead = "day" if args.daily else "week" if args.weekly else None
+    if lead and lead not in keys:
+        keys.insert(0, lead)
+    if len(set(keys)) != len(keys):
+        raise Refused("--by repeats a key")
+    filters = {}
+    for k in REPORT_FILTERS:
+        v = getattr(args, k)
+        if v is None:
+            continue
+        if k == "task":
+            v = worktree_name(v)
+        if k == "provider":
+            ok = v in wfmetrics.PROVIDERS
+        elif k == "role":
+            ok = v in wfmetrics.ROLES
+        elif k == "profile":
+            ok = v in wfmetrics.PROFILES
+        elif k == "project":
+            ok = any(wfmetrics.PATTERNS[n].fullmatch(v) for n in ("project", "project_name"))
+        else:
+            ok = bool(wfmetrics.PATTERNS[k].fullmatch(v))
+        if not ok or wfmetrics._secret(v):
+            raise Refused(f"--{k} does not match its pattern or known values")
+        filters[k] = v
+    since = _report_date("--since", args.since) if args.since else None
+    until = _report_date("--until", args.until) if args.until else None
+    today = dt.datetime.now(dt.timezone.utc).date()
+    if since is None and lead == "day":
+        since = (today - dt.timedelta(days=13)).isoformat()  # 14 UTC days, today included
+    elif since is None and lead == "week":
+        since = (today - dt.timedelta(days=today.weekday() + 49)).isoformat()  # this ISO week and the 7 before it: 8 weeks
+    if since and until and since > until:
+        raise Refused("--since is after --until")
+    try:
+        events = wfmstore.read(state_dir(home, env), time.time())
+    except (wfmetrics.MetricsError, wfmstore.StoreError) as exc:
+        raise Refused(str(exc)) from None
+    launches = wfreport.ledger_launches(ledgers, worktree_name)
+    rows = wfreport.aggregate(events, launches, keys, filters, since, until)
+    period = {"since": since, "until": until}
+    if args.json:
+        print(json.dumps(wfreport.metrics_json(rows, keys, period), indent=2, sort_keys=True))
+    else:
+        print("\n".join(_visible(x) for x in wfreport.render_metrics(rows, keys, period)))
+    return OK
+
+
 def cmd_report(args, env: dict, home: Path) -> int:
-    """Read-only: launch counts per profile from the ledgers; nothing is estimated."""
+    """Read-only: launch counts per profile from the ledgers (the legacy view, byte-identical
+    without flags), or with any metrics flag the local metrics store plus the ledgers."""
     ledgers_dir = _budget_dir(home, env) / "ledgers"
-    docs = []
+    docs, named = [], []
     for f in sorted(ledgers_dir.glob("*.json")) if ledgers_dir.is_dir() else []:
         try:
-            docs.append(json.loads(f.read_text(encoding="utf-8")))
+            doc = json.loads(f.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            docs.append(None)
+            doc = None
+        docs.append(doc)
+        named.append((f.name, doc))
+    if args.daily or args.weekly or args.json or any(
+            getattr(args, k) is not None for k in REPORT_METRICS_FLAGS):
+        return _report_metrics(args, env, home, named)
     print("\n".join(wfreport.render(wfreport.summarize(docs))))
     return OK
+
+
+def _metrics_number(flag: str, text: str, integer: bool):
+    """A numeric flag value; a bad one is refused by flag name, never echoed."""
+    try:
+        return int(text) if integer else float(text)
+    except ValueError:
+        raise Refused(f"{flag} must be {'an integer' if integer else 'a number'}")
+
+
+def cmd_metrics(args, env: dict, home: Path) -> int:
+    """Record one local metrics event entered by a person (nothing is estimated or read from a
+    provider). A dry run without --apply; the event is refused whole by wfmetrics.check_event."""
+    state = state_dir(home, env)
+    now = time.time()
+    try:
+        flags = {k: getattr(args, k) for k in (*wfmetrics.COUNTS, "duration_min", "usage_delta",
+                 "billable", "usage_unit", "billable_unit", "validation", "model", "role",
+                 "profile", "at") if getattr(args, k, None) is not None}
+        if not args.task:
+            if flags or args.provider or args.repo or args.apply or args.transcript:
+                raise Refused("--task is required to record an event")
+            events = wfmstore.read(state, now)
+            print(f"metrics store: {_visible(str(state.joinpath(*wfmstore.PATH_PARTS)))}")
+            print(f"events: {len(events)}")
+            print(f"schema v{wfmetrics.VERSION}")
+            return OK
+        if args.transcript:
+            return _metrics_transcript(args, flags, state, now)
+        if not args.provider:
+            raise Refused("--provider is required to record an event")
+        ev = {"v": wfmetrics.VERSION, "task": worktree_name(args.task), "provider": args.provider}
+        if args.at is not None:
+            at = wfbudget._parse_time(args.at)
+            if at is None:
+                raise Refused("--at is not an ISO 8601 time")
+            ev["at"] = at
+        else:
+            ev["at"] = now
+        root = _repo_root(Path(args.repo) if args.repo else None)
+        ev["project"] = _repo_tag(root)
+        name = wfmetrics.safe_name(root.name) if root is not None else None
+        if name:
+            ev["project_name"] = name
+        for k in ("model", "role", "profile", "validation", "usage_unit", "billable_unit"):
+            if flags.get(k) is not None:
+                ev[k] = flags[k]
+        for k in wfmetrics.COUNTS:
+            if k in flags:
+                ev[k] = _metrics_number("--" + k.replace("_", "-"), flags[k], True)
+        for k in ("usage_delta", "billable"):
+            if k in flags:
+                ev[k] = _metrics_number("--" + k.replace("_", "-"), flags[k], False)
+        if "duration_min" in flags:
+            mins = _metrics_number("--duration-min", flags["duration_min"], False)
+            ev["duration_s"] = mins * 60
+        wfmetrics.check_event(ev, now)
+        if not args.apply:
+            print("event: " + _visible(" ".join(f"{k}={ev[k]}" for k in sorted(ev))))
+            print("dry run: nothing written (rerun with --apply)")
+            return CHANGES
+        path = wfmstore.append(state, [ev], now)
+        print(f"recorded 1 event in {_visible(str(path))}")
+        return OK
+    except (wfmetrics.MetricsError, wfmstore.StoreError) as exc:
+        raise Refused(str(exc)) from None
+
+
+def _metrics_transcript(args, flags: dict, state: Path, now: float) -> int:
+    """`aw metrics --transcript PATH`: one event per (model, UTC day) from a Claude transcript.
+    Only counts, model names and times are read; message text never is."""
+    if args.provider not in (None, "claude"):
+        raise Refused("--transcript reads a Claude Code transcript: use --provider claude")
+    banned = [k for k in flags if k in wfmetrics.COUNTS and k != "rework"] + [
+        k for k in ("duration_min", "usage_delta", "billable", "usage_unit", "billable_unit",
+                    "model", "at") if k in flags]
+    if banned:
+        raise Refused("--transcript measures tokens, requests, peak context, duration, model and "
+                      "time itself: drop " + ", ".join("--" + k.replace("_", "-")
+                                                        for k in banned))
+    path = Path(args.transcript).expanduser()
+    try:
+        with open(path, "rb") as fh:
+            parsed = wfpcache.parse(fh)
+    except OSError as exc:
+        raise Refused(f"cannot read the transcript: {_visible(exc.strerror or 'error')}") \
+            from None
+    if not parsed["calls"]:
+        raise Refused("the transcript has no usage records to ingest")
+    base = {"v": wfmetrics.VERSION, "task": worktree_name(args.task), "provider": "claude",
+            "at": now}
+    root = _repo_root(Path(args.repo) if args.repo else None)
+    base["project"] = _repo_tag(root)
+    name = wfmetrics.safe_name(root.name) if root is not None else None
+    if name:
+        base["project_name"] = name
+    try:
+        key = parsed["session"] or str(path.resolve())
+    except OSError:
+        key = str(path)
+    events = wfmetrics.from_transcript(parsed, base, key)
+    extra = {k: flags[k] for k in ("role", "profile", "validation") if k in flags}
+    if "rework" in flags:
+        extra["rework"] = _metrics_number("--rework", flags["rework"], True)
+    events[0].update(extra)  # on the first event only, so they are not counted per model or day
+    for ev in events:
+        wfmetrics.check_event(ev, now)
+    totals: dict = {}
+    for ev in events:
+        t = totals.setdefault(ev["model"], [0, 0, 0])
+        if "raw_tokens" in ev:
+            t[0] += ev["raw_tokens"]
+        else:
+            t[2] += 1
+        t[1] += ev["requests"]
+    print(f"transcript: {len(events)} event(s) from {sum(t[1] for t in totals.values())} call(s)")
+    for model in sorted(totals):
+        raw, calls, gaps = totals[model]
+        print(_visible(f"  {model}: " + (f"{raw} raw tokens" if not gaps else
+                       f"raw tokens {wfmetrics.NOT_MEASURED} in {gaps} event(s)")
+                       + f" in {calls} calls"))
+    if not args.apply:
+        print("dry run: nothing written (rerun with --apply)")
+        return CHANGES
+    dest = wfmstore.append(state, events, now)
+    print(f"recorded {len(events)} event(s) in {_visible(str(dest))}; ingesting the same "
+          "transcript again replaces these buckets in reports")
+    return OK
+
+
+def _metrics_task_event(home: Path, env: dict, checkout: str | None, tid: str, agent: str,
+                        role: str | None, model: str | None, status: str, attempts: int,
+                        launched_at: float | None) -> None:
+    """Record one automatic event when a `workflow run --apply` task ends: `validation` pass or
+    fail, `rework` (attempts beyond the first) and wall-clock `duration_s` from its launch
+    (waiting for the answer included). Counts and a verdict only; a failed write never fails the
+    run, it prints a note."""
+    try:
+        now = time.time()
+        ev = {"v": wfmetrics.VERSION, "at": now, "task": worktree_name(tid), "provider": agent,
+              "validation": "pass" if status == "done" else "fail",
+              "rework": max(attempts - 1, 0)}
+        if model:
+            ev["model"] = model
+        if role:
+            ev["role"] = role
+        root = _repo_root(Path(checkout)) if checkout else None
+        ev["project"] = _repo_tag(root)
+        name = wfmetrics.safe_name(root.name) if root is not None else None
+        if name:
+            ev["project_name"] = name
+        if launched_at is not None:
+            ev["duration_s"] = max(now - launched_at, 0.0)
+        wfmetrics.check_event(ev, now)
+        wfmstore.append(state_dir(home, env), [ev], now)
+    except (wfmetrics.MetricsError, wfmstore.StoreError, OSError, Refused) as exc:
+        print(f"note: metrics not recorded ({_visible(exc)})")
 
 
 START_MODELS = {"claude": "opusplan"}  # start's default when no --model: plan on Opus, build on Sonnet
@@ -6958,7 +7192,9 @@ def _task_launch(t: dict, worktree: str | None, ctx: dict | None = None,
             notes.append("effort " + status.replace("not passed, ", "not passed: "))
     cmd = _launch_cmd(selector, r["agent"], r["model"], effort, _task_prompt(t, by_id, worktree, where), json_out=True)
     return {"id": t["id"], "agent": r["agent"], "cmd": cmd, "notes": notes,
-            "role": TASK_BUDGET_ROLES.get(t.get("role"), "implementer")}
+            "role": TASK_BUDGET_ROLES.get(t.get("role"), "implementer"),
+            # the model orca was told to use for a task that pins one; none when it was dropped
+            "pinned_model": r["model"] if t.get("model") else None}
 
 
 def _host_state(env: dict) -> dict:
@@ -7710,6 +7946,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         if store:
             store.record(state, sched.status, sched.attempts)
 
+    ran: set = set()  # tasks an agent was launched for (this run or a recovered one)
+    launched_at: dict = {}  # tid -> time of this run's launch, for the metrics event's duration
     why: dict = {}  # tid -> why the last failed attempt failed (verification, timeout, ...)
     commits: dict = {}  # tid -> the commit a verified claim covered
 
@@ -7728,6 +7966,13 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         elif store and not ok:
             state["tasks"][tid]["failure"] = why.get(tid) or "the agent reported failed"
         persist()
+        if args.apply and store and tid in ran and res in ("done", "failed"):
+            _metrics_task_event(
+                home, env, bases.get(tid), tid,
+                (state["tasks"][tid].get("agent") or (launches.get(tid) or {}).get("agent") or ""),
+                tasks[tid].get("role"), (launches.get(tid) or {}).get("pinned_model"), res,
+                sched.attempts[tid],
+                launched_at.get(tid))
         return res
 
     def control() -> str | None:
@@ -7866,6 +8111,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         for tid in sorted(recover or {}):
             j = recover[tid]
             ref, session, unsure_t = j.get("reference"), j.get("session", True), j.get("state") != "launched"
+            if j.get("state") != "refused":
+                ran.add(tid)
             if j.get("state") == "refused":  # a definite refusal, saved before the crash: no agent
                 print(f"{tid}: its launch was refused before the run stopped")
                 print(f"{tid}: {finish_task(tid, False, retry=False)}")
@@ -8046,6 +8293,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             launched_in[tid] = f"path:{Path(pin.top).resolve()}"
             if store:  # the provider outlives the journal: a retry, pause or resume stays on it
                 state["tasks"][tid]["agent"] = ln["agent"]
+            ran.add(tid)
+            launched_at[tid] = time.time()
             journal(tid, state="launching", cmd=ln["cmd"], selector=launched_in[tid],
                     cwd=str(base), depth=_budget_depth(ctx)[0],
                     host=_host_key(env), attempt=sched.attempts[tid], operation_id=None,
@@ -8073,6 +8322,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                     sched.held.add(tid)
                 else:
                     print(f"{tid}: launch failed: {_visible(exc)}")
+                    ran.discard(tid)  # a refused launch ran nothing
                     if getattr(exc, "not_started", False):  # orca never ran: give the slot back
                         ledger = _release_slot(ctx, scope, ledger)
                     why[tid] = f"launch refused: {_visible(exc)}"
@@ -8380,6 +8630,13 @@ class _AwParser(argparse.ArgumentParser):
     """Options added after the first release are matched by their full name only, so an
     abbreviation that was unique before (`route --a`, `start --pr`) stays unique."""
     exact_only: frozenset = frozenset()
+    quiet = False  # metrics and report: a parse error never repeats anything the user typed
+
+    def error(self, message):
+        if not self.quiet:
+            super().error(message)
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}: error: invalid arguments (values are not shown; see --help)\n")
 
     def _get_option_tuples(self, option_string):
         return [t for t in super()._get_option_tuples(option_string)
@@ -8390,6 +8647,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap = _AwParser(prog="workflow.py", description=__doc__.split("\n\n")[0])
     ap.add_argument("--version", action="version", version=TOOLKIT_VERSION)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    ap.subparser_for = lambda name: sub.choices[name]
 
     def common(p, targets=True):
         p.add_argument("--home", help="home directory to use (default: $HOME)")
@@ -8689,9 +8947,44 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--older-than", type=int, required=True, metavar="DAYS",
                    help="whole days, at least 1; compared with the file's mtime")
     p.add_argument("--apply", action="store_true", help="remove them (default: dry run)")
-    common(sub.add_parser("report", help="launch counts per budget profile from the local "
-                                         "ledgers; tokens and cost print as not measured"),
-           targets=False)
+    p = common(sub.add_parser("report", allow_abbrev=False, help="launch counts per budget "
+                              "profile from the local ledgers; tokens and cost print as not "
+                              "measured. --daily, --weekly, --by or a filter: the metrics view"),
+               targets=False)
+    p.quiet = True
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--daily", action="store_true", help="metrics per UTC day (last 14 days)")
+    g.add_argument("--weekly", action="store_true", help="metrics per ISO week (last 8 weeks)")
+    p.add_argument("--by", help="comma list of: " + ", ".join(wfmetrics.GROUP_KEYS))
+    for k in REPORT_FILTERS:
+        p.add_argument("--" + k, help=f"only this {k}" + (" (8 hex digits or name)"
+                                                          if k == "project" else ""))
+    p.add_argument("--since", help="first UTC day, YYYY-MM-DD")
+    p.add_argument("--until", help="last UTC day, YYYY-MM-DD (inclusive)")
+    p.add_argument("--json", action="store_true", help="the metrics view as JSON")
+    p = common(sub.add_parser("metrics", allow_abbrev=False, help="record one local metrics "
+                              "event typed in by a person (dry run without --apply); no "
+                              "--task shows the store"), targets=False)
+    p.quiet = True
+    p.add_argument("--task", help="task id, e.g. 62 or #62")
+    p.add_argument("--provider", help="claude, codex, antigravity or gemini")
+    p.add_argument("--model")
+    p.add_argument("--role")
+    p.add_argument("--profile")
+    p.add_argument("--repo", help="repository whose id and name label the event (default: cwd)")
+    p.add_argument("--at", metavar="ISO8601", help="event time (default: now; naive is UTC)")
+    for key in wfmetrics.COUNTS:
+        p.add_argument("--" + key.replace("_", "-"), dest=key, metavar="N", help=f"{key} (integer)")
+    p.add_argument("--duration-min", dest="duration_min", metavar="X")
+    p.add_argument("--usage-delta", dest="usage_delta", metavar="X",
+                   help="advisory subscription usage change; needs --usage-unit")
+    p.add_argument("--usage-unit", dest="usage_unit", metavar="U")
+    p.add_argument("--billable", metavar="X", help="billed amount; needs --billable-unit")
+    p.add_argument("--billable-unit", dest="billable_unit", metavar="U")
+    p.add_argument("--validation", help="pass or fail")
+    p.add_argument("--transcript", metavar="PATH", help="ingest a Claude Code transcript: one "
+                   "event per model and UTC day (needs --task; implies --provider claude)")
+    p.add_argument("--apply", action="store_true", help="record the event (default: dry run)")
     p = common(sub.add_parser("usage", help="show launch budgets, ledgers and advisory provider "
                                             "quotas; set mode and quotas with --apply"),
                targets=False)
@@ -8828,6 +9121,8 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         # after a "--" are literal request words (intermixed parsing would drop that marker).
         raw = list(sys.argv[1:] if argv is None else argv)
         if args.cmd not in ("start", "review", "switch") or raw[0] != args.cmd:
+            if args.cmd in ("metrics", "report"):  # nothing typed is repeated: it may be a secret
+                ap.subparser_for(args.cmd).error("unrecognized arguments")
             ap.error("unrecognized arguments: " + " ".join(extra))
         if args.cmd != "start":  # review, switch: the optional agent word came after an option
             args = args.launch_parser.parse_intermixed_args(
@@ -8859,7 +9154,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "discover": cmd_discover,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "exec": cmd_exec, "inspect": cmd_inspect, "prune-artifacts": cmd_prune_artifacts, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
+                   "prompt": cmd_prompt, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "metrics": cmd_metrics, "exec": cmd_exec, "inspect": cmd_inspect, "prune-artifacts": cmd_prune_artifacts, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
                    "review": cmd_review, "review-gate": cmd_review_gate,
                    "review-record": cmd_review_record, "install-extras": cmd_install_extras,
                    "prompt-cache": cmd_prompt_cache,
