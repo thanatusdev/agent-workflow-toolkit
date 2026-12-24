@@ -17,6 +17,7 @@ import time
 import unicodedata
 from pathlib import Path
 
+from . import conditions
 from .graph import task_attempts
 
 STATE_VERSION = 1
@@ -350,7 +351,8 @@ def _hash_file(path: Path) -> str | None:
 def fingerprints(data: dict, base: Path, bases: dict | None = None) -> dict[str, dict]:
     """tid -> {"inputs": digest, "outputs": {path: sha256 or None}}. A task's inputs digest covers
     its own definition and, for each dependency, that dependency's inputs digest and current
-    output hashes, so a change anywhere upstream changes everything below it. Output paths are
+    output hashes, so a change anywhere upstream changes everything below it. Keys come dependencies
+    first (a contract: reconcile walks them as a topological order). Output paths are
     read relative to the task's own checkout, `bases[tid]`, else `base`; a missing file hashes to
     None."""
     tasks = {t["id"]: t for t in data["tasks"]}
@@ -377,7 +379,7 @@ def fingerprints(data: dict, base: Path, bases: dict | None = None) -> dict[str,
 
 
 def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None,
-              lost: frozenset | set = frozenset()) -> tuple[dict, dict]:
+              lost: frozenset | set = frozenset(), findings_of=None) -> tuple[dict, dict]:
     """Decide what a resumed run does with each task. Returns (status, recover): `status` maps
     each task to the scheduler status to start from (done, failed, running or pending), and
     `recover` maps each task that was running to its stored launch journal. A completed task is
@@ -385,11 +387,11 @@ def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None,
     changed goes back to pending, and so does one in `lost` (its checkpoint commit is no longer
     in its checkout). A failed task stays failed. A blocked one starts over.
 
-    Rule for a stored skip (a completed task with a `skipped` reason): it is kept only if (1) the
-    task is kept done by the checks above and the graph does not mark it done itself, (2) no
-    task it depends on stopped being skipped (reopened, or explicitly completed in the graph),
-    and (3) the caller did not put it in `lost` (an unlocatable producer checkout). Otherwise the
-    label is dropped and the task is decided again."""
+    One pass, dependencies first: a task is done only if every dependency ends done (closure), so
+    nothing stays done on top of work that runs or is decided again. A stored skip is a decision,
+    not a record: its label is dropped and `when` is evaluated again against the dependencies'
+    final state. `findings_of(dep)` reads an auditor's report count (None: unknown, so the task
+    runs); a dependency skipped in this pass counts 0."""
     now = fingerprints(data, base, bases)
     in_graph = {t["id"] for t in data["tasks"]}
     dropped: set = set()  # tasks that were skipped and no longer are
@@ -405,57 +407,47 @@ def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None,
             del doc["tasks"][tid]
         else:
             doc["tasks"][tid]["removed"] = True  # kept as a guard only: status ignores it
+    tasks = {t["id"]: t for t in data["tasks"]}
     status: dict[str, str] = {}
     recover: dict[str, dict] = {}
-    for t in data["tasks"]:
-        tid = t["id"]
-        e = doc["tasks"].get(tid)
+    skipped: dict[str, str] = {}
+
+    def fact(dep):  # what the run loop's findings_of says of a dependency that is done
+        return 0 if dep in skipped else (findings_of(dep) if findings_of else None)
+
+    for tid in now:  # one pass: every dependency is already decided
+        t, e = tasks[tid], doc["tasks"].get(tid)
         if e:
             e.pop("removed", None)
         st = e["status"] if e else "pending"
+        label = e.pop("skipped", None) if e else None  # every skip is decided again below
         if t.get("status") == "done":  # marked done in the graph file itself: nothing to rerun
             status[tid] = "done"
             if e:  # a person confirmed the agent stopped: its hold ends
                 e.pop("unstopped", None)
-                if e.pop("skipped", None):  # an explicit completion is not a retained skip
-                    dropped.add(tid)
                 if (e.get("launch") or {}).get("state") in ("launching", "unknown"):
                     e["launch"]["state"] = "launched"
-        elif st == "completed" and tid not in lost and e.get("inputs") == now[tid]["inputs"] \
-                and e.get("outputs") == now[tid]["outputs"]:
-            status[tid] = "done"
         elif st == "failed" or (e and st == "pending" and e["attempts"] >= task_attempts(t)
                                 and e["attempts"] > 0):  # no attempt left, however it was recorded
             status[tid] = "failed"
         elif st == "running":
             status[tid] = "running"
             recover[tid] = e.get("launch") or {}
+        elif any(status[d] != "done" for d in t.get("depends_on", [])):
+            status[tid] = "pending"  # built on work that runs or is decided again
+        elif label and st == "completed":
+            runs, why = conditions.holds(t, tasks, fact)
+            if runs:
+                status[tid] = "pending"
+            else:
+                status[tid] = "done"
+                skipped[tid] = why
+                e.update(now[tid], skipped=why)  # what skip_task would write
+        elif st == "completed" and tid not in lost and e.get("inputs") == now[tid]["inputs"] \
+                and e.get("outputs") == now[tid]["outputs"]:
+            status[tid] = "done"
         else:
             status[tid] = "pending"
-    changed = True
-    while changed:  # a task that runs again invalidates everything that was built on it
-        changed = False
-        for t in data["tasks"]:
-            tid = t["id"]
-            if status[tid] == "done" and t.get("status") != "done" and any(
-                    status[d] in ("pending", "running") for d in t.get("depends_on", [])):
-                status[tid] = "pending"
-                changed = True
-    for tid, e in doc["tasks"].items():  # a skip label belongs to a task that stays skipped
-        if e.get("skipped") and status.get(tid) != "done":
-            e.pop("skipped")
-            dropped.add(tid)
-    changed = True
-    while changed:  # a skip rests on its producers' state: if one stops being skipped, decide again
-        changed = False
-        for t in data["tasks"]:
-            e = doc["tasks"].get(t["id"])
-            if e and e.get("skipped") and status[t["id"]] == "done" and t.get("status") != "done" \
-                    and dropped.intersection(t.get("depends_on", [])):
-                status[t["id"]] = "pending"
-                e.pop("skipped")
-                dropped.add(t["id"])
-                changed = True
     for t in data["tasks"]:  # a task that starts over starts with a fresh attempt count; one
         e = doc["tasks"].get(t["id"])  # pending after a failed attempt keeps what it used
         if e and status[t["id"]] == "pending" and e["status"] != "pending":

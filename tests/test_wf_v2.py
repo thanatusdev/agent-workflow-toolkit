@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import random
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -18,6 +19,7 @@ import test_workflow as tw  # noqa: E402
 
 wf = tw.wf
 graph, expand, cond = wf.wfgraph.graph, wf.wfgraph.expand, wf.wfgraph.conditions
+runstore = wf.wfgraph.runstore
 
 
 def v2(*tasks, **kw):
@@ -205,7 +207,6 @@ class RunTests(tw.ProviderAdapterTests):
         self.assertEqual(sorted(order[:2]), ["task api.a", "task api.b"], order)
         self.assertEqual(order[2], "task join")
         self.assertIn("run: 3 done", out)
-
 
 for _name in [n for n in dir(tw.ProviderAdapterTests) if n.startswith("test_")]:
     setattr(RunTests, _name, None)  # run only this file's tests
@@ -796,6 +797,25 @@ class ReviewFixPureTests(unittest.TestCase):
 pool = wf.wfgraph.pool
 
 
+class ReconcileClosureTests(unittest.TestCase):
+    def test_closure_after_a_reopened_skip(self):  # round 3 P1: nothing stays done on a reopened skip
+        data = v2(tw.wf_task("src", status="done"),
+                  tw.wf_task("aud", ["src"], role="auditor", outputs=["f.json"], status="done",
+                             when={"risk": "high"}),
+                  tw.wf_task("ver", ["aud"], role="verifier", when={"findings": True}),
+                  tw.wf_task("post", ["ver"]), tw.wf_task("zzship", ["post"]))
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        fp = runstore.fingerprints(data, base)
+        doc = runstore.RunStore(base, "r", lambda *a: None).new(data)
+        for tid in ("ver", "post"):
+            doc["tasks"][tid].update(fp[tid], status="completed", attempts=0)
+        doc["tasks"]["ver"]["skipped"] = "no auditor dependency reports findings"
+        status, _ = runstore.reconcile(doc, data, base, {}, frozenset(), lambda d: None)
+        self.assertEqual([status[t] for t in ("ver", "post", "zzship")], ["pending"] * 3)
+        self.assertFalse(any(e.get("skipped") for e in doc["tasks"].values()))
+
+
 class ReviewFixRunTests(tw.ProviderAdapterTests):
     """Runner regressions from the #65 review (mocked Orca)."""
 
@@ -1028,6 +1048,68 @@ class ReviewFixRunTests(tw.ProviderAdapterTests):
         with mock.patch.object(wf, "_verify_done", self.ok_verify):
             code, out = self.resume(path, "done\n", "--concurrency", "1")
         self.assertIn("ver: skipped", out)  # decided again, and an empty report still skips it
+        self.assertEqual(len(self.launches()), before, out)
+
+
+    def chain(self, aud_extra=None, extra=()):
+        return self.write(v2(
+            tw.wf_task("src", provider="codex", status="done"),
+            tw.wf_task("aud", ["src"], provider="codex", role="auditor", outputs=["f.json"],
+                       **({"when": {"risk": "high"}} if aud_extra is None else aud_extra)),
+            tw.wf_task("ver", ["aud"], provider="codex", role="verifier", when={"findings": True}),
+            tw.wf_task("post", ["ver"], provider="codex", role="reviewer"),
+            *extra))
+
+    def test_reopened_skip_blocks_completed_descendants_when_it_fails(self):  # round 3 P1 (A)
+        self.in_tmp()
+        self.linked_checkouts()
+        path = self.chain()
+        with mock.patch.object(wf, "_verify_done", self.ok_verify):
+            self.run_apply(path, "done\ndone\n", None, "--concurrency", "1")  # aud and ver skipped
+        self.chain({"when": {"risk": "high"}, "status": "done"},
+                   (tw.wf_task("zzship", ["post"], provider="codex"),))  # no report: unknown
+        with mock.patch.object(wf, "_verify_done", self.ok_verify):
+            self.resume(path, "failed\n", "--concurrency", "1")
+        self.assertNotIn("task zzship", " ".join(self.launches()))
+        code, out = self.cli("workflow", "status", path)
+        self.assertRegex(out, r"ver\W+failed")
+        self.assertNotRegex(out, r"(post|zzship)\W+done")
+
+    def test_reopened_skip_reruns_descendants_the_same_with_or_without_interruption(self):  # (B)
+        counts = []
+        for stop in (False, True):
+            self.in_tmp()
+            self.linked_checkouts()
+            seen = len(self.launches())  # the launch log survives in_tmp
+            path = self.chain(extra=(tw.wf_task("solo", provider="codex"),))
+            with mock.patch.object(wf, "_verify_done", self.ok_verify):
+                self.run_apply(path, "done\ndone\ndone\n", None, "--concurrency", "1")
+            self.chain({"when": {"risk": "high"}, "status": "done"},
+                       (tw.wf_task("solo", provider="codex"),))
+            with mock.patch.object(wf, "_verify_done", self.ok_verify):
+                if stop:
+                    self.resume(path, "", "--concurrency", "1")  # input ends at the first launch
+                self.resume(path, "done\ndone\ndone\n", "--concurrency", "1")
+            text = " ".join(self.launches()[seen:])
+            counts.append((text.count("task post"), text.count("task solo")))
+            self.assertEqual(counts[-1][1], 1, text)
+        self.assertEqual(counts[0], counts[1])
+
+    def test_unchanged_empty_report_keeps_descendants_done(self):  # round 3, with a dependent
+        self.in_tmp()
+        self.linked_checkouts()
+        path = self.chain({})  # aud runs and reports nothing: ver is skipped, post runs
+
+        def empty_report(task, commit, sel, env, peers=None):
+            if task["id"] == "aud":
+                (Path(sel.split(":", 1)[1]) / "f.json").write_text('{"findings": []}', encoding="utf-8")
+            return {"ok": True, "checks": []}
+        with mock.patch.object(wf, "_verify_done", empty_report):
+            self.run_apply(path, "done\ndone\n", None, "--concurrency", "1")
+        before = len(self.launches())
+        with mock.patch.object(wf, "_verify_done", empty_report):
+            code, out = self.resume(path, "", "--concurrency", "1")
+        self.assertIn("ver: skipped", out)
         self.assertEqual(len(self.launches()), before, out)
 
 

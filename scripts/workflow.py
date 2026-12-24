@@ -8131,7 +8131,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             if tid in sched.attempts:
                 sched.attempts[tid] = e["attempts"]
             if e.get("status") == "completed" and e.get("skipped") and sched.status.get(tid) == "done":
-                sched.skipped[tid] = e["skipped"]  # a retained skip stays a skip
+                sched.skipped[tid] = e["skipped"]  # a skip decided again on resume stays a skip
+                print(f"{tid}: skipped ({e['skipped']})")
     base = Path.cwd()
     if bases is None:
         bases = _task_bases(data, args, env) if store else {}
@@ -8705,25 +8706,17 @@ def cmd_run(args, env: dict, home: Path) -> int:
                                  and (not e["checkpoint"].get("commit")
                                       or _commit_in(e["checkpoint"]["commit"], bases[tid])))}
                 by_task = {t["id"]: t for t in data["tasks"]}
-                for tid, e in stored["tasks"].items():  # a skip decided on a report that can no
-                    t = by_task.get(tid)  # longer be located is not kept: the report is unknown
-                    if e.get("status") == "completed" and e.get("skipped") and t \
-                            and (t.get("when") or {}).get("findings") and any(
-                                by_task.get(d, {}).get("role") == "auditor" and d not in bases
-                                and not (stored["tasks"].get(d) or {}).get("skipped")
-                                for d in t.get("depends_on", [])):
-                        print(f"{_plain(tid)}: an auditor's checkout is gone, so the skip cannot "
-                              "be confirmed: it is decided again")
-                        lost.add(tid)
                 for tid in sorted(lost):
-                    if not isinstance(stored["tasks"][tid].get("checkpoint"), dict) or not stored["tasks"][tid].get("checkpoint", {}).get("commit") and stored["tasks"][tid].get("skipped"):
+                    if not isinstance(stored["tasks"][tid].get("checkpoint"), dict):
                         continue
                     commit = stored["tasks"][tid]["checkpoint"].get("commit")
                     print(f"{_plain(tid)}: " + (
                         f"its checkpoint commit {commit[:12]} is not in its checkout any more"
                         if commit else "its checkout is gone, so its checkpoint cannot be verified")
                           + ": it runs again")
-                status, recover = R.reconcile(stored, data, Path.cwd(), bases, lost)
+                report = lambda d: (_findings_count(by_task[d], Path(bases[d]))
+                                    if d in bases else None)  # as _run_real.findings_of
+                status, recover = R.reconcile(stored, data, Path.cwd(), bases, lost, report)
                 seeded = dict(data, tasks=[dict(t, status=status[t["id"]]) for t in data["tasks"]])
                 return _run_real(seeded, args, env, home, store, stored, recover, bases)
         except wfgraph.runstore.RunStoreError as exc:
