@@ -383,9 +383,16 @@ def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None,
     `recover` maps each task that was running to its stored launch journal. A completed task is
     kept only if its inputs digest and output hashes still equal the recorded ones; anything
     changed goes back to pending, and so does one in `lost` (its checkpoint commit is no longer
-    in its checkout). A failed task stays failed. A blocked one starts over."""
+    in its checkout). A failed task stays failed. A blocked one starts over.
+
+    Rule for a stored skip (a completed task with a `skipped` reason): it is kept only if (1) the
+    task is kept done by the checks above and the graph does not mark it done itself, (2) no
+    task it depends on stopped being skipped (reopened, or explicitly completed in the graph),
+    and (3) the caller did not put it in `lost` (an unlocatable producer checkout). Otherwise the
+    label is dropped and the task is decided again."""
     now = fingerprints(data, base, bases)
     in_graph = {t["id"] for t in data["tasks"]}
+    dropped: set = set()  # tasks that were skipped and no longer are
     for tid, e in sorted(doc["tasks"].items()):
         if tid not in in_graph and e.get("status") == "running":
             raise RunStoreError(f"task {tid} was running when this run stopped but is no longer "
@@ -410,7 +417,8 @@ def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None,
             status[tid] = "done"
             if e:  # a person confirmed the agent stopped: its hold ends
                 e.pop("unstopped", None)
-                e.pop("skipped", None)  # an explicit completion is not a retained skip
+                if e.pop("skipped", None):  # an explicit completion is not a retained skip
+                    dropped.add(tid)
                 if (e.get("launch") or {}).get("state") in ("launching", "unknown"):
                     e["launch"]["state"] = "launched"
         elif st == "completed" and tid not in lost and e.get("inputs") == now[tid]["inputs"] \
@@ -436,6 +444,18 @@ def reconcile(doc: dict, data: dict, base: Path, bases: dict | None = None,
     for tid, e in doc["tasks"].items():  # a skip label belongs to a task that stays skipped
         if e.get("skipped") and status.get(tid) != "done":
             e.pop("skipped")
+            dropped.add(tid)
+    changed = True
+    while changed:  # a skip rests on its producers' state: if one stops being skipped, decide again
+        changed = False
+        for t in data["tasks"]:
+            e = doc["tasks"].get(t["id"])
+            if e and e.get("skipped") and status[t["id"]] == "done" and t.get("status") != "done" \
+                    and dropped.intersection(t.get("depends_on", [])):
+                status[t["id"]] = "pending"
+                e.pop("skipped")
+                dropped.add(t["id"])
+                changed = True
     for t in data["tasks"]:  # a task that starts over starts with a fresh attempt count; one
         e = doc["tasks"].get(t["id"])  # pending after a failed attempt keeps what it used
         if e and status[t["id"]] == "pending" and e["status"] != "pending":

@@ -996,5 +996,40 @@ class ReviewFixRunTests(tw.ProviderAdapterTests):
 
 
 
+    def aud_ver(self, **aud_extra):
+        return self.write(v2(
+            tw.wf_task("src", provider="codex", status="done"),
+            tw.wf_task("aud", ["src"], provider="codex", role="auditor", outputs=["f.json"], **aud_extra),
+            tw.wf_task("ver", ["aud"], provider="codex", role="verifier", when={"findings": True})))
+
+    def test_explicit_completion_that_keeps_its_when_decides_dependents_again(self):  # round 3
+        self.in_tmp()
+        self.linked_checkouts()
+        path = self.aud_ver(when={"risk": "high"})
+        with mock.patch.object(wf, "_verify_done", self.ok_verify):
+            code, out = self.run_apply(path, "done\n", None, "--concurrency", "1")
+        self.assertIn("ver: skipped", out)
+        self.aud_ver(when={"risk": "high"}, status="done")  # no report written: findings unknown
+        before = len(self.launches())
+        with mock.patch.object(wf, "_verify_done", self.ok_verify):
+            code, out = self.resume(path, "done\n", "--concurrency", "1")
+        self.assertNotIn("ver: skipped", out)
+        self.assertGreater(len(self.launches()), before, out)
+
+    def test_explicit_completion_with_an_unchanged_empty_report_skips_again(self):  # round 3
+        self.in_tmp()
+        self.linked_checkouts()
+        path = self.aud_ver(when={"risk": "high"})
+        with mock.patch.object(wf, "_verify_done", self.ok_verify):
+            self.run_apply(path, "done\n", None, "--concurrency", "1")
+        self.aud_ver(status="done")
+        (self.checkout_of("aud") / "f.json").write_text('{"findings": []}', encoding="utf-8")
+        before = len(self.launches())
+        with mock.patch.object(wf, "_verify_done", self.ok_verify):
+            code, out = self.resume(path, "done\n", "--concurrency", "1")
+        self.assertIn("ver: skipped", out)  # decided again, and an empty report still skips it
+        self.assertEqual(len(self.launches()), before, out)
+
+
 for _name in [n for n in dir(tw.ProviderAdapterTests) if n.startswith("test_")]:
     setattr(ReviewFixRunTests, _name, None)
