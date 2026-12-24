@@ -11,9 +11,12 @@ import datetime
 import math
 
 PROFILES = {  # eco is the default; each step up is an escalation
-    "eco": {"max_launches": 6, "concurrency": 1, "retries": 1, "duration_min": 60},
-    "balanced": {"max_launches": 12, "concurrency": 2, "retries": 2, "duration_min": 120},
-    "deep": {"max_launches": 24, "concurrency": 3, "retries": 3, "duration_min": 240},
+    "eco": {"max_launches": 6, "concurrency": 1, "retries": 1, "duration_min": 60,
+            "max_depth": 3},
+    "balanced": {"max_launches": 12, "concurrency": 2, "retries": 2, "duration_min": 120,
+                 "max_depth": 4},
+    "deep": {"max_launches": 24, "concurrency": 3, "retries": 3, "duration_min": 240,
+             "max_depth": 5},
 }
 DEFAULT_PROFILE = "eco"
 MODES = ("normal", "economic", "reserve", "protective")
@@ -30,7 +33,9 @@ METERED = ("max_requests", "max_tokens", "max_cost")  # optional, never defaulte
 _METRIC = {"max_requests": "requests", "max_tokens": "tokens", "max_cost": "cost"}
 POLICIES = ("warn", "gate")
 SOURCES = ("reported", "estimated")
-ENFORCED = ("max_launches", "retries", "duration_min", "concurrency")
+ENFORCED = ("max_launches", "retries", "duration_min", "concurrency", "max_depth")
+SESSION_TTL = 30 * 86400  # a recorded session identity is trusted this long
+SESSION_MAX = 1000  # entries the session index keeps
 
 
 class BudgetError(Exception):
@@ -179,15 +184,21 @@ def metered_status(eff: dict, measured: dict | None) -> list[tuple]:
 
 
 def describe(profile: str, eff: dict, mode: str, concurrency: bool = False,
-             metered: dict | None = None) -> list[str]:
+             metered: dict | None = None, depth: tuple | None = None) -> list[str]:
     """Lines naming each limit and its label (see LABELS). Concurrency is listed only where a
     scheduler enforces it (workflow run). `metered` is {"policy": p, "providers": {name:
-    metered_status(...)}}; each active metered limit gets one line per provider."""
+    metered_status(...)}}; each active metered limit gets one line per provider. `depth` is
+    (this launch's depth, label) where the command knows it."""
     lines = [f"profile: {profile}, mode: {mode}"]
     for key in LIMIT_KEYS:
         if key == "concurrency" and not concurrency:
             continue
         lines.append(f"  {key}: {eff[key]} (enforced)")
+        if key == "max_depth" and depth is not None:
+            lines.append(f"  depth: this launch {depth[0]} (" + (
+                "enforced" if depth[1] == "enforced" else
+                "estimated: the launching agent was not started by aw, so 1 is a lower bound")
+                + ")")
     policy = (metered or {}).get("policy", "warn")
     provs = (metered or {}).get("providers") or {}
     for key in METERED:
@@ -213,7 +224,8 @@ def _num(v) -> str:
 
 
 def check_launch(eff: dict, mode: str, ledger: dict, role: str, now: float,
-                 retry: bool = False) -> None:
+                 retry: bool = False, depth: int | None = None,
+                 depth_estimated: bool = False) -> None:
     """Raise BudgetError, naming the limit, if a launch in `role` is not allowed now. A retry
     keeps its role (a reviewer retry is still a checker launch) and also counts as a retry."""
     if role not in ROLES:
@@ -238,6 +250,10 @@ def check_launch(eff: dict, mode: str, ledger: dict, role: str, now: float,
     if isinstance(started, (int, float)) and launches \
             and now - started > eff["duration_min"] * 60:
         raise BudgetError(f"duration_min {eff['duration_min']} passed since the first launch")
+    cap_depth = eff.get("max_depth")  # absent in limits recorded before max_depth existed
+    if depth is not None and cap_depth is not None and depth > cap_depth:
+        raise BudgetError(f"max_depth {cap_depth} reached (this launch would be depth {depth}"
+                          + (" (estimated)" if depth_estimated else "") + ")")
 
 
 def check_escalation(recorded: str | None, wanted: str, approved: bool) -> None:
@@ -249,7 +265,7 @@ def check_escalation(recorded: str | None, wanted: str, approved: bool) -> None:
 
 def record(ledger: dict, profile: str, role: str, agent: str, now: float, task: str,
            retry: bool = False, limits: dict | None = None, repo: str | None = None,
-           mode: str | None = None) -> dict:
+           mode: str | None = None, depth: int | None = None) -> dict:
     """The ledger after one more launch (a new dict)."""
     out = dict(ledger)
     out["version"] = 1
@@ -268,6 +284,7 @@ def record(ledger: dict, profile: str, role: str, agent: str, now: float, task: 
     out["launches"] = old + [
         {"role": role, "agent": agent, "task": task, "at": now,
          **({"retry": True} if retry else {}),
+         **({"depth": depth} if depth is not None else {}),
          # the budget this launch ran under, so a refund of a later one can put it back
          "profile": profile, **({"limits": dict(limits)} if limits is not None else {}),
          **({"mode": mode} if mode else {})}]
@@ -335,3 +352,46 @@ def prefer_provider(agent: str, quotas: dict, now: float, providers) -> str:
         if alt != agent and alt in quotas.get("authorized", []) and not near(alt):
             return alt
     return agent
+
+
+def valid_identity(ident) -> bool:
+    """A session identity aw will index: printable text of at most 256 characters."""
+    return isinstance(ident, str) and 0 < len(ident) <= 256 and ident.isprintable()
+
+
+def check_sessions(doc: dict) -> None:
+    """Raise BudgetError if the session index ({"version": 1, "sessions": {id: {"depth", "at"}}})
+    is malformed."""
+    sessions = doc.get("sessions", {}) if isinstance(doc, dict) else None
+    if not isinstance(sessions, dict) or not all(
+            valid_identity(k) and isinstance(v, dict)
+            and isinstance(v.get("depth"), int) and not isinstance(v.get("depth"), bool)
+            and v["depth"] >= 0
+            and isinstance(v.get("at"), (int, float)) and not isinstance(v.get("at"), bool)
+            and _finite(v["at"]) for k, v in sessions.items()):
+        raise BudgetError("session index is malformed; fix or remove it")
+
+
+def launcher_depth(idents: list, in_session: bool, doc: dict, now: float) -> tuple:
+    """(depth of the launcher, label). No Orca session variable set: a person, depth 0
+    `enforced`. Otherwise the first of `idents` recorded in the index (and not older than
+    SESSION_TTL): its depth, `enforced`. An agent aw did not launch counts 1, `estimated`: a
+    lower bound, because it may itself be anywhere in a chain."""
+    if not in_session:
+        return 0, "enforced"
+    sessions = doc.get("sessions", {})
+    for ident in idents:
+        ent = sessions.get(ident) if valid_identity(ident) else None
+        if ent and now - ent["at"] <= SESSION_TTL:
+            return ent["depth"], "enforced"
+    return 1, "estimated"
+
+
+def add_session(doc: dict, ident, depth: int, now: float) -> dict:
+    """The index with `ident` recorded at `depth`: expired entries dropped, at most SESSION_MAX
+    kept (the newest). An identity that is not valid is ignored."""
+    sessions = {k: v for k, v in doc.get("sessions", {}).items() if now - v["at"] <= SESSION_TTL}
+    if valid_identity(ident):
+        sessions[ident] = {"depth": depth, "at": now}
+    keep = sorted(sessions, key=lambda k: sessions[k]["at"])[-SESSION_MAX:]
+    return {"version": 1, "sessions": {k: sessions[k] for k in keep}}

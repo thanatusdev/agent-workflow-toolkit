@@ -1766,7 +1766,7 @@ sys.exit(rc)
 """
 
 
-def _run_held(exe: str, args: list[str], env: dict, lock_fd: int) -> int:
+def _run_held(exe: str, args: list[str], env: dict, lock_fd: int, out=None) -> int:
     """Run `exe args` under a holder that keeps `lock_fd` (see _HOLDER); orca's exit status, or
     OSError when orca could not be started."""
     if not sys.executable:
@@ -1774,7 +1774,7 @@ def _run_held(exe: str, args: list[str], env: dict, lock_fd: int) -> int:
     rfd, wfd = os.pipe()
     try:
         holder = subprocess.Popen([sys.executable, "-I", "-c", _HOLDER, str(wfd), exe, *args],
-                                  env=env, pass_fds=(lock_fd, wfd))
+                                  env=env, pass_fds=(lock_fd, wfd), stdout=out)
     except BaseException:
         os.close(rfd)
         raise
@@ -1796,8 +1796,27 @@ def _run_held(exe: str, args: list[str], env: dict, lock_fd: int) -> int:
         raise
 
 
+def _launch_identity(text: str) -> str | None:
+    """The session id or terminal handle an `orca ... --json` launch reply names, or None. Tolerant
+    of the reply's shape: the first sessionId / orca_session_id / handle string it holds."""
+    try:
+        doc = wfgraph.providers.load_json(text)
+    except ValueError:
+        return None
+    P = wfgraph.providers
+    for key in ("sessionId", "orca_session_id", "handle"):
+        found = P._find(doc, key)
+        if wfbudget.valid_identity(found):
+            return found
+    return None
+
+
 def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
-              supervised: bool = False, reserve=None, after=None, hold=None) -> int:
+              supervised: bool = False, reserve=None, after=None, hold=None,
+              child_depth=None) -> int:
+    """`child_depth` is (home, depth) for a launch whose child's depth is to be recorded: orca is
+    run with --json (not shown above), its reply is passed on as printed, and the identity it
+    names goes into the session index. A reply without one is said so, never guessed."""
     # shell quoting is not terminal escaping: show control characters escaped (the prompt's own
     # line breaks stay), and send the real argument
     line = "\n".join(_visible(part) for part in
@@ -1815,18 +1834,36 @@ def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
                       "is, or use --dry-run")
     release = reserve() if reserve else None  # count the launch now: the launcher is about to run
     sys.stdout.flush()
+    argv = cmd[1:]
+    if child_depth and "--json" not in cmd:  # before --prompt, which stays the last argument
+        at = argv.index("--prompt") if "--prompt" in argv else len(argv)
+        argv = argv[:at] + ["--json"] + argv[at:]
+    out = tempfile.TemporaryFile() if child_depth else None
     try:
         lock_fd = hold() if hold else None  # the launch lock of a fenced launch, once reserved
         if lock_fd is None:
-            rc = subprocess.run([exe, *cmd[1:]], env=env).returncode
+            rc = subprocess.run([exe, *argv], env=env, stdout=out).returncode
         else:
-            rc = _run_held(exe, cmd[1:], env, lock_fd)
+            rc = _run_held(exe, argv, env, lock_fd, out)
     except (OSError, ValueError) as exc:  # it never started: the slot is given back
         if release:
             release()
         if not supervised:  # the shortcut launches keep their earlier behaviour
             raise
         raise Refused(f"could not run {exe_name}: {exc}; nothing was launched")
+    if out is not None:
+        with out:
+            out.seek(0)
+            said = out.read().decode("utf-8", "replace")
+        sys.stdout.write(said if said.endswith("\n") or not said else said + "\n")
+        if rc == 0:
+            ident = _launch_identity(said)
+            if ident:
+                _record_session_depth(child_depth[0], env, ident, child_depth[1])
+            else:
+                print("note: orca named no session identity for this launch, so aw cannot record "
+                      "its depth; a launch from it counts as estimated depth 1 and max_depth is "
+                      "not enforced down this chain")
     if after:
         after(rc)
     if rc != 0:
@@ -2927,6 +2964,47 @@ def _budget_ctx(args, env: dict, home: Path, repo: Path | None = None) -> dict:
             "approve": bool(getattr(args, "approve_escalation", False)), "home": home, "env": env}
 
 
+def _sessions_file(home: Path, env: dict) -> Path:
+    return _budget_dir(home, env) / "sessions.json"
+
+
+def _read_sessions(home: Path, env: dict) -> dict:
+    path = _sessions_file(home, env)
+    doc = _read_budget_json(path, "session index")
+    try:
+        wfbudget.check_sessions(doc)
+    except wfbudget.BudgetError as exc:
+        raise Refused(f"{exc} ({path})")
+    return doc
+
+
+def _budget_depth(ctx: dict) -> tuple:
+    """(depth of this launch, label), once per command. A person's shell is depth 1; inside an
+    Orca session the launcher's recorded depth plus one, or 2 `estimated` for an agent aw did not
+    launch (see wfbudget.launcher_depth). The index is read only inside a session."""
+    if "depth" not in ctx:
+        env = ctx["env"]
+        in_session = any(env.get(v) for v in ORCA_SESSION_ENVS)
+        doc = _read_sessions(ctx["home"], env) if in_session else {}
+        d, label = wfbudget.launcher_depth(
+            [env.get("ORCA_AGENT_SESSION_ID"), env.get("ORCA_TERMINAL_HANDLE")], in_session,
+            doc, time.time())
+        ctx["depth"] = (d + 1, label)
+    return ctx["depth"]
+
+
+def _record_session_depth(home: Path, env: dict, ident, depth: int) -> None:
+    """Record a launched child's depth in the session index. Runtime state: no backup, taken
+    under its own lock after the launch (never inside the ledger lock). Never fails a launch."""
+    path = _sessions_file(home, env)
+    try:
+        with _locked(path):
+            new = wfbudget.add_session(_read_sessions(home, env), ident, depth, time.time())
+            _write_budget_json(path, new)
+    except (Refused, OSError) as exc:
+        print(f"note: the launched agent's depth was not recorded ({_visible(exc)})")
+
+
 def _quota_line(ctx: dict, agent: str) -> str:
     q = ctx["usage"].get("providers", {}).get(agent)
     if not q:
@@ -2972,9 +3050,10 @@ def _metered_check(ctx: dict, agent: str, warn: bool = True) -> None:
 _PENDING_NOTES: list[str] = []  # routing notes held back so the budget summary prints first
 
 
-def _budget_header(ctx: dict, agents: list[str], concurrency: bool = False) -> None:
+def _budget_header(ctx: dict, agents: list[str], concurrency: bool = False,
+                   depth: bool = True) -> None:
     for line in wfbudget.describe(ctx["profile"], ctx["eff"], ctx["mode"], concurrency,
-                                  _metered(ctx, agents)):
+                                  _metered(ctx, agents), _budget_depth(ctx) if depth else None):
         print(line)
     for a in agents:
         print(_visible(_quota_line(ctx, a)))
@@ -2989,14 +3068,17 @@ def _budget_check(ctx: dict, scope: str, role: str, agent: str, task: str,
     `record` the ledger is re-read and written under a lock (the check and the count are one
     step); without it the given ledger is used and nothing is written. Raises BudgetError."""
     path = _scope_file(ctx["home"], ctx["env"], scope)
+    depth, depth_label = _budget_depth(ctx)  # before the ledger lock: the index has its own
 
     def step(cur: dict) -> dict:
         now = time.time()
         wfbudget.check_ledger(cur)  # before anything reads its fields
         wfbudget.check_escalation(cur.get("profile"), ctx["profile"], ctx["approve"])
-        wfbudget.check_launch(ctx["eff"], ctx["mode"], cur, role, now, retry)
+        wfbudget.check_launch(ctx["eff"], ctx["mode"], cur, role, now, retry, depth,
+                              depth_label == "estimated")
         return wfbudget.record(cur, ctx["profile"], role, agent, now, task, retry,
-                               limits=ctx["eff"], repo=ctx.get("repo"), mode=ctx["mode"])
+                               limits=ctx["eff"], repo=ctx.get("repo"), mode=ctx["mode"],
+                               depth=depth)
 
     if not record:
         return step(ledger if ledger is not None else _read_budget_json(path, "budget ledger"))
@@ -3035,6 +3117,7 @@ def _budget_gate(args, env: dict, home: Path, scope: str, role: str, agent: str,
         _budget_header(ctx, [agent])
     try:
         ctx["scope"] = scope  # where this launch's measurements are kept
+        args.child_depth = _budget_depth(ctx)[0]  # what the launched agent's depth is recorded as
         _budget_check(ctx, scope, role, agent, task, record=False)
         _metered_check(ctx, agent)
     except wfbudget.BudgetError as exc:
@@ -3186,7 +3269,7 @@ def cmd_usage(args, env: dict, home: Path) -> int:
                 _budget_write(home, env, ledger_gone, None, f"usage --reset {args.reset}")
         return OK
     doc = ctx["usage"]
-    _budget_header(ctx, sorted(doc.get("providers", {})), concurrency=True)
+    _budget_header(ctx, sorted(doc.get("providers", {})), concurrency=True, depth=False)
     print("authorized providers: " + (", ".join(doc.get("authorized", [])) or "none")
           + " (a near quota moves only the next routed task to one of these)")
     print(f"reserve threshold: {doc.get('reserve_pct', wfbudget.RESERVE_PCT)}% (soft; a quota "
@@ -3984,7 +4067,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
     for note in dropped:
         print(note)
     rc = _run_orca(cmd, env, args.dry_run, reserve=reserve, after=fence.after,
-                   hold=lambda: fence.launch_fd)
+                   hold=lambda: fence.launch_fd, child_depth=(home, args.child_depth))
     if rc == OK:
         tid = n or args.task_id
         print(f"Next: when it stops, it runs aw release {tid} --handoff <comment URL or "
@@ -4091,10 +4174,11 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
         print(line)
     if supervised:
         return _run_worker(args.worktree or "current", args.agent, args.model, args.effort, prompt,
-                           env, args.dry_run, reserve)
+                           env, args.dry_run, reserve, (home, args.child_depth))
     return _run_orca(cmd, env, args.dry_run, reserve=reserve,
                      after=fence.after if fence else None,
-                     hold=(lambda: fence.launch_fd) if fence else None)
+                     hold=(lambda: fence.launch_fd) if fence else None,
+                     child_depth=(home, args.child_depth))
 
 
 # Orca documents no single "inside an agent session" marker. ORCA_TERMINAL_HANDLE is documented
@@ -4104,7 +4188,7 @@ ORCA_SESSION_ENVS = ("ORCA_TERMINAL_HANDLE", "ORCA_AGENT_SESSION_ID")
 
 
 def _run_worker(selector: str, agent: str, model: str | None, effort: str | None, prompt: str,
-                env: dict, dry_run: bool, reserve=None) -> int:
+                env: dict, dry_run: bool, reserve=None, child_depth=None) -> int:
     """Inside an Orca agent session the reviewer is a supervised worker, so the caller can wait
     for its result. The prompt goes in a spec file; a dry run prints a placeholder, writes none."""
     cmd = ["orca", "orchestration", "worker-start", "--environment", "local", "--spec-file",
@@ -4125,7 +4209,7 @@ def _run_worker(selector: str, agent: str, model: str | None, effort: str | None
         # Orca exports ORCA_CLI_COMMAND in sessions it starts; its guides say to use that
         # executable and never fall back to another. Only the supervised launch does so.
         return _run_orca(cmd, env, False, env.get("ORCA_CLI_COMMAND") or "orca",
-                         supervised=True, reserve=reserve)
+                         supervised=True, reserve=reserve, child_depth=child_depth)
     finally:
         _unlink_quietly(path)
 
@@ -7626,6 +7710,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 try:
                     got = _launch_task({"cmd": j["cmd"]}, env, retry_op=j["operation_id"])
                     ref, session, unsure_t = got["reference"], bool(got["session_id"]), False
+                    _record_session_depth(home, env, ref, _budget_depth(ctx)[0])
                     journal(tid, state="launched", reference=ref, session=session)
                 except wfgraph.providers.LaunchError as exc:
                     print(f"{tid}: retry failed: {exc}")
@@ -7794,6 +7879,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 got = _launch_task(ln, env)
                 sessions[tid] = got["reference"]
                 isession[tid] = bool(got["session_id"])
+                _record_session_depth(home, env, got["reference"], _budget_depth(ctx)[0])
                 journal(tid, state="launched", reference=got["reference"], session=isession[tid])
                 if got["prompt"] == "unconfirmed":
                     print(f"{tid}: warning: orca could not confirm the prompt was delivered; "

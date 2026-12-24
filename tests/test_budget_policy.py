@@ -2,11 +2,15 @@
 T1). Temp dirs and a fake HOME only."""
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
+import re
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_workflow as tw  # noqa: E402
@@ -24,7 +28,8 @@ class PureTests(unittest.TestCase):
         eco = self.merge(max_requests=3, max_tokens=100, max_cost=2.5)
         self.assertEqual((eco["max_requests"], eco["max_tokens"], eco["max_cost"]), (3, 100, 2.5))
         self.assertNotIn("max_tokens", B.PROFILES["eco"])  # no defaults
-        self.assertEqual(B.LIMIT_KEYS, ("max_launches", "concurrency", "retries", "duration_min"))
+        self.assertEqual(B.LIMIT_KEYS, ("max_launches", "concurrency", "retries", "duration_min",
+                                         "max_depth"))
         self.assertNotIn("max_tokens", B.effective(B.merge_limits(None)["eco"], "economic"))
 
     def test_merge_limits_refuses_bad_metered(self):
@@ -269,6 +274,69 @@ class PolicyCliTests(tw.Base):
         self.assertIn("  max_launches: 3 (enforced)", out)
         self.assertNotIn("max_tokens", out)
         self.assertNotIn("budget warning", out)
+
+
+class WorkflowPolicyTests(tw.Base):
+    """`workflow run --apply` under a metered policy (the launch path T1 left uncovered)."""
+    def setUp(self):
+        super().setUp()
+        self.log = self.tmp / "orca.log"
+        exe = self.bin / "orca"
+        exe.write_text(f'#!/bin/sh\n[ "$2" = installed ] && exit 1\n{tw.SHOW_OK}\n'
+                       f'echo LAUNCH >> "{self.log}"\n'
+                       'case "$*" in *--json*) echo \'{"ok": true, "result": {"outcome": '
+                       '{"kind": "structured", "sessionId": "s-1"}}}\';; esac\n')
+        exe.chmod(0o755)
+        self.env["AGENT_WORKFLOW_STATE_DIR"] = str(self.tmp / "state")
+        for v in ("AW_PROFILE", "ORCA_TERMINAL_HANDLE", "ORCA_AGENT_SESSION_ID"):
+            self.env.pop(v, None)
+        self.repo = self.tmp / "proj"
+        self.repo.mkdir()
+        tw.git(self.repo, "init", "-q", "-b", "main")
+        tw.git(self.repo, "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+               "commit", "-q", "--allow-empty", "-m", "init")
+        cwd = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, cwd)
+        self.path = str(self.tmp / "wf.json")
+        Path(self.path).write_text(json.dumps(tw.wf_data(tw.wf_task("a", provider="codex"))))
+
+    def setup_policy(self, policy, provider="codex"):
+        cfg = self.tmp / "budget.json"
+        cfg.write_text(json.dumps({"policy": policy, "profiles": {"eco": {"max_tokens": 5}}}))
+        self.env["AW_BUDGET_CONFIG"] = str(cfg)
+        scope = "wf-" + re.sub(r"\W", "_", Path(self.path).stem)[:30] + "-" + hashlib.sha256(
+            str(Path(self.path).resolve()).encode()).hexdigest()[:8]
+        code, out = self.cli("usage", "--measure", provider, "--task", scope, "--tokens", "9",
+                             "--apply")
+        self.assertEqual(code, 0, out)
+
+    def run_wf(self):
+        with mock.patch.object(sys, "stdin", io.StringIO("done\n")):
+            return self.cli("workflow", "run", self.path, "--apply")
+
+    def test_gate_refuses_a_workflow_launch_and_counts_nothing(self):
+        self.setup_policy("gate")
+        code, out = self.run_wf()
+        self.assertEqual(code, wf.REFUSED, out)
+        self.assertIn("max_tokens 5 crossed for codex (soft: 9 entered; policy gate)", out)
+        self.assertFalse(self.log.exists())  # nothing launched
+        led = Path(self.env["AGENT_WORKFLOW_STATE_DIR"]) / "budget" / "ledgers"
+        self.assertEqual(list(led.glob("*.json")) if led.exists() else [], [])
+
+    def test_gate_ignores_another_providers_measurement(self):
+        self.setup_policy("gate", provider="claude")
+        code, out = self.run_wf()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.log.read_text().splitlines()), 1)
+
+    def test_warn_launches_and_prints_the_warning(self):
+        self.setup_policy("warn")
+        code, out = self.run_wf()
+        self.assertEqual(code, 0, out)
+        self.assertIn("budget warning: max_tokens 5 crossed for codex (soft: 9 entered; "
+                      "policy warn)", out)
+        self.assertEqual(len(self.log.read_text().splitlines()), 1)
 
 
 if __name__ == "__main__":
