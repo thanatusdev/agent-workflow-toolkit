@@ -499,6 +499,21 @@ Optional `adapters.json` files describe a provider CLI the toolkit does not ship
 - `doctor` lists each adapter as `<name> (custom, global|project)`, with the same host degradation as a built-in (CLI not on `PATH`, Orca does not list the agent); `doctor --json` adds `custom_providers` and `adapter_errors`. An invalid file makes `doctor` print the report and exit 2.
 - Only a launch of an agent that is not built-in reads the file; a broken one refuses that launch (exit 2). `aw start 42 codex` never opens it. A custom adapter is never an install target, a fallback, a routing provider or a workflow-graph provider.
 
+### Policy hooks
+Optional programs that run at launch and handoff boundaries, for team policy. Opt-in: with no `~/.config/agent-workflow/hooks.json` (`$XDG_CONFIG_HOME` if set) nothing runs and nothing changes. The file is **global only**: a repository's `.agent-workflow/hooks.json` is never run (`aw doctor` says when it finds one), because a cloned repository must not run commands on your machine. A hook is your own program: aw runs it with your permissions and does not sandbox it.
+```json
+{"version": 1,
+ "hooks": [{"name": "no-unreviewed-push", "event": "pre-launch",
+            "argv": ["/usr/local/bin/team-policy", "launch"], "timeout_seconds": 10}]}
+```
+- `event` is one of `pre-launch` (every launch: `start`, `switch`, `review`, each `workflow run` task), `on-budget` (a launch whose provider has a budget signal: a crossed metered limit under policy `warn`, or a near or exhausted quota), `pre-handoff` (`release --apply` that records a handoff; `--unbound` never) and `post-check` (every `check-project`).
+- `argv` is a list run directly, never through a shell: `argv[0]` is an absolute path, not a shell or `env`, and a regular executable that is not group- or world-writable. The file must be owned by you, not group- or world-writable and not a symlink. At most 16 hooks, 120 s timeout (default 10).
+- The payload is one JSON document on stdin (`version`, `event`, `task`, `agent`, `model`, `effort`, `role`, `worktree`, `repo`, plus `signals`, `handoff` and `head`, or `root` and `counts`, by event); never the prompt. `AW_HOOK_EVENT` is set.
+- Exit codes: `0` allow, `1` warn (printed to stderr, goes on), `2` block. A timeout, a signal, any other exit code or a failure to start blocks (fail closed). A block refuses the command (exit 2) before anything is counted, leased, launched or recorded; in `workflow run` it fails that task (`pre-launch`) or leaves it pending (`on-budget`). For `post-check` a warn is a warning finding and a block an error finding.
+- Only the first line of a hook's output, escaped and cut to 200 characters, is shown.
+- A dry run never runs a hook: it prints `policy hook <event> <name>: would run <argv> ...`. An invalid `hooks.json` refuses every command that would run a hook, before it launches or writes anything.
+- No hook runs while aw holds the budget, launch or owner lock. `workflow run` holds its run lock while a hook runs, as it does for a launch.
+
 ## Tests and demo
 ```sh
 python3 -m unittest discover -s tests -v   # temp dirs + fake HOME, never your real config

@@ -1604,6 +1604,26 @@ def check_project(root: Path, home: Path) -> list[tuple[str, str]]:
     return list(dict.fromkeys(findings))  # drop duplicates, keep order
 
 
+def _post_check_findings(root: Path, findings: list, home: Path, env: dict) -> list:
+    """The post-check hooks' verdicts as findings: a warn is a warning, a block (or a timeout,
+    signal or other exit) an error. The command is read-only, so there is no dry run."""
+    hooks = [h for h in _policy_hooks(home, env) or [] if h["event"] == "post-check"]
+    counts = {lvl: sum(1 for f in findings if f[0] == lvl) for lvl in ("error", "warning", "info")}
+    payload = {"version": 1, "event": "post-check", "task": None, "agent": None, "model": None,
+               "effort": None, "role": None, "worktree": None, "repo": str(root),
+               "root": str(root), "counts": counts}
+    extra = []
+    for hook in hooks:
+        out = wfhooks.run(hook, payload, env, str(root))
+        if out.verdict == "allow":
+            continue
+        text = (f"policy hook post-check {_visible(hook['name'])}: {out.verdict}"
+                + (f" (exit {out.code})" if out.code is not None else "")
+                + (f": {out.line}" if out.line else ""))
+        extra.append(("warning" if out.verdict == "warn" else "error", text))
+    return extra
+
+
 def cmd_check_project(args, env: dict, home: Path) -> int:
     try:
         root = project_root(args.path, True)
@@ -1611,6 +1631,11 @@ def cmd_check_project(args, env: dict, home: Path) -> int:
         print(f"Refused: {exc}")
         return REFUSED
     findings = check_project(root, home)
+    try:
+        findings += _post_check_findings(root, findings, home, env)
+    except Refused as exc:  # an invalid hooks.json refuses, as for every command that runs a hook
+        print(f"Refused: {exc}")
+        return REFUSED
     print(f"Project root: {root}")
     order = {"error": 0, "warning": 1, "info": 2}
     for level, msg in sorted(findings, key=lambda f: order[f[0]]):
@@ -1976,6 +2001,35 @@ def _launch_hook(home: Path, args, agent: str, role: str, worktree: str, repo, c
     payload = {"task": args.task_id, "agent": agent, "model": args.model, "effort": args.effort,
                "role": role, "worktree": worktree, "repo": str(repo) if repo else None}
     return ("pre-launch", payload, str(cwd) if cwd else None, home)
+
+
+def _budget_signals(ctx: dict, agent: str) -> list[str]:
+    """What makes the launching provider's budget worth a policy hook: a metered limit the entered
+    measurement has crossed (policy warn; under gate _metered_check refused already), or its
+    advisory quota near or exhausted. Read-only. Fixed strings only."""
+    signals = []
+    for key, limit, label, _value, crossed in _metered(ctx, [agent])["providers"][agent]:
+        if crossed:
+            signals.append(f"metered {key} {limit} crossed ({label})")
+    q = ctx["usage"].get("providers", {}).get(agent)
+    if q:
+        now = time.time()
+        if wfbudget.quota_exhausted(q, now):
+            signals.append("quota exhausted")
+        elif wfbudget.quota_state(q, now, ctx["usage"].get("reserve_pct", wfbudget.RESERVE_PCT)) \
+                == "near":
+            signals.append("quota near")
+    return signals
+
+
+def _on_budget(ctx: dict, home: Path, env: dict, dry_run: bool, payload: dict,
+               cwd: str | None, hooks: list | None = None) -> None:
+    """Run the on-budget hooks, only when the provider has a budget signal. Before anything is
+    reserved and under no lock. A block raises Refused."""
+    signals = _budget_signals(ctx, payload["agent"])
+    if signals:
+        _run_policy("on-budget", dict(payload, signals=signals), home, env, dry_run, cwd,
+                    hooks=hooks)
 
 
 def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
@@ -3337,6 +3391,14 @@ def _budget_gate(args, env: dict, home: Path, scope: str, role: str, agent: str,
         _metered_check(ctx, agent)
     except wfbudget.BudgetError as exc:
         raise Refused(f"budget: {exc}")
+    try:  # no lock is held; a block leaves nothing counted
+        _on_budget(ctx, home, env, bool(getattr(args, "dry_run", False)),
+                   {"task": task, "agent": agent, "model": getattr(args, "model", None),
+                    "effort": getattr(args, "effort", None), "role": role,
+                    "worktree": getattr(args, "worktree", None),
+                    "repo": str(repo) if repo else None}, str(repo) if repo else None)
+    except Refused as exc:
+        raise Refused(f"budget: {exc}") from None
 
     def reserve():
         try:
@@ -5717,6 +5779,17 @@ def cmd_release(args, env: dict, home: Path) -> int:
     doc = _read_task_owner(path, task, repo)
     new, handoff, stamp = build(doc)
     changed = doc is None or _release_changed(doc, new)
+    if changed and handoff:  # before the owner lock; the lock's re-check catches any change
+        _lease = doc["current"] if doc else None
+        _run_policy("pre-handoff",
+                    {"task": task, "agent": _lease["agent"] if _lease else None,
+                     "model": _lease["model"] if _lease else None,
+                     "effort": _lease["effort"] if _lease else None,
+                     "role": _lease["role"] if _lease else "release",
+                     "worktree": f"path:{top}", "repo": str(repo),
+                     "handoff": {"kind": handoff["kind"], "ref": handoff["ref"]},
+                     "head": stamp["head"]},
+                    home, env, not args.apply, top)
     if args.apply and changed:
         with _owner_lock(home, env):
             again = _read_task_owner(path, task, repo)
@@ -7481,6 +7554,11 @@ def cmd_doctor(args, env: dict, home: Path) -> int:
         table(info["capabilities"])
     for err in report["adapter_errors"]:
         print(_visible(f"adapters: {err}"), file=sys.stderr)
+    top = _cwd_top()
+    if top:  # hooks are global-only: a repository's own file is never run, only noticed
+        proj = routing_config_paths(top, home, env, name="hooks.json")[1]
+        if os.path.lexists(proj):
+            print(_visible(f"project hooks.json found at {proj}: not run (hooks are global-only)"))
     return code  # a missing CLI is a report, not a failure; an invalid adapters.json is
 
 
@@ -8481,6 +8559,16 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             try:  # measurements may have been entered since the preflight: a gate stops the run
                 _metered_check(ctx, ln["agent"], warned)
             except wfbudget.BudgetError as exc:  # nothing of this task started: it stays pending
+                unlaunched(tid, exc)
+            try:  # before the slot is reserved; no lock is held
+                _pin = pinned.get(tid)
+                _on_budget(ctx, home, env, not args.apply,
+                           {"task": tid, "agent": ln["agent"],
+                            "model": _cmd_opt(ln["cmd"], "--model"),
+                            "effort": _cmd_opt(ln["cmd"], "--effort"), "role": ln["role"],
+                            "worktree": f"path:{_pin.top}" if _pin else None,
+                            "repo": str(base)}, str(base), policy_hooks)
+            except Refused as exc:  # the task stays pending, as for a metered gate
                 unlaunched(tid, exc)
             try:  # a retry (second attempt on) counts against the retry limit, keeps its role
                 ledger = _budget_check(ctx, scope, ln["role"], ln["agent"], tid,
