@@ -6377,7 +6377,8 @@ class BudgetCommandTests(Base):
                              "--apply")
         self.assertEqual(code, 0, out)
         code, out = self.cli("usage")
-        self.assertIn("provider codex: advisory quota 9/10 used, resets 2999-01-01T00:00:00Z (near)", out)
+        self.assertIn("provider codex: quota 9/10 used (soft, reserve 80%), resets 2999-01-01T00:00:00Z (in ", out)
+        self.assertIn(") (near)", out)
         self.assertIn("provider claude" if "provider claude" in out else "authorized providers: claude", out)
         self.assertEqual(self.cli("usage", "--quota", "codex", "--limit", "10")[0], wf.REFUSED)
         # the next routed task prefers the authorized provider; an explicit choice is kept
@@ -6728,7 +6729,9 @@ class BudgetCommandTests(Base):
             code, out = self.run_two_step(
                 lambda: self.cli("usage", "--clear-quota", "codex", "--apply"))
         self.assertEqual(code, 0, out)
-        self.assertIn("b stays on claude: codex is not installed", out)
+        # codex is the routed default but not installed: b is routed to claude from the start
+        self.assertNotIn("--agent codex", out)
+        self.assertIn("--worktree name:b --agent claude", out)
 
     def test_a_refunded_first_launch_leaves_no_profile_behind(self):
         orca = (self.bin / "orca").read_text()
@@ -7027,12 +7030,12 @@ class BudgetCommandTests(Base):
     def test_usage_changes_replace_existing_entries(self):
         for used in ("9", "1"):
             self.cli("usage", "--quota", "codex", "--limit", "10", "--used", used, "--apply")
-        self.assertIn("advisory quota 1/10", self.cli("usage")[1])
+        self.assertIn("quota 1/10 used (soft", self.cli("usage")[1])
         self.cli("usage", "--authorize", "claude", "--apply")
         self.cli("usage", "--authorize", "gemini", "--apply")
         self.assertIn("authorized providers: claude, gemini", self.cli("usage")[1])
         self.cli("usage", "--clear-quota", "codex", "--apply")
-        self.assertNotIn("advisory quota", self.cli("usage")[1])
+        self.assertNotIn("quota 1/10 used", self.cli("usage")[1])
 
     def test_ledgers_are_per_repository_and_start_reads_the_target_repos_config(self):
         a, b = self.tmp / "a", self.tmp / "b"
