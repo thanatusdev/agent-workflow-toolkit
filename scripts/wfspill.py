@@ -8,6 +8,7 @@ redact secrets: artifacts are private files (0600 in a 0700 directory), nothing 
 from __future__ import annotations
 
 import collections
+import datetime
 import os
 import re
 
@@ -200,6 +201,24 @@ def artifact_name(stamp: str, argv0: str, rand: str) -> str:
     base = re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.basename(argv0))
     base = re.sub(r"\.{2,}", ".", base)[:32].lstrip(".-_") or "cmd"  # no ".." in an id
     return f"{stamp}-{base}-{rand}"
+
+
+_ARTIFACT_ID = r"[0-9]{8}T[0-9]{6}Z-(?![.\-_])(?!.*\.\.)[A-Za-z0-9_.\-]{1,32}-[0-9a-f]{6}"
+_ARTIFACT_FILE = re.compile(r"(?:(?P<log>" + _ARTIFACT_ID + r")\.log|\.(?P<spool>" + _ARTIFACT_ID
+                            + r")\.tmp)\Z")
+
+
+def artifact_file_kind(name: str) -> str | None:
+    """"log" (a finished artifact), "spool" (an unfinished .<id>.tmp) or None: exactly the names
+    artifact_name can produce, nothing else."""
+    m = _ARTIFACT_FILE.match(name)
+    if m is None:
+        return None
+    try:  # a stamp exec could have written: a real UTC date and time
+        datetime.datetime.strptime(name.lstrip(".")[:16], "%Y%m%dT%H%M%SZ")
+    except ValueError:
+        return None
+    return "log" if m.group("log") else "spool"
 
 
 def bare_artifact_name(arg: str) -> str | None:
