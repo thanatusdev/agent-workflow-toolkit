@@ -889,16 +889,29 @@ class SkillContentTests(unittest.TestCase):
     def test_the_switch_note_names_the_confirmation_destination(self):
         gh = wf.confirm_note("42")
         self.assertIn("comment on issue #42", gh)
+        self.assertIn("read the handoff the latest `## Handoff` comment on issue #42", gh)
         self.assertNotIn("TAKEOVER.md", gh)
-        self.assertIn("TAKEOVER.md", wf.confirm_note("t3"))
         self.assertIn("handoff file is fine", gh)
+        local = wf.confirm_note("t3")
+        self.assertNotIn("TAKEOVER.md", local)  # #101 review 5: the issue names HANDOFF.md
+        self.assertIn("section appended to docs/agent/tasks/t3/HANDOFF.md (keep it", local)
+        self.assertIn("read the handoff docs/agent/tasks/t3/HANDOFF.md.", local)
+        self.assertIn("`git status --short -- . ':(exclude,literal)docs/agent/tasks/t3/HANDOFF.md'`",
+                      local)
+        self.assertIn("compare both", local)
+        self.assertIn("(no `HEAD:` line)", local)
 
     def test_handoff_skill_waits_for_the_takeover_confirmation(self):
         text = (wf.SKILLS_DIR / "task-handoff" / "SKILL.md").read_text(encoding="utf-8")
         for need in ("`## Takeover`", "Edit nothing before it", "only read-only commands",
-                     "don't launch another", "even if aw checked the handoff", "TAKEOVER.md",
-                     "session address"):
+                     "don't launch another", "even if aw checked the handoff",
+                     "a section appended to `HANDOFF.md`", "keeping its `## Takeover` sections",
+                     "status minus the handoff file", "compare both", "session address",
+                     "A coordinator instead launches it directly (step 8, no release, record or claim)",
+                     "a coordinator's: your prompt", "a message to your prompt's address",
+                     "(no `HEAD:` line)"):
             self.assertIn(need, text)
+        self.assertNotIn("TAKEOVER.md", text)
 
     def test_always_loaded_text_stays_within_word_budgets(self):
         # These load into agent sessions (the rules every session, a skill on each use),
@@ -1887,10 +1900,33 @@ class OrcaShortcutTests(Base):
         self.assertEqual(args[args.index("--worktree") + 1], f"path:{os.path.realpath(self.root)}")
         self.assertTrue(args[args.index("--prompt") + 1].startswith("Custom takeover t3."))
         prompt = args[args.index("--prompt") + 1]  # the confirmation rides along with an override
-        self.assertIn("docs/agent/tasks/t3/TAKEOVER.md", prompt)
-        self.assertIn("Before you edit anything", prompt)
+        handoff = os.path.join(os.path.realpath(self.root), "docs/agent/tasks/t3/HANDOFF.md")
+        # #101 review 4: the override says nothing about the handoff; the note requires it
+        self.assertIn(f"Before you edit anything or confirm, read the handoff {handoff}.", prompt)
         self.assertIn("even when aw verified the release", prompt)
         self.assertNotIn("Skip the state comparison", prompt)
+        # #101 review 5: the confirmation goes into that HANDOFF.md, not a separate file
+        self.assertIn(f"a `## Takeover` section appended to {handoff} (keep it", prompt)
+        self.assertNotIn("TAKEOVER.md", prompt)
+        # #101 review 2: the release excluded the uncommitted handoff, so the emitted status
+        # command does too: raw status shows it, the emitted one matches the released "clean"
+        self.assertIn("(clean, leaving out the handoff file)", prompt)
+        raw = subprocess.run(["git", "status", "--short"], cwd=self.root, capture_output=True,
+                             text=True, check=True).stdout
+        self.assertIn("docs/", raw)  # the untracked handoff directory
+        cmd = re.search(r"`(git status --short -- [^`]+)` \(run at the worktree root", prompt)[1]
+        self.assertEqual(subprocess.run(shlex.split(cmd), cwd=self.root, capture_output=True,
+                                        text=True, check=True).stdout, "")
+        # the emitted confirmation line, appended and kept, still passes the next release
+        path = Path(handoff)
+        head = wf.git(self.root, "rev-parse", "--short", "HEAD")
+        took = re.search(r"`(Took over at [^`]+)`", prompt)[1]
+        self.assertEqual(took, "Took over at <the HEAD you read>; status: <clean, or the files>")
+        path.write_text(path.read_text() + f"\n## Takeover\nTook over at {head}; status: clean\n")
+        code, out = self.cli("release", "t3", "--worktree", f"path:{self.root}",
+                             "--handoff", str(path))
+        self.assertEqual(code, wf.CHANGES, out)  # a dry run: the format is accepted
+        self.assertIn("would release: task t3", out)
         # The repo doc has no reviewer prompt, so the toolkit's is used.
         self.assertEqual(self.cli("review", "t3", "codex", "--worktree", "branch:task/t3")[0],
                          wf.OK)
@@ -3145,6 +3181,18 @@ class ContextGuardTests(unittest.TestCase):
         self.assertIn("Only read-only commands", out["reason"])
         self.assertNotIn("make no more tool calls", out["reason"])
         self.assertIn("do not launch another", out["reason"])
+        # #101 review 3: a coordinator with no ID launches directly and waits for a message
+        self.assertIn("If there is no ID (see above) and you are a coordinator", out["reason"])
+        self.assertIn("with no release, switch, task record or claim: `orca agent launch "
+                      "--worktree 'path:/work/My Project' --agent claude", out["reason"])
+        self.assertIn("compare both HEAD and status with those values", out["reason"])
+        self.assertIn("send `## Takeover` with the HEAD and status it read to that address before "
+                      "editing", out["reason"])
+        self.assertIn("Otherwise, with no ID, do not launch: write the handoff in your chat",
+                      out["reason"])
+        self.assertIn("a section in the local HANDOFF.md, or, as a coordinator, a message to your "
+                      "session address", out["reason"])
+        self.assertNotIn("TAKEOVER", out["reason"])
 
     def test_the_launch_targets_the_git_root_of_the_current_directory(self):
         repo = self.tmp / "other wt" / "sub"

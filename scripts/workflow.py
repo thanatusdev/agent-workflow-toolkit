@@ -1689,17 +1689,27 @@ SWITCH_NOTE = ("\nUse the task-handoff skill (Taking over) if you have it."
                " Use this session for this task only: start a fresh one for unrelated work, and pass state between workers through the task record or handoff, not shared chat.")
 
 
-def confirm_note(task_id: str) -> str:
+def confirm_note(task_id: str, handoff: dict | None = None, top: str | None = None) -> str:
     """The takeover rule every switch prompt carries, even over a repo-overridden Takeover
-    prompt: read HEAD and status fresh, then confirm where the waiting old session looks."""
+    prompt: read the specific handoff, read HEAD and status fresh (status like the release stamp,
+    without a local handoff file), then confirm where the waiting old session looks."""
     n = issue_number(task_id)
+    ref = handoff["ref"] if handoff else (f"the latest `## Handoff` comment on issue #{n}" if n
+                                          else _handoff_default(task_id))
+    local = handoff["kind"] == "local" if handoff else not n
+    status = "`git status --short`"
+    if local:  # the release stamp leaves the handoff file out, so the comparison does too
+        rel = os.path.relpath(ref, os.path.realpath(top)) if handoff and top else ref
+        status = (f"`git status --short -- . {shlex.quote(':(exclude,literal)' + rel)}` (run at "
+                  "the worktree root; it leaves out the handoff file, as the release did)")
     dest = (f"a `## Takeover` comment on issue #{n}" if n else
-            f"a `## Takeover` section appended to docs/agent/tasks/{task_id}/TAKEOVER.md "
-            "(not HANDOFF.md: your next handoff rewrites that)")
-    return ("\nBefore you edit anything, read the actual `git rev-parse --short HEAD` and "
-            "`git status --short` now, even when aw verified the release, and compare them with the "
-            f"released state (a later commit touching only the handoff file is fine). Only if they match, record {dest} naming the HEAD you read; the "
-            "old session waits for it. If they differ, edit nothing and say so there.")
+            f"a `## Takeover` section appended to {ref} (keep it when you rewrite that file)")
+    return (f"\nBefore you edit anything or confirm, read the handoff {ref}. Then read the actual "
+            f"`git rev-parse --short HEAD` and {status} now, even when aw verified the release, "
+            "and compare both with the released state (a later commit touching only the handoff "
+            f"file is fine). Only if they match, record {dest} with the line `Took over at <the "
+            "HEAD you read>; status: <clean, or the files>` (no `HEAD:` line); the old session "
+            "waits for it. If they differ, edit nothing and say so there.")
 
 
 REVIEW_NOTE = ("\n<base> is the Base recorded in TASK.md or the latest handoff; otherwise use "
@@ -3518,7 +3528,7 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
                        check_github=getattr(args, "check_github", False))
         fence.check(args.dry_run)
         reserve = fence.wrap(reserve)
-        prompt += fence.note
+        prompt += fence.note + confirm_note(args.task_id, fence.inherited, fence.top)
         if ck:  # launch where the checks ran: a name, alias or `active` may move
             selector = "path:" + ck.top
     # An agent's own workspace is "current"; a derived name:<worktree> may not exist.
@@ -3578,7 +3588,7 @@ def _unlink_quietly(path: str) -> None:
 
 
 def cmd_switch(args, env: dict, home: Path) -> int:
-    return _relaunch(args, env, "takeover", SWITCH_NOTE + confirm_note(args.task_id), home, cfg_role="implementer")
+    return _relaunch(args, env, "takeover", SWITCH_NOTE, home, cfg_role="implementer")
 
 
 CI_POLL_SECONDS = 30
@@ -4979,7 +4989,8 @@ class _Fence:
         github = handoff["kind"] == "github"
         read = self.check_github and github
         print(f"handoff: {_handoff_label(handoff, read)} ({label})")
-        where = (f"branch {self.branch or 'detached'} at HEAD {self.base[:9]} ({self._state})")
+        where = (f"branch {self.branch or 'detached'} at HEAD {self.base[:9]} ({self._state}"
+                 + ("" if github else ", leaving out the handoff file") + ")")
         if github and not read:
             self.note = (f"\naw did not read the handoff {handoff['ref']}: the releasing agent "
                          "attested it. aw checked only that the worktree is as it was released "
@@ -4988,8 +4999,8 @@ class _Fence:
         else:
             self.note = (f"\naw {'read' if github else 'checked'} the handoff " + handoff["ref"]
                          + (" on GitHub" if github else "") + f": it matches {where}. "
-                         "Taking over step 2 is covered, but still read HEAD and status fresh before "
-                         "confirming; then continue from its "
+                         "Taking over step 2 is covered, but still read the handoff, HEAD and status "
+                         "as below before confirming; then continue from its "
                          "Pending actions, and don't redo work or checks it reports as done."
                          + (f" Take over from exactly that comment ({handoff['ref']}), not from a "
                             "later ## Handoff comment: aw checked only that one, whatever 'latest "
