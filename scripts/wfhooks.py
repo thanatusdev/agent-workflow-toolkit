@@ -163,7 +163,10 @@ def redact_argv(argv: list) -> list:
             hide_next = False
         elif "=" in a and not a.startswith("="):
             key, _, val = a.partition("=")
-            out.append(f"{key}={REDACTED}" if _SECRET_KEY.search(key) or _looks_secret(val) else a)
+            if _SECRET_KEY.search(key) or _looks_secret(val):
+                out.append(f"{key}={REDACTED}")
+            else:  # the text may be one secret whose trailing `=` padding looks like a key/value
+                out.append(REDACTED if _looks_secret(a) else a)
         elif _looks_secret(a):
             out.append(REDACTED)
         else:

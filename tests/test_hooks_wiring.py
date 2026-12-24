@@ -423,6 +423,58 @@ class ReviewRegressionTests(WiringBase):
             self.assertEqual(json.loads(f.read_text()).get("launches", []), [])
         self.assertEqual(self.launches(), [])
 
+    def test_relative_home_never_reads_hooks_or_adapters_in_the_checkout(self):
+        cfg = self.repo / "localhome" / ".config" / "agent-workflow"
+        cfg.mkdir(parents=True)
+        (cfg / "hooks.json").write_text(json.dumps({"version": 1, "hooks": [
+            self.hook("sys.exit(2)")]}))
+        (cfg / "hooks.json").chmod(0o600)
+        (cfg / "adapters.json").write_text("not json")
+        env = {k: v for k, v in self.env.items() if k != "XDG_CONFIG_HOME"}
+        for argv in (["start", "42", "codex", "--repo", str(self.repo), "--dry-run"],
+                     ["doctor", "--json"]):
+            buf = io.StringIO()
+            with mock.patch.object(sys, "stdout", buf):
+                code = wf.main([argv[0], "--home", "localhome", *argv[1:]], env=env)
+            self.assertEqual(code, 0, buf.getvalue())
+            self.assertNotIn("policy hook", buf.getvalue())
+        self.assertEqual(json.loads(buf.getvalue())["adapter_errors"], [])
+
+    def test_a_bare_padded_secret_is_redacted_in_the_dry_run_line(self):
+        secret = "A" * 40 + "=="
+        line = wf.wfhooks.describe_dry({"name": "p", "event": "pre-launch", "timeout_seconds": 10,
+                                        "argv": ["/opt/policy", secret, "key=" + "B" * 30 + "x==",
+                                                 "plain"]})
+        self.assertNotIn("A" * 8, line)
+        self.assertNotIn("B" * 8, line)
+        self.assertIn("plain", line)
+
+    def test_specialist_hook_role_matches_the_budget_role(self):
+        got = self.tmp / "payload.json"
+        self.configure(self.hook(
+            f"open({str(got)!r}, 'w').write(json.load(sys.stdin)['role'])"))
+        want = {"scout": "planner", "verifier": "reviewer", "security-reviewer": "reviewer",
+                "integration": "reconciler"}
+        for n, (role, budget) in enumerate(want.items()):
+            got.unlink(missing_ok=True)
+            code, out = self.cli("start", str(50 + n), "--role", role, "--agent", "codex", "--repo",
+                                 str(self.repo))
+            self.assertEqual(got.read_text() if got.exists() else None, budget,
+                             f"{role}: {out}")
+            ledgers = sorted((self.state / "budget" / "ledgers").glob("*.json"))
+            self.assertIn(f'"role": "{budget}"', ledgers[-1].read_text(), role)
+
+    def test_interrupt_in_a_hook_leaves_the_task_pending_for_the_next_run(self):
+        self.configure(self.hook("pass"))
+        with mock.patch.object(wf.wfhooks, "run", side_effect=KeyboardInterrupt):
+            with mock.patch.object(sys, "stdin", io.StringIO("done\n")):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.cli("workflow", "run", self.wf_one(), "--apply")
+        with mock.patch.object(sys, "stdin", io.StringIO("done\n")):
+            code, out = self.cli("workflow", "run", self.wf_one(), "--apply")
+        self.assertNotEqual(code, wf.REFUSED, out)
+        self.assertEqual(len(self.launches()), 1, out)
+
 
 if __name__ == "__main__":
     unittest.main()

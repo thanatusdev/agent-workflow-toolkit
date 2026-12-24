@@ -1959,6 +1959,8 @@ def _policy_hooks(home: Path, env: dict) -> list | None:
     """The global hooks.json hooks, or None when there is no file. An invalid or unsafe file
     refuses (fail closed). Global only: a project file is never read."""
     path = routing_config_paths(None, home, env, name="hooks.json")[0]
+    if path is None:  # no absolute global config dir: no hooks, and never a checkout's file
+        return None
     try:
         return wfhooks.load(str(path))
     except wfhooks.HookError as exc:
@@ -2189,14 +2191,20 @@ ROUTING_MAX_BYTES = 64 * 1024
 
 
 def routing_config_paths(top: Path | None, home: Path, env: dict,
-                         name: str = "routing.json") -> list[Path]:
+                         name: str = "routing.json") -> list[Path | None]:
     """routing.json (or another config `name`) files, lowest precedence first: global, then the
-    project's (if any)."""
+    project's (if any). For hooks.json and adapters.json the global entry is None unless it is
+    absolute (see below), so a relative HOME never makes a checkout supply it."""
     if name in ("hooks.json", "adapters.json"):
-        # as hooks/context_guard.py global_policy_path: an absolute XDG_CONFIG_HOME only; a
-        # relative one (or ~) would resolve inside whatever checkout is current
+        # as hooks/context_guard.py global_policy_path: an absolute XDG_CONFIG_HOME, else an
+        # absolute HOME/.config, else no global file; a relative one (or ~) would resolve
+        # inside whatever checkout is current, and a repository must never supply hooks
         xdg = env.get("XDG_CONFIG_HOME")
         base = Path(xdg) if xdg and os.path.isabs(xdg) else home / ".config"
+        paths = [base / "agent-workflow" / name if base.is_absolute() else None]
+        if top is not None:
+            paths.append(top / ".agent-workflow" / name)
+        return paths
     else:
         base = Path(env["XDG_CONFIG_HOME"]).expanduser() if env.get("XDG_CONFIG_HOME") \
             else home / ".config"
@@ -2239,6 +2247,8 @@ def _custom_adapters(top: Path | None, home: Path, env: dict) -> tuple[dict, lis
     errors: list[str] = []
     paths = routing_config_paths(top, home, env, name="adapters.json")
     for source, path in zip(("global", "project"), paths):
+        if path is None:
+            continue
         try:
             specs = _read_routing_config(
                 path, lambda doc, p: P.validate_adapters(doc, p, reserved=tuple(found)))
@@ -4654,14 +4664,13 @@ def cmd_start(args, env: dict, home: Path) -> int:
     if brief_text:
         prompt += "\n\n" + brief_text
     cmd += ["--agent", args.agent, *_launch_opts(args), "--prompt", prompt]
+    # one role for the budget gate, the fence ledger and the pre-launch hook
+    launch_role = budget_role if args.role else KIND_ROLES.get(args.kind, "implementer")
     reserve = _budget_gate(args, env, home, _task_scope(args.task_id, Path(ck_here.top)),
-                           (budget_role if args.role else KIND_ROLES.get(args.kind, "implementer")),
-                           args.agent, args.task_id, repo)
+                           launch_role, args.agent, args.task_id, repo)
     task = n or args.task_id
     fence = _Fence(env, home, task, _owner_scope(args.task_id, ck_here.common), ck_here.common,
-                   "start",
-                   (budget_role if args.role else KIND_ROLES.get(args.kind, "implementer")),
-                   args.agent, args.model, args.effort, f"name:{name}", branch,
+                   "start", launch_role, args.agent, args.model, args.effort, f"name:{name}", branch,
                    force=_confirm_force if args.force else None, fallback_sig=fallback_sig)
     fence.check(args.dry_run)
     reserve = fence.wrap(reserve)
@@ -4673,9 +4682,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
         print(note)
     rc = _run_orca(cmd, env, args.dry_run, reserve=reserve, after=fence.after,
                    hold=lambda: fence.launch_fd, child_depth=(home, args.child_depth),
-                   hook=_launch_hook(home, args, args.agent,
-                                     ROLE_BUDGET.get(args.role, "implementer") if args.role
-                                     else KIND_ROLES.get(args.kind, "implementer"),
+                   hook=_launch_hook(home, args, args.agent, launch_role,
                                      f"name:{name}", repo, repo))
     if rc == OK:
         tid = n or args.task_id
@@ -4760,9 +4767,9 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
         prompt += "\n\n" + spec[1]
     supervised = role == "reviewer" and any(env.get(v) for v in ORCA_SESSION_ENVS)
     dropped = _degrade(args, root, home, env)
+    launch_role = "reviewer" if role == "reviewer" else "implementer"  # budget and hook agree
     reserve = _budget_gate(args, env, home, _task_scope(args.task_id, target),
-                           "reviewer" if role == "reviewer" else "implementer", args.agent,
-                           args.task_id, target, ctx)
+                           launch_role, args.agent, args.task_id, target, ctx)
     fence = None
     if role == "takeover":  # a writer: fenced like `start`
         common = ck.common if ck else None
@@ -4786,7 +4793,7 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
         print("note: " + _specialist_note(spec[0], args.agent))
     for line in dropped:
         print(line)
-    hook = _launch_hook(home, args, args.agent, role,
+    hook = _launch_hook(home, args, args.agent, launch_role,
                         (args.worktree or "current") if supervised else selector, root, root)
     if supervised:
         return _run_worker(args.worktree or "current", args.agent, args.model, args.effort, prompt,
@@ -7522,7 +7529,7 @@ def _doctor_report(env: dict, home: Path) -> dict:
         custom_providers[name] = {"installed": bool(path), "orca_listed": in_orca,
                                   "executable": ad.executable, "path": path,
                                   "orca_agent": ad.orca_id, "source": ad.source,
-                                  "config": _visible(str(cfg_paths[ad.source])),
+                                  "config": _visible(str(cfg_paths[ad.source] or "")),
                                   "capabilities": P.describe(ad, bool(path), in_orca)}
     return {"schema": "agent-workflow/doctor", "version": DOCTOR_SCHEMA_VERSION,
             "orca": {"path": host["orca"], "agent_list_readable": listed is not None,
@@ -8578,6 +8585,10 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                            _pin.top if _pin else str(base), policy_hooks)
             except Refused as exc:  # the task stays pending, as for a metered gate
                 unlaunched(tid, exc)
+            except BaseException:  # Ctrl-C in a hook: nothing launched, so pending, not running
+                sched.defer(tid)
+                persist()
+                raise
             try:  # a retry (second attempt on) counts against the retry limit, keeps its role
                 ledger = _budget_check(ctx, scope, ln["role"], ln["agent"], tid,
                                        record=args.apply, ledger=ledger,
@@ -8633,8 +8644,10 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 why[tid] = str(exc)
                 print(f"{tid}: {finish_task(tid, False, retry=False)}")
                 continue
-            except BaseException:  # Ctrl-C: the hook's group is killed; give the slot back
-                ledger = _release_slot(ctx, scope, ledger)
+            except BaseException:  # Ctrl-C: the hook's group is killed; give the slot back, and
+                ledger = _release_slot(ctx, scope, ledger)  # take the start back: nothing launched
+                sched.defer(tid)
+                persist()
                 raise
             i = ln["cmd"].index("--worktree") + 1
             ln = launches[tid] = dict(ln, cmd=[*ln["cmd"][:i], f"path:{pin.top}",
