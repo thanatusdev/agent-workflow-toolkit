@@ -53,6 +53,14 @@ run bootstrap-project "$T/new-repo" --home "$H"
 run bootstrap-project "$T/new-repo" --home "$H" --apply
 run check-project "$T/new-repo" --home "$H"
 run prompt implementer T-1
+echo; echo "### Specialist roles: list, show one, check result payloads"
+run roles
+run roles show scout --agent codex
+printf '{"verdict": "pass", "checks": [{"command": "make test", "exit_code": 0, "result": "pass"}]}' > "$T/verifier-ok.json"
+run roles check verifier "$T/verifier-ok.json"
+printf '{"verdict": "maybe"}' > "$T/verifier-bad.json"
+run roles check verifier "$T/verifier-bad.json"
+run roles check verifier "$T/verifier-bad.json" --strict
 run install-extras --home "$H" --targets claude,codex   # dry run: optional grilling skill
 (cd "$T/new-repo" && $GIT add -A && $GIT commit -qm bootstrap && git switch -qc feat/T-1)
 run new-task "$T/new-repo" T-1 --home "$H" --apply

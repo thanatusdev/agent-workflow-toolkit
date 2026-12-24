@@ -31,8 +31,8 @@ $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply
   task-handoff: install (1 file)
   task-sizing: install (1 file)
 
-Applied to 2 file(s) and 4 skill(s). Backup id: 20261224T153737Z
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261224T153737Z --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261224T162728Z
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261224T162728Z --apply
 [exit 0]
 
 $ workflow.py check-global --home <tmp>/home --targets claude,codex
@@ -109,8 +109,8 @@ $ workflow.py install-global --home <tmp>/home --targets claude,codex --apply --
   task-handoff: no change (already current)
   task-sizing: update in place (1 file changed)
 
-Applied to 1 skill(s). Backup id: 20261224T153738Z
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261224T153738Z --apply
+Applied to 1 skill(s). Backup id: 20261224T162729Z
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261224T162729Z --apply
 [exit 0]
 
 ### Precedence problem: a Codex override file hides AGENTS.md
@@ -134,20 +134,20 @@ $ workflow.py uninstall-global --home <tmp>/home --targets claude,codex --apply
   task-handoff: remove the files agent-workflow installed
   task-sizing: remove the files agent-workflow installed
 
-Applied to 2 file(s) and 4 skill(s). Backup id: 20261224T153738Z-1
-Undo with: python3 <toolkit>/scripts/workflow.py restore 20261224T153738Z-1 --apply
+Applied to 2 file(s) and 4 skill(s). Backup id: 20261224T162729Z-1
+Undo with: python3 <toolkit>/scripts/workflow.py restore 20261224T162729Z-1 --apply
 [exit 0]
 --- CLAUDE.md after uninstall ---
 # My personal preferences
 Use British spelling.
 
 $ workflow.py backups --home <tmp>/home
-20261224T153737Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
-20261224T153738Z  install-global  <tmp>/home/.agents/skills/task-sizing/SKILL.md
-20261224T153738Z-1  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
+20261224T162728Z  install-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
+20261224T162729Z  install-global  <tmp>/home/.agents/skills/task-sizing/SKILL.md
+20261224T162729Z-1  uninstall-global  <tmp>/home/.claude/CLAUDE.md, <tmp>/home/.codex/AGENTS.md, <tmp>/home/.claude/skills/task-handoff/SKILL.md, <tmp>/home/.claude/skills/task-handoff/.agent-workflow.json, <tmp>/home/.claude/skills/task-sizing/SKILL.md, <tmp>/home/.claude/skills/task-sizing/.agent-workflow.json, <tmp>/home/.agents/skills/task-handoff/SKILL.md, <tmp>/home/.agents/skills/task-handoff/.agent-workflow.json, <tmp>/home/.agents/skills/task-sizing/SKILL.md, <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json
 [exit 0]
 
-$ workflow.py restore 20261224T153738Z-1 --home <tmp>/home --apply
+$ workflow.py restore 20261224T162729Z-1 --home <tmp>/home --apply
 <tmp>/home/.claude/CLAUDE.md: restore previous content
 <tmp>/home/.codex/AGENTS.md: restore previous content
 <tmp>/home/.claude/skills/task-handoff/SKILL.md: restore previous content
@@ -159,7 +159,7 @@ $ workflow.py restore 20261224T153738Z-1 --home <tmp>/home --apply
 <tmp>/home/.agents/skills/task-sizing/SKILL.md: restore previous content
 <tmp>/home/.agents/skills/task-sizing/.agent-workflow.json: restore previous content
 
-Restored. The state before this restore is saved as backup 20261224T153738Z-2.
+Restored. The state before this restore is saved as backup 20261224T162730Z.
 [exit 0]
 --- CLAUDE.md after restore (first 4 lines) ---
 # My personal preferences
@@ -222,7 +222,88 @@ Implement task T-1 on its branch. Read AGENTS.md and the task record, docs/agent
 Make the minimal change that meets the acceptance criteria, with tests. Run the validation commands from AGENTS.md.
 Stop and ask if blocked or if scope must grow. Report with docs/agent/tasks/T-1/HANDOFF.md.
 When fixing review findings: fix each valid blocker (P0, P1, or P2 that violates a requirement or gate); you may contest an incorrect finding with evidence; a contested blocker the reviewer maintains goes to the human, not another fix round. Report one line per finding: fixed (commit), contested (evidence) or deferred (reason).
+
+Role: implementer. Make the smallest correct change that meets the acceptance criteria.
+Permissions: write.
+Scope: read repo, write owned.
+Budget (advisory): 60000 context tokens, 0 launches.
+Done when: acceptance criteria are met; tests are added and the relevant checks ran; changes are committed.
+Output: end your report with one fenced json block shaped {summary: string, commits: strings, checks: [{command: string, result: pass|fail|not-run}], pending: strings}.
+
+Edit only the files you own. Follow existing conventions and add no dependency or abstraction the task does not need. Add or update tests for changed behavior, then run the validation commands. Report failures verbatim and never weaken a check. Report unrelated problems instead of fixing them.
 [exit 0]
+
+### Specialist roles: list, show one, check result payloads
+
+$ workflow.py roles
+scout: Map the code and docs a task touches, without changing anything. (permissions: read-only; model role: scout)
+planner: Turn a task into ordered parts that each fit one session. (permissions: read-only; model role: planner)
+implementer: Make the smallest correct change that meets the acceptance criteria. (permissions: write; model role: implementer)
+reviewer: Find real defects in a change before it merges. (permissions: read-only; model role: reviewer)
+verifier: Run the stated checks and report their results as they are. (permissions: read-only; model role: verifier)
+security-reviewer: Find security and privacy defects in a change before it merges. (permissions: read-only; model role: reviewer)
+integration: Combine finished branches and settle conflicts. (permissions: write; model role: reconciler)
+[exit 0]
+
+$ workflow.py roles show scout --agent codex
+{
+  "name": "scout",
+  "version": 1,
+  "purpose": "Map the code and docs a task touches, without changing anything.",
+  "model_role": "scout",
+  "budget_role": "planner",
+  "effort": "medium",
+  "permissions": "read-only",
+  "scope": {
+    "read": "repo",
+    "write": "none"
+  },
+  "budget": {
+    "context_tokens": 40000,
+    "launches": 0
+  },
+  "output": {
+    "summary": "string",
+    "files": {
+      "items": {
+        "path": "string",
+        "why": "string"
+      }
+    },
+    "open_questions": "strings"
+  },
+  "done_when": [
+    "every relevant file is listed with a reason",
+    "open questions are stated, not guessed"
+  ]
+}
+route: role scout, preset balanced, agent codex, model provider default, effort provider default
+permission codex: through orca advisory; direct launch supported (flags: --sandbox read-only)
+---
+Role: scout. Map the code and docs a task touches, without changing anything.
+Permissions: read-only: change no repository file; write only your report.
+Scope: read repo, write none.
+Budget (advisory): 40000 context tokens, 0 launches.
+Done when: every relevant file is listed with a reason; open questions are stated, not guessed.
+Output: end your report with one fenced json block shaped {summary: string, files: [{path: string, why: string}], open_questions: strings}.
+
+Read AGENTS.md and the task record, then search narrowly. Name the files, callers and invariants the task touches. Quote paths and line numbers, not whole files. Do not edit, create or delete anything, and do not propose a design. If a fact is unverified, say so in open_questions.
+[exit 0]
+
+$ workflow.py roles check verifier <tmp>/verifier-ok.json
+valid: verifier result
+[exit 0]
+
+$ workflow.py roles check verifier <tmp>/verifier-bad.json
+invalid: verdict: must be one of pass, fail
+invalid: checks: missing
+[exit 1]
+
+$ workflow.py roles check verifier <tmp>/verifier-bad.json --strict
+invalid: verdict: must be one of pass, fail
+invalid: checks: missing
+Refused: verifier result has 2 problem(s)
+[exit 2]
 
 $ workflow.py install-extras --home <tmp>/home --targets claude,codex
   <tmp>/home/.claude/skills [claude]: missing grilling, grill-me, to-spec, to-tickets, triage, implement, setup-matt-pocock-skills
@@ -236,7 +317,7 @@ Dry run: nothing downloaded. --apply runs the command(s) above: npx fetches skil
 $ workflow.py new-task <tmp>/new-repo T-1 --home <tmp>/home --apply
   create docs/agent/tasks/T-1/TASK.md
   create docs/agent/tasks/T-1/HANDOFF.md
-  base 331dbbd, branch feat/T-1
+  base b317cf7, branch feat/T-1
 
 Created. Commit these files on the task's branch.
 [exit 0]
@@ -377,7 +458,7 @@ Dry run: nothing written. Add --apply.
 
 $ workflow.py profiles --home <tmp>/home --use eco --apply
 would set: preset -> eco in <tmp>/home/.config/agent-workflow/routing.json
-backup: 20261224T153741Z (undo with: restore 20261224T153741Z --apply)
+backup: 20261224T162734Z (undo with: restore 20261224T162734Z --apply)
 [exit 0]
 
 --- A project routing.json sets who writes and who reviews ---
@@ -391,6 +472,7 @@ profile: eco, mode: normal
   depth: this launch 2 (estimated: the launching agent was not started by aw, so 1 is a lower bound)
 provider claude: no quota entered
 Role reviewer (preset eco, global): claude, model claude-opus-5-5, effort high (passed); overridden: none
+note: reviewer is read-only: advisory (orca passes no CLI permission flag); to enforce, start claude yourself with --permission-mode plan
 $ orca orchestration worker-start --environment local --spec-file '<spec file>' --worktree current --agent claude --model claude-opus-5-5 --effort high
 Dry run: nothing launched.
 [exit 0]
@@ -509,10 +591,12 @@ profile: eco, mode: normal
 provider antigravity: no quota entered
 provider claude: no quota entered
 provider codex: no quota entered
-$ orca agent launch --worktree name:plan --agent claude --model claude-opus-5-5 --effort high --prompt 'Follow AGENTS.md. Don'"'"'t push or merge. Say clearly when you are done.\x0aWorkflow task plan: Plan the change\x0aRead first: AGENTS.md\x0aWrite: docs/plan.md\x0aAcceptance: plan lists scope and checks' --json
-$ orca agent launch --worktree name:api --agent codex --model gpt-6.2-sol --effort medium --prompt 'Follow AGENTS.md. Don'"'"'t push or merge. Say clearly when you are done.\x0aWorkflow task api: Implement the API\x0aFiles you own: src/api.py\x0aValidation: python3 -m unittest discover -s tests -q\x0aOutputs of your dependencies: plan (docs/plan.md; in worktree name:plan)' --json
+$ orca agent launch --worktree name:plan --agent claude --model claude-opus-5-5 --effort high --prompt 'Follow AGENTS.md. Don'"'"'t push or merge. Say clearly when you are done.\x0aWorkflow task plan: Plan the change\x0aRead first: AGENTS.md\x0aWrite: docs/plan.md\x0aAcceptance: plan lists scope and checks\x0a\x0aRole: planner. Turn a task into ordered parts that each fit one session.\x0aPermissions: read-only: change no repository file; write only your report.\x0aScope: read repo, write report.\x0aBudget (advisory): 40000 context tokens, 1 launches.\x0aDone when: each part has files and an acceptance check; risks and open questions are listed.\x0aOutput: end your report with one fenced json block shaped {summary: string, parts: [{title: string, files: strings, acceptance: string}], risks: strings, open_questions: strings}.\x0a\x0aRead the task record and the code it touches. Split the work into parts that each end green and are committed separately, ordered by dependency. Name the exact validation commands per part. Write the plan to the task record, or to the paths your task lists under Write, and nowhere else; change no repository code. Flag decisions that belong to the user.' --json
+  note: planner is read-only: advisory (orca passes no CLI permission flag); to enforce, start claude yourself with --permission-mode plan
+$ orca agent launch --worktree name:api --agent codex --model gpt-6.2-sol --effort medium --prompt 'Follow AGENTS.md. Don'"'"'t push or merge. Say clearly when you are done.\x0aWorkflow task api: Implement the API\x0aFiles you own: src/api.py\x0aValidation: python3 -m unittest discover -s tests -q\x0aOutputs of your dependencies: plan (docs/plan.md; in worktree name:plan)\x0a\x0aRole: implementer. Make the smallest correct change that meets the acceptance criteria.\x0aPermissions: write.\x0aScope: read repo, write owned.\x0aBudget (advisory): 60000 context tokens, 0 launches.\x0aDone when: acceptance criteria are met; tests are added and the relevant checks ran; changes are committed.\x0aOutput: end your report with one fenced json block shaped {summary: string, commits: strings, checks: [{command: string, result: pass|fail|not-run}], pending: strings}.\x0a\x0aEdit only the files you own. Follow existing conventions and add no dependency or abstraction the task does not need. Add or update tests for changed behavior, then run the validation commands. Report failures verbatim and never weaken a check. Report unrelated problems instead of fixing them.' --json
 $ orca agent launch --worktree name:docs --agent antigravity --model gemini-4-hydrogen --effort low --prompt 'Follow AGENTS.md. Don'"'"'t push or merge. Say clearly when you are done.\x0aWorkflow task docs: Write the docs\x0aFiles you own: docs/api.md\x0aOutputs of your dependencies: plan (docs/plan.md; in worktree name:plan)' --json
-$ orca agent launch --worktree name:review --agent codex --model gpt-6.2-sol --effort high --prompt 'Follow AGENTS.md. Don'"'"'t push or merge. Say clearly when you are done.\x0aWorkflow task review: Review the result' --json
+$ orca agent launch --worktree name:review --agent codex --model gpt-6.2-sol --effort high --prompt 'Follow AGENTS.md. Don'"'"'t push or merge. Say clearly when you are done.\x0aWorkflow task review: Review the result\x0a\x0aRole: reviewer. Find real defects in a change before it merges.\x0aPermissions: read-only: change no repository file; write only your report.\x0aScope: read repo, write report.\x0aBudget (advisory): 40000 context tokens, 0 launches.\x0aDone when: every finding has a file, line, scenario and evidence; the verdict follows from the findings.\x0aOutput: end your report with one fenced json block shaped {verdict: approve|changes|blocked, findings: [{severity: P0|P1|P2|P3, file: string, line: int, scenario: string, evidence: string}]}.\x0a\x0aReview the diff against the base, not the whole repo. Read the contracts and callers of what changed. Report only defects you can show with a concrete scenario; skip style. Rank by severity. Change no repository file. Approve only when no P0 or P1 remains.' --json
+  note: reviewer is read-only: advisory (orca passes no CLI permission flag); to enforce, start codex yourself with --sandbox read-only
 Dry run: nothing launched. Add --apply to launch (worktrees must exist; see aw start).
 plan: 4 launches in dependency order, 0 blocked
 [exit 0]
@@ -620,18 +704,18 @@ $ workflow.py exec --mode test -- python3 -c import sys; [print('FAIL: test_x' i
 2999: ok 2997
 3000: ok 2998
 3001: ok 2999
-[aw exec] exit 1; full output: <tmp>/state/artifacts/20261224T153744Z-python3-33c136.log
+[aw exec] exit 1; full output: <tmp>/state/artifacts/20261224T162738Z-python3-8639a7.log
 [exit 1]
 
-$ workflow.py inspect 20261224T153744Z-python3-33c136 --lines 1500:1503
+$ workflow.py inspect 20261224T162738Z-python3-8639a7 --lines 1500:1503
 1500: ok 1498
 1501: ok 1499
 1502: FAIL: test_x
 1503: ok 1501
 [exit 0]
 
-$ workflow.py inspect 20261224T153744Z-python3-33c136 --grep FAIL --max-matches 5
-1: [aw exec] python3 -c 'import sys; [print('"'"'FAIL: test_x'"'"' if i == 1500 else '"'"'ok %d'"'"' % i) for i in range(3000)]; sys.exit(1)'; cwd <tmp>; started 2026-12-24T15:37:44Z
+$ workflow.py inspect 20261224T162738Z-python3-8639a7 --grep FAIL --max-matches 5
+1: [aw exec] python3 -c 'import sys; [print('"'"'FAIL: test_x'"'"' if i == 1500 else '"'"'ok %d'"'"' % i) for i in range(3000)]; sys.exit(1)'; cwd <tmp>; started 2026-12-24T16:27:38Z
 1502: FAIL: test_x
 [exit 0]
 
@@ -651,24 +735,24 @@ Refused: no verified handoff for task 7. Write the handoff (task-handoff skill),
 # The writer's handoff has one HEAD line and one branch line, each a whole line (the template's format); then it releases (dry run, then --apply):
 
 $ workflow.py release 7 --home <tmp>/home --worktree path:<tmp>/own-repo --handoff HANDOFF.md
-would release: task 7, lease 3cb37814
-worktree: <tmp>/own-repo (branch issue/7, HEAD df1d800d4, clean)
-handoff: local <tmp>/own-repo/HANDOFF.md (sha256 57fc997c1522)
+would release: task 7, lease 1d89aafd
+worktree: <tmp>/own-repo (branch issue/7, HEAD 0d944792a, clean)
+handoff: local <tmp>/own-repo/HANDOFF.md (sha256 29953b27a5cd)
 Dry run: nothing written; add --apply to release.
 [exit 1]
 
 $ workflow.py release 7 --home <tmp>/home --worktree path:<tmp>/own-repo --handoff HANDOFF.md --apply
-released: task 7, lease c58c0bb1
-worktree: <tmp>/own-repo (branch issue/7, HEAD df1d800d4, clean)
-handoff: local <tmp>/own-repo/HANDOFF.md (sha256 57fc997c1522)
+released: task 7, lease 01e7189d
+worktree: <tmp>/own-repo (branch issue/7, HEAD 0d944792a, clean)
+handoff: local <tmp>/own-repo/HANDOFF.md (sha256 29953b27a5cd)
 [exit 0]
 
 $ workflow.py sessions --home <tmp>/home
-7 3098ba75: released unknown agent default effort default, lease c58c0bb1 since 2026-12-24T15:37Z (aw release), launch none, worktree <tmp>/own-repo, handoff local; stale: no
+7 5c407d58: released unknown agent default effort default, lease 01e7189d since 2026-12-24T16:27Z (aw release), launch none, worktree <tmp>/own-repo, handoff local; stale: no
 [exit 0]
 
 $ workflow.py status 7 --home <tmp>/home --worktree path:<tmp>/own-repo --json
-{"budget": {"launches": 0, "mode": "normal", "profile": "eco"}, "cache": "unavailable here; aw prompt-cache --transcript PATH", "context": null, "handoff": {"checked": true, "github_verified": false, "kind": "local", "matches": "yes", "reason": null, "ref": "<tmp>/own-repo/HANDOFF.md"}, "other_agents": "not visible to aw; orca agent list --worktree <sel>", "owner": {"acquired_at": 1798126666, "agent": null, "branch": "issue/7", "effort": null, "forced": false, "handoff": {"checked": true, "kind": "local", "ref": "<tmp>/own-repo/HANDOFF.md"}, "launch": "pending", "launching": false, "lease": "c58c0bb1586e2961", "model": null, "released_at": 1798126666, "role": "legacy", "stale": [], "stamp": {"branch": "issue/7", "dirty": false, "fingerprint": null, "head": "df1d800d4ad166b041d8da3eb791fe594bdb3242"}, "state": "released", "status": "released", "via": "release", "worktree": "<tmp>/own-repo"}, "state": {"branch": "issue/7", "dirty": true, "head": "df1d800d4ad166b041d8da3eb791fe594bdb3242"}, "task": "7", "version": 1, "worktree": "<tmp>/own-repo"}
+{"budget": {"launches": 0, "mode": "normal", "profile": "eco"}, "cache": "unavailable here; aw prompt-cache --transcript PATH", "context": null, "handoff": {"checked": true, "github_verified": false, "kind": "local", "matches": "yes", "reason": null, "ref": "<tmp>/own-repo/HANDOFF.md"}, "other_agents": "not visible to aw; orca agent list --worktree <sel>", "owner": {"acquired_at": 1798129659, "agent": null, "branch": "issue/7", "effort": null, "forced": false, "handoff": {"checked": true, "kind": "local", "ref": "<tmp>/own-repo/HANDOFF.md"}, "launch": "pending", "launching": false, "lease": "01e7189d9fc4d5c5", "model": null, "released_at": 1798129659, "role": "legacy", "stale": [], "stamp": {"branch": "issue/7", "dirty": false, "fingerprint": null, "head": "0d944792ad3e2750df06dd296f26825d3d1dec50"}, "state": "released", "status": "released", "via": "release", "worktree": "<tmp>/own-repo"}, "state": {"branch": "issue/7", "dirty": true, "head": "0d944792ad3e2750df06dd296f26825d3d1dec50"}, "task": "7", "version": 1, "worktree": "<tmp>/own-repo"}
 [exit 0]
 
 $ workflow.py switch 7 codex --home <tmp>/home --worktree path:<tmp>/own-repo --dry-run
@@ -679,13 +763,13 @@ profile: eco, mode: normal
   max_depth: 3 (enforced)
   depth: this launch 2 (estimated: the launching agent was not started by aw, so 1 is a lower bound)
 provider codex: no quota entered
-ownership: released unknown agent default effort default, lease c58c0bb1 since 2026-12-24T15:37Z (aw release), launch none, worktree <tmp>/own-repo, session reference: not recorded -> new lease
-handoff: local <tmp>/own-repo/HANDOFF.md (sha256 57fc997c1522) (verified)
+ownership: released unknown agent default effort default, lease 01e7189d since 2026-12-24T16:27Z (aw release), launch none, worktree <tmp>/own-repo, session reference: not recorded -> new lease
+handoff: local <tmp>/own-repo/HANDOFF.md (sha256 29953b27a5cd) (verified)
 $ orca agent launch --worktree path:<tmp>/own-repo --agent codex --prompt 'Take over task #7. Read the task record, GitHub issue #7 (`gh issue view 7 --comments`), and its latest handoff, and check out the branch at the HEAD recorded there.
 Confirm the state with `git status` and the listed checks, then, before you edit, record the takeover as the task-handoff skill says: a `## Takeover` comment on the issue, or a section appended to `HANDOFF.md` for a local task, naming the HEAD you read now (the old session waits for one newer than any before your launch). Don'"'"'t redo finished work.
 Continue from the pending actions. Report with a `## Handoff` comment on issue #7.
 Use the task-handoff skill (Taking over) if you have it. Use this session for this task only: start a fresh one for unrelated work, and pass state between workers through the task record or handoff, not shared chat.
-aw checked the handoff <tmp>/own-repo/HANDOFF.md: it matches branch issue/7 at HEAD df1d800d4 (clean, leaving out the handoff file). Taking over step 2 is covered, but still read the handoff, HEAD and status as below before confirming; then continue from its Pending actions, and don'"'"'t redo work or checks it reports as done.
+aw checked the handoff <tmp>/own-repo/HANDOFF.md: it matches branch issue/7 at HEAD 0d944792a (clean, leaving out the handoff file). Taking over step 2 is covered, but still read the handoff, HEAD and status as below before confirming; then continue from its Pending actions, and don'"'"'t redo work or checks it reports as done.
 Before you edit anything or confirm, read the handoff <tmp>/own-repo/HANDOFF.md. Then read the actual `git rev-parse --short HEAD` and `git status --short -- . '"'"':(exclude,literal)HANDOFF.md'"'"'` (run at the worktree root; it leaves out the handoff file, as the release did) now, even when aw verified the release, and compare both with the released state (a later commit touching only the handoff file is fine). Only if they match, record a `## Takeover` comment on issue #7 with the line `Took over at <the HEAD you read>; status: <clean, or the files>` (no `HEAD:` line); the old session waits for a receipt newer than those before its launch. If they differ, edit nothing and say so there.'
 Dry run: nothing launched.
 [exit 0]
@@ -694,9 +778,9 @@ Dry run: nothing launched.
 
 $ workflow.py status 7 --home <tmp>/home --worktree path:<tmp>/own-repo
 task: 7
-worktree: <tmp>/own-repo (HEAD df1d800d4, dirty)
-owner: released unknown agent default effort default, lease c58c0bb1 since 2026-12-24T15:37Z (aw release), launch none, worktree <tmp>/own-repo, session reference: not recorded
-handoff: local <tmp>/own-repo/HANDOFF.md (sha256 57fc997c1522); matches the worktree: no (the handoff <tmp>/own-repo/HANDOFF.md changed, is missing or is no longer a regular file inside the worktree (no symlink) since task 7 was released; release again.)
+worktree: <tmp>/own-repo (HEAD 0d944792a, dirty)
+owner: released unknown agent default effort default, lease 01e7189d since 2026-12-24T16:27Z (aw release), launch none, worktree <tmp>/own-repo, session reference: not recorded
+handoff: local <tmp>/own-repo/HANDOFF.md (sha256 29953b27a5cd); matches the worktree: no (the handoff <tmp>/own-repo/HANDOFF.md changed, is missing or is no longer a regular file inside the worktree (no symlink) since task 7 was released; release again.)
 context: not recorded (pass --session K)
 cache: unavailable here; aw prompt-cache --transcript PATH
 budget: profile eco, mode normal; this task: 0 launches (aw usage for limits)

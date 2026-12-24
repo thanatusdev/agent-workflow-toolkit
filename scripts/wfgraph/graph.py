@@ -6,6 +6,9 @@ Task fields (unknown keys are errors, so later versions can add fields safely):
   files [path] (owned: no other task may own the same path), docs [path] (read only),
   outputs [path], acceptance [str], validation [[argv, ...]] (allowlisted, no shell),
   budget {max_minutes, max_tokens}, retry {max_attempts}, status, risk (low|high).
+Roles (ROLES) include the specialist roles scout, verifier, security-reviewer and integration.
+The read-only ones (READ_ONLY_ROLES: scout, planner, reviewer, verifier, security-reviewer)
+cannot own `files`; their report paths go under `outputs`.
 Initial status can be pending, done, failed or blocked: `running` is runtime state only.
 Validation collects every problem; it never executes anything. Owned paths are compared by
 name only (normalized, Unicode NFC, case-insensitive; `..` and absolute paths refused). It does
@@ -27,7 +30,11 @@ from . import providers
 
 SCHEMA_VERSION = 1
 PROVIDERS = tuple(providers.PROVIDERS)
-ROLES = ("planner", "implementer", "reviewer", "reconciler", "docs", "auditor")
+ROLES = ("planner", "implementer", "reviewer", "reconciler", "docs", "auditor", "scout",
+         "verifier", "security-reviewer", "integration")
+# Read-only specialist roles (#64) cannot own `files` (outputs are report artifacts, allowed).
+# Must equal wfspecialist.READ_ONLY (a test checks it: this package cannot import that module).
+READ_ONLY_ROLES = ("scout", "planner", "reviewer", "verifier", "security-reviewer")
 RISKS = ("low", "high")  # only `high` asks for an independent review
 STATUSES = ("pending", "running", "done", "failed", "blocked")
 INITIAL_STATUSES = tuple(x for x in STATUSES if x != "running")  # running is runtime state
@@ -173,6 +180,9 @@ def _check_task(t: dict, where: str, errors: list[str]) -> None:
             errors.append(f"{where}: {key} {t[key]!r} is not one of {', '.join(allowed)}"
                           if key != "role" else f"{where}: unknown role {t[key]!r} "
                           f"(one of {', '.join(allowed)})")
+    if t.get("role") in READ_ONLY_ROLES and t.get("files"):
+        errors.append(f"{where}: role {t['role']} is read-only and cannot own files "
+                      "(list report paths under outputs, or change the role)")
     if t.get("role") == "auditor" and not t.get("outputs"):
         errors.append(f"{where}: an auditor needs outputs: its first output is the findings file")
     if "risk" in t and t["risk"] not in RISKS:
