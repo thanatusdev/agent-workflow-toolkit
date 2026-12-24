@@ -9,7 +9,6 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
-import ntpath
 import os
 import posixpath
 import re
@@ -17,6 +16,7 @@ import shutil
 import time
 
 import wfspill
+from wfgraph.graph import path_problem
 
 SNIFF_BYTES = 4096
 IMPORT_BYTES = 256 * 1024
@@ -83,13 +83,9 @@ def classify(path: str, attrs, head: bytes | None) -> str | None:
 
 
 def printable_path(path: str) -> bool:
-    """A path a workflow task's `docs` accepts: the rules of wfgraph.validate for a path (printable,
-    no backslash, within 1024 characters and 64 parts, no drive prefix such as `a:b.py`)."""
-    if not path.isprintable() or "\\" in path or len(path) > 1024:
-        return False
-    if sum(1 for x in path.split("/") if x not in ("", ".")) > 64:
-        return False
-    if ntpath.splitdrive(path)[0] or ntpath.splitdrive(posixpath.normpath(path))[0]:
+    """A path a workflow task's `docs` accepts: the validator's own rule (wfgraph path_problem)
+    and valid UTF-8."""
+    if path_problem(path) is not None:
         return False
     try:
         path.encode("utf-8")

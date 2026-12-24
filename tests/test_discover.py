@@ -604,6 +604,13 @@ class ReviewFixTests(DiscoverBase):
         self.assertTrue(any("listing truncated" in n for n in m["notes"]))
         self.assertNotIn("b.p", [f["path"] for f in m["files"]])
 
+    def test_printable_path_is_the_validators_rule(self):
+        for bad in ("e\u0301:foo.py", "a:b.py", "a\\b.py", "x/" * 70 + "y"):
+            self.assertFalse(wd.printable_path(bad), bad)
+            task = {"id": "t", "objective": "o", "role": "implementer", "docs": [bad]}
+            self.assertTrue(wf.wfgraph.validate({"version": 1, "tasks": [task]}), bad)
+        self.assertTrue(wd.printable_path("src/a.py"))
+
     def test_a_path_the_task_graph_rejects_is_dropped_and_counted(self):
         write(self.repo, "a:b.py", "x\n")
         write(self.repo, "ok.py", "x\n")

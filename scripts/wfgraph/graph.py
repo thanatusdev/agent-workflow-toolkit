@@ -128,6 +128,23 @@ def _too_big(p: str) -> bool:
         > MAX_PATH_PARTS
 
 
+def path_problem(p: str) -> str | None:
+    """Why `p` is not a valid files/docs/outputs path (control, separator, big, outside), or
+    None. The one rule `validate` applies; discover uses it to drop paths a task would refuse."""
+    if not _clean(p):
+        return "control"
+    if "\\" in p:
+        return "separator"
+    if _too_big(p):
+        return "big"
+    n = _norm(p)
+    if p.startswith("/") or ".." in p.split("/") or n in ("", ".") \
+            or ntpath.splitdrive(p)[0] or ntpath.splitdrive(n)[0]:
+        # C:/x and D:x (also as ./C:/x) are not repo-relative either
+        return "outside"
+    return None
+
+
 def _overlaps(a: str, b: str) -> bool:
     return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
@@ -170,20 +187,15 @@ def _check_task(t: dict, where: str, errors: list[str]) -> None:
             errors.append(f"{where}: {key} must be a list of non-empty strings")
     for key in ("files", "docs", "outputs"):
         for p in t.get(key, []) if _strs(t.get(key, [])) else []:
-            if not _clean(p):
+            bad = path_problem(p)
+            if bad == "control":
                 errors.append(f"{where}: {key} path {p!r} has control characters")
-                continue
-            if "\\" in p:
+            elif bad == "separator":
                 errors.append(f"{where}: {key} path {p!r} must use / as the separator")
-                continue
-            if _too_big(p):
+            elif bad == "big":
                 errors.append(f"{where}: {key} path is longer than {MAX_PATH_CHARS} characters "
                               f"or has more than {MAX_PATH_PARTS} parts")
-                continue
-            n = _norm(p)
-            if p.startswith("/") or ".." in p.split("/") or n in ("", ".") \
-                    or ntpath.splitdrive(p)[0] or ntpath.splitdrive(n)[0]:
-                # C:/x and D:x (also as ./C:/x) are not repo-relative either
+            elif bad == "outside":
                 errors.append(f"{where}: {key} path {p!r} must be relative and inside the repo")
     if "validation" in t:
         cmds = t["validation"]
