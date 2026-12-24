@@ -846,6 +846,9 @@ class Issue86Review(unittest.TestCase):
             self.assertIn("NEEDLE", out[0], pat)
 
 
+needs_fd = unittest.skipUnless(wf._PRUNE_FD, "no descriptor-relative calls: --apply is refused here")
+
+
 class Prune(SpillBase):
     STAMP = "20260101T000000Z"
 
@@ -871,6 +874,7 @@ class Prune(SpillBase):
         self.assertIn("would remove 1 files", out)
         self.assertTrue(old.exists() and new.exists())
 
+    @needs_fd
     def test_apply_removes_old_logs_and_spools(self):
         ol = self.mk(self.aid("aaaaaa") + ".log", 8)
         osp = self.mk("." + self.aid("cccccc") + ".tmp", 8)
@@ -890,7 +894,7 @@ class Prune(SpillBase):
         names = ["notes.txt", "x.log", i + ".log.bak", f"{self.STAMP}-cmd-a1b2c.log",
                  f"{self.STAMP}-cmd-A1B2C3.log"]
         files = [self.mk(n, 30) for n in names]
-        code, out = self.run_aw("prune-artifacts", "--older-than", "7", "--apply")
+        code, out = self.run_aw("prune-artifacts", "--older-than", "7")
         self.assertEqual(code, 0)
         self.assertIn("left alone: 5", out)
         self.assertTrue(all(f.exists() for f in files))
@@ -911,7 +915,7 @@ class Prune(SpillBase):
             os.utime(x, (1, 1))
         os.utime(outside, (1, 1))
         os.utime(link, (1, 1), follow_symlinks=False)
-        code, out = self.run_aw("prune-artifacts", "--older-than", "1", "--apply")
+        code, out = self.run_aw("prune-artifacts", "--older-than", "1")
         self.assertEqual(code, 0, out)
         self.assertIn("left alone: 3", out)
         self.assertTrue(d.is_dir() and stat.S_ISFIFO(os.lstat(fifo).st_mode))
@@ -960,6 +964,7 @@ class Prune(SpillBase):
                     f"{self.STAMP}-cmd-a1b2c.log", "." + self.aid() + ".log", self.aid() + ".log\n"):
             self.assertIsNone(wfspill.artifact_file_kind(bad), bad)
 
+    @needs_fd
     def test_end_to_end_with_real_exec(self):
         code, out = self.exec("print('x\\n' * 5000)")
         log = self.logs()[0]
@@ -970,6 +975,7 @@ class Prune(SpillBase):
         self.assertFalse(log.exists())
         self.assertEqual(self.run_aw("inspect", log.name)[0], 2)
 
+    @needs_fd
     def test_unlink_errors_reported_not_fatal(self):
         a = self.mk(self.aid("aaaaaa") + ".log", 5)
         b = self.mk(self.aid("bbbbbb") + ".log", 5)
@@ -1017,6 +1023,7 @@ class Prune(SpillBase):
         os.utime(f, (t, t))
         return f
 
+    @needs_fd
     def test_state_dir_path_is_derived_lexically_like_exec(self):
         sub = self.tmp / "elsewhere" / "subdir"
         sub.mkdir(parents=True)
@@ -1046,6 +1053,7 @@ class Prune(SpillBase):
         self.assertEqual(code, 2, out)
         self.assertTrue(foreign.exists())
 
+    @needs_fd
     def test_state_dir_swapped_after_open_deletes_nothing_foreign(self):
         own = self.old_log(self.state, "aaaaaa")
         foreign = self.old_log(self.tmp / "foreign2")
@@ -1075,6 +1083,7 @@ class Prune(SpillBase):
             self.assertEqual(code, 1)
             self.assertIn(f.name, out)
 
+    @needs_fd
     def test_entry_replaced_after_listing_is_not_removed(self):
         for how in ("file", "fifo", "symlink", "refresh"):
             with self.subTest(how):
@@ -1112,10 +1121,11 @@ class Prune(SpillBase):
                   "20260101T246000Z-cmd-abcdef.log", ".20260230T000000Z-cmd-abcdef.tmp"):
             self.assertIsNone(wfspill.artifact_file_kind(n), n)
         f = self.mk("20269999T000000Z-cmd-abcdef.log", 30)
-        code, out = self.run_aw("prune-artifacts", "--older-than", "1", "--apply")
+        code, out = self.run_aw("prune-artifacts", "--older-than", "1")
         self.assertEqual(code, 0)
         self.assertTrue(f.exists())
 
+    @needs_fd
     def test_stat_error_is_reported_and_exit_1(self):
         f = self.mk(self.aid("aaaaaa") + ".log", 30)
         g = self.mk(self.aid("bbbbbb") + ".log", 30)
