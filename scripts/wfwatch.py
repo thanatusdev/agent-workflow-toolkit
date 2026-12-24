@@ -1,0 +1,379 @@
+"""Deterministic risk detectors and the failure history for `aw watchdog` / `aw advisor` (#66).
+No subprocess and no network: git output and check results come in as data. The only write is
+`save_history` (atomic, 0600, no backup). Standard library only."""
+from __future__ import annotations
+
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import stat
+import tempfile
+from pathlib import Path
+
+import wfspill
+
+VERSION = 1
+SECURITY_WORDS = frozenset(
+    "auth oauth login logout session token secret credential password passwd crypto permission "
+    "acl rbac security sso saml jwt".split())
+MIGRATION_WORDS = frozenset("migration migrations migrate alembic flyway liquibase".split())
+SENSITIVE_SUFFIXES = (".sql", ".pem", ".key")
+SCHEMA_GLOBS = ("*.proto", "*.graphql", "*.gql", "*.avsc", "*.xsd", "*.schema.json",
+                "openapi.*", "swagger.*")
+REPEAT_THRESHOLD = 2     # the same failure, counting this run
+HISTORY_RUNS = 50
+HISTORY_BYTES = 64 * 1024
+DIFF_CAP = 2 * 1024 * 1024
+PATH_LIST_CAP = 20
+LINE_CAP = 120
+
+
+class WatchError(Exception):
+    """The history file is refused; the message ends with how to recover."""
+
+
+def _clean(text: str) -> str:
+    one = str(text).replace("\r\n", "\n").replace("\n", " | ")
+    return wfspill.sanitize(one.encode("utf-8", "replace")).rstrip("\n")
+
+
+def _trigger(kind: str, evidence: list) -> dict:
+    return {"kind": kind, "evidence": [_clean(e) for e in evidence]}
+
+
+# ---- changed files -------------------------------------------------------------------------
+
+def split_z(raw: bytes) -> list:
+    parts = raw.split(b"\0")
+    if parts and parts[-1] == b"":
+        parts.pop()
+    return parts
+
+
+def _text(b: bytes) -> str:
+    return b.decode("utf-8", errors="replace")
+
+
+def changed(name_status_z: bytes, untracked_z: bytes) -> dict:
+    """{path: status letter} from `git diff --name-status -z --no-renames` plus untracked
+    paths (status "?")."""
+    out: dict = {}
+    parts = split_z(name_status_z)
+    for i in range(0, len(parts) - 1, 2):
+        out[_text(parts[i + 1])] = _text(parts[i])[:1] or "M"
+    for p in split_z(untracked_z):
+        out.setdefault(_text(p), "?")
+    return out
+
+
+def _is_glob(pattern: str) -> bool:
+    return any(c in pattern for c in "*?[")
+
+
+def covered(path: str, owns) -> bool:
+    """True when an --owns entry covers path: an exact file, `dir/` (everything below), or an
+    fnmatch glob when the entry contains * ? or [."""
+    for o in owns:
+        if _is_glob(o):
+            if fnmatch.fnmatchcase(path, o):
+                return True
+        elif o.endswith("/"):
+            if path.startswith(o):
+                return True
+        elif path == o:
+            return True
+    return False
+
+
+def _paths_evidence(paths: list, note=None) -> list:
+    ev = [note] if note else []
+    shown = paths[:PATH_LIST_CAP]
+    ev += shown
+    if len(paths) > len(shown):
+        ev.append(f"... and {len(paths) - len(shown)} more ({len(paths)} in total)")
+    return ev
+
+
+def out_of_scope(changed_files: dict, owns) -> dict | None:
+    if not owns:
+        return None
+    paths = sorted(p for p in changed_files if not covered(p, owns))
+    if not paths:
+        return None
+    return _trigger("out-of-scope", _paths_evidence(paths))
+
+
+_CAMEL_1 = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_SPLIT = re.compile(r"[^A-Za-z0-9]+")
+
+
+def path_tokens(path: str) -> list:
+    """Lowercase word tokens of a path: split on / . _ - and camelCase."""
+    spaced = _CAMEL_2.sub(r"\1 \2", _CAMEL_1.sub(r"\1 \2", path))
+    return [t.lower() for t in _SPLIT.split(spaced) if t]
+
+
+def _sensitive_reason(path: str, extra_globs) -> str | None:
+    base = path.rsplit("/", 1)[-1]
+    for t in path_tokens(path):
+        if t in SECURITY_WORDS:
+            return f"word {t!r}"
+        if t in MIGRATION_WORDS:
+            return f"migration word {t!r}"
+    low = base.lower()
+    for s in SENSITIVE_SUFFIXES:
+        if low.endswith(s):
+            return f"suffix {s}"
+    if low.startswith(".env"):
+        return "environment file"
+    for g in extra_globs or ():
+        if fnmatch.fnmatchcase(path, g) or fnmatch.fnmatchcase(base, g):
+            return f"--sensitive {g}"
+    return None
+
+
+def sensitive(changed_files: dict, extra_globs=()) -> dict | None:
+    ev = []
+    for p in sorted(changed_files):
+        why = _sensitive_reason(p, extra_globs)
+        if why:
+            ev.append(f"{p}: {why}")
+    if not ev:
+        return None
+    return _trigger("sensitive-path", _paths_evidence(ev))
+
+
+_PY = re.compile(r"^( {0,4})(?:async\s+def|def|class)\s+([A-Za-z]\w*)")
+_JS = re.compile(r"^export\b")
+_GO = re.compile(r"^(?:func\s+(?:\([^)]*\)\s*)?[A-Z]|type\s+[A-Z])")
+_RS = re.compile(r"^\s*pub(?:\([^)]*\))?\s+(?:fn|struct|enum|trait|type|const|static|mod)\b")
+_JVM = re.compile(r"^\s*public\b")
+_EXT = {".py": "py", ".js": "js", ".jsx": "js", ".ts": "js", ".tsx": "js", ".mjs": "js",
+        ".cjs": "js", ".go": "go", ".rs": "rs", ".java": "jvm", ".kt": "jvm", ".cs": "jvm"}
+
+
+def _removed_public(lang: str, line: str) -> bool:
+    if lang == "py":
+        return bool(_PY.match(line.expandtabs(4)))
+    return bool({"js": _JS, "go": _GO, "rs": _RS, "jvm": _JVM}[lang].match(line))
+
+
+def _is_schema(path: str) -> bool:
+    base = path.rsplit("/", 1)[-1]
+    return any(fnmatch.fnmatchcase(base, g) for g in SCHEMA_GLOBS)
+
+
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? ")
+
+
+def interface(diff_text: str, truncated: bool, changed_files: dict) -> dict | None:
+    """A schema file changed, or a removed line was a public signature. Additions alone do not
+    fire. A diff over the cap fires (fails closed)."""
+    ev = []
+    if truncated:
+        ev.append(f"diff larger than {DIFF_CAP >> 20} MiB, not scanned")
+    for p in sorted(changed_files):
+        if _is_schema(p):
+            ev.append(f"{p}: schema file changed")
+    lang, cur, old = None, None, 0
+    for line in diff_text.split("\n"):
+        if line.startswith("diff --git "):
+            lang, cur = None, None
+        elif line.startswith("--- "):
+            name = line[4:]
+            cur = name[2:] if name.startswith("a/") else None
+            lang = _EXT.get(os.path.splitext(cur)[1]) if cur else None
+        elif line.startswith("+++ "):
+            continue
+        elif line.startswith("@@"):
+            m = _HUNK.match(line)
+            old = int(m.group(1)) if m else 0
+        elif line.startswith("-"):
+            if lang and _removed_public(lang, line[1:]):
+                ev.append(f"{cur}:{old}: {line[1:].strip()[:LINE_CAP]}")
+            old += 1
+    if not ev:
+        return None
+    return _trigger("interface-change", _paths_evidence(ev))
+
+
+# ---- checks and history --------------------------------------------------------------------
+
+def cmd_key(cmd: str) -> str:
+    return hashlib.sha256(cmd.encode("utf-8", "replace")).hexdigest()
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_HEX = re.compile(r"0x[0-9a-fA-F]+")
+_DUR = re.compile(r"\b\d+(?:\.\d+)?\s?(?:ms|s|sec|secs|seconds|m)\b")
+_ISO = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
+_TMP = re.compile(r"(?:/private)?/(?:tmp|var/folders)/\S*")
+_WS = re.compile(r"\s+")
+
+
+def failure_fp(tail: str) -> str:
+    s = _ANSI.sub("", tail)
+    s = _ISO.sub("<time>", s)
+    s = _TMP.sub("<tmp>", s)
+    s = _HEX.sub("<hex>", s)
+    s = _DUR.sub("<dur>", s)
+    s = _WS.sub(" ", s).strip()
+    return hashlib.sha256(s.encode("utf-8", "replace")).hexdigest()
+
+
+def make_run(results, head: str, boundary: str, at: str) -> dict:
+    """One history run from check results [(command, ok, tail)]. Hashes only."""
+    return {"head": head, "boundary": boundary, "at": at,
+            "checks": [{"cmd": cmd_key(c), "ok": bool(ok), "fp": None if ok else failure_fp(t)}
+                       for c, ok, t in results]}
+
+
+def _seen(history: dict, key: str):
+    for run in history.get("runs", []):
+        for c in run["checks"]:
+            if c["cmd"] == key:
+                yield run, c
+
+
+def _stamp(run: dict) -> str:
+    return f"{run['head'][:9]} {run['at']}"
+
+
+def check_triggers(results, history: dict) -> list:
+    """failing-check (with regression note) and repeated-failure for this run's results."""
+    out = []
+    for cmd, ok, tail in results:
+        if ok:
+            continue
+        key, fp = cmd_key(cmd), failure_fp(tail)
+        past = list(_seen(history, key))
+        ev = [f"command: {cmd}"]
+        if past and past[-1][1]["ok"]:
+            ev.append(f"regression: passed at {_stamp(past[-1][0])}")
+        ev.append(f"output tail: {tail.strip()[-LINE_CAP * 2:]}" if tail.strip() else "no output")
+        out.append(_trigger("failing-check", ev))
+        same = [r for r, c in past if not c["ok"] and c["fp"] == fp]
+        if len(same) + 1 >= REPEAT_THRESHOLD:
+            out.append(_trigger("repeated-failure", [
+                f"command: {cmd}", f"same failure {len(same) + 1} times (this run included)",
+                f"first: {_stamp(same[0])}", f"last earlier: {_stamp(same[-1])}"]))
+    return out
+
+
+def _fresh(key: str) -> dict:
+    return {"version": VERSION, "task": key, "runs": []}
+
+
+def _refuse(why: str, path) -> None:
+    raise WatchError(f"{why}; fix or move {path} aside")
+
+
+def _valid_run(r) -> bool:
+    return (isinstance(r, dict) and all(isinstance(r.get(k), str) for k in ("head", "boundary", "at"))
+            and isinstance(r.get("checks"), list)
+            and all(isinstance(c, dict) and isinstance(c.get("cmd"), str)
+                    and isinstance(c.get("ok"), bool)
+                    and (c.get("fp") is None or isinstance(c["fp"], str)) for c in r["checks"]))
+
+
+def load_history(path, key: str) -> dict:
+    """The task's failure history; a fresh one when the file is absent. A symlinked, damaged,
+    oversized, foreign or newer-version file is refused, never reset."""
+    path = Path(path)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        return _fresh(key)
+    except OSError as exc:
+        _refuse(f"cannot open the failure history ({exc.strerror})", path)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            _refuse("the failure history is not a plain single-link file", path)
+        if st.st_size > HISTORY_BYTES:
+            _refuse("the failure history is over 64 KiB", path)
+        data = os.read(fd, HISTORY_BYTES + 1)
+    finally:
+        os.close(fd)
+    try:
+        doc = json.loads(data)
+    except (ValueError, RecursionError):
+        _refuse("the failure history is not valid JSON", path)
+    if not isinstance(doc, dict) or doc.get("version") != VERSION:
+        _refuse("the failure history has an unknown or newer version", path)
+    if doc.get("task") != key or not isinstance(doc.get("runs"), list) \
+            or not all(_valid_run(r) for r in doc["runs"]):
+        _refuse("the failure history is damaged or belongs to another task", path)
+    return doc
+
+
+def append_run(doc: dict, run: dict) -> dict:
+    """A new doc with run appended, trimmed to the last HISTORY_RUNS runs and HISTORY_BYTES."""
+    runs = (doc["runs"] + [run])[-HISTORY_RUNS:]
+    new = {"version": VERSION, "task": doc["task"], "runs": runs}
+    while len(runs) > 1 and len(json.dumps(new, separators=(",", ":"))) > HISTORY_BYTES:
+        runs.pop(0)
+    return new
+
+
+def save_history(path, doc: dict) -> None:
+    """Atomic write, mode 0600, never through a symlink, no backup."""
+    path = Path(path)
+    parent = path.parent
+    try:
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not stat.S_ISDIR(os.lstat(parent).st_mode):
+            _refuse("the history directory is a symlink or not a directory", path)
+        try:
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                _refuse("the failure history is a symlink or not a regular file", path)
+        except FileNotFoundError:
+            pass
+        data = json.dumps(doc, separators=(",", ":")).encode()
+        if len(data) > HISTORY_BYTES:
+            _refuse("the failure history would pass 64 KiB", path)
+        fd, tmp = tempfile.mkstemp(dir=parent, prefix=".history-")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError as exc:
+        _refuse(f"cannot write the failure history ({exc.strerror})", path)
+
+
+# ---- report --------------------------------------------------------------------------------
+
+def report(task: str, head: str, base: str, boundary: str, triggers: list, skipped: list,
+           checks: list) -> dict:
+    """The versioned result. checks: [(command, ok, tail)]; the tail stays out (it is in the
+    failing-check evidence)."""
+    return {"version": VERSION, "task": task, "head": head, "base": base, "boundary": boundary,
+            "triggers": triggers, "skipped": [_clean(s) for s in skipped],
+            "checks": [{"command": _clean(c), "ok": bool(ok)} for c, ok, _ in checks]}
+
+
+def render(rep: dict) -> str:
+    lines = [f"watchdog {rep['task']} at {rep['head'][:9]} (base {rep['base'][:9]}, "
+             f"boundary {rep['boundary']})"]
+    for c in rep["checks"]:
+        lines.append(f"check {'ok' if c['ok'] else 'FAILED'}: {c['command']}")
+    if not rep["triggers"]:
+        lines.append("no risk signals")
+    for t in rep["triggers"]:
+        lines.append(f"TRIGGER {t['kind']}")
+        lines += [f"  {_clean(e)}" for e in t["evidence"]]
+    for s in rep["skipped"]:
+        lines.append(f"skipped: {s}")
+    return "\n".join(lines) + "\n"
