@@ -4344,11 +4344,39 @@ def _report_metrics(args, env: dict, home: Path, ledgers: list) -> int:
     return OK
 
 
-def _load_json(path: str):
+BENCH_MAX_BYTES = 4 * 1024 * 1024
+
+
+def _read_bench_json(path):
+    """JSON for `aw bench`: a regular file (never a symlink or pipe) of at most BENCH_MAX_BYTES,
+    no duplicate keys, bounded depth. Raises ValueError; the message never echoes the path."""
     try:
-        return wfgraph.load(Path(path))
-    except wfgraph.WorkflowError as exc:
-        raise Refused("; ".join(_plain(e) for e in exc.errors)) from None
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        raise ValueError("cannot be opened (missing, unreadable or a symlink)") from None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > BENCH_MAX_BYTES:
+                raise ValueError("is not a regular file of at most 4 MiB")
+            raw = fh.read(BENCH_MAX_BYTES + 1)
+        if len(raw) > BENCH_MAX_BYTES:
+            raise ValueError("is not a regular file of at most 4 MiB")
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=wfgraph.graph._no_duplicates)
+    except (OSError, UnicodeDecodeError, RecursionError):
+        raise ValueError("cannot be read as JSON") from None
+    except ValueError as exc:
+        raise ValueError("is not valid JSON" if "JSON" not in str(exc) else str(exc)) from None
+    if wfgraph.graph._depth(data) > wfgraph.graph.MAX_DEPTH:
+        raise ValueError("is nested too deeply")
+    return data
+
+
+def _load_json(path: str, what: str = "file"):
+    try:
+        return _read_bench_json(path)
+    except ValueError as exc:
+        raise Refused(f"the {what} {exc}") from None
 
 
 def _report_compare(args) -> int:
@@ -4357,7 +4385,8 @@ def _report_compare(args) -> int:
         raise Refused("--compare cannot be combined with --daily, --weekly, --by, a filter, "
                       "--since or --until")
     try:
-        cmp = wfbench.compare(_load_json(args.compare[0]), _load_json(args.compare[1]))
+        cmp = wfbench.compare(_load_json(args.compare[0], "baseline artifact"),
+                              _load_json(args.compare[1], "enhanced artifact"))
     except wfbench.BenchError as exc:
         raise Refused(str(exc)) from None
     if args.json:
@@ -4370,7 +4399,7 @@ def _report_compare(args) -> int:
 def cmd_bench(args, env: dict, home: Path) -> int:
     """Benchmark suite: print the mock artifact, one arm's workflow, or the artifact collected from
     the local store. Read-only; a live run is always refused (it would launch billed sessions)."""
-    suite = _load_json(args.suite)
+    suite = _load_json(args.suite, "suite")
     bad = wfbench.check_suite(suite)
     if bad:
         raise Refused("; ".join(_plain(e) for e in bad))
@@ -4387,9 +4416,9 @@ def cmd_bench(args, env: dict, home: Path) -> int:
             named = []
             for f in sorted(ledgers_dir.glob("*.json")) if ledgers_dir.is_dir() else []:
                 try:
-                    named.append((f.name, json.loads(f.read_text(encoding="utf-8"))))
-                except (OSError, ValueError):
-                    pass
+                    named.append((f.name, _read_bench_json(f)))
+                except ValueError:
+                    pass  # a symlink, oversized or unreadable ledger is skipped
             try:
                 events = wfmstore.read(state_dir(home, env), time.time())
             except (wfmetrics.MetricsError, wfmstore.StoreError) as exc:
@@ -9846,6 +9875,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = common(sub.add_parser("bench", allow_abbrev=False, help="benchmark suite: print the mock "
                               "artifact, one arm's workflow or the recorded artifact; never "
                               "starts a live run"), targets=False)
+    p.quiet = True
     p.add_argument("suite", help="suite file (benchmarks/suite.json)")
     p.add_argument("--arm", required=True, choices=wfbench.ARMS)
     g = p.add_mutually_exclusive_group(required=True)
@@ -10045,7 +10075,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         # after a "--" are literal request words (intermixed parsing would drop that marker).
         raw = list(sys.argv[1:] if argv is None else argv)
         if args.cmd not in ("start", "review", "switch") or raw[0] != args.cmd:
-            if args.cmd in ("metrics", "report"):  # nothing typed is repeated: it may be a secret
+            if args.cmd in ("metrics", "report", "bench"):  # nothing typed is repeated: it may be a secret
                 ap.subparser_for(args.cmd).error("unrecognized arguments")
             ap.error("unrecognized arguments: " + " ".join(extra))
         if args.cmd != "start":  # review, switch: the optional agent word came after an option

@@ -19,14 +19,14 @@ aw bench benchmarks/suite.json --arm single --mock > single.json      # schedule
 aw bench benchmarks/suite.json --arm balanced --mock > balanced.json
 aw report --compare single.json balanced.json [--json]
 ```
-A live run launches billed sessions, so `aw bench --live` is always refused. After a person approves the gate below, run each scenario's graph in a throwaway repository, record tokens with `aw metrics --transcript`, and collect with `--collect`. `--collect` reads the local metrics store and ledgers for tasks named `bench.<arm>.<scenario>.*` and prints a `recorded` artifact. `--compare` refuses artifacts of different suites (sha256), a mock against a recorded one, a newer version, or a malformed file.
+A live run launches billed sessions, so `aw bench --live` is always refused. After a person approves the gate below, use a throwaway repository and a dedicated state dir (`AGENT_WORKFLOW_STATE_DIR`), because `--collect` reads every event and ledger there. Create one Orca worktree named like each task id (`aw bench ... --graph` prints the ids; `aw workflow run` looks up `name:<task id>` unless you pass `--worktree SEL`), run each scenario's graph with `aw workflow run FILE --apply`, answer each risk high task's independent `aw review`, and record tokens per task with `aw metrics --task ID --transcript PATH --apply`. Then `--collect` prints a `recorded` artifact from tasks named `bench.<arm>.<scenario>.<suite hash>.*`. The hash is part of the id, so events recorded for an edited suite are not collected and print as `not measured`. `--compare` refuses artifacts of different suites (sha256), a mock against a recorded one, a newer version, or a malformed file. Suite, artifact and ledger files must be regular files of at most 4 MiB, not symlinks.
 
 ## Approval gate
 `aw bench --live` prints this and exits 2 (here for the shipped suite and the `balanced` arm):
 ```
 aw bench never starts a live run: it would launch billed agent sessions.
-A live run needs a person's explicit approval for: suite core v1 (sha256 8b96eabf5dfd), arm balanced, scenarios small, normal, risky, multi, providers claude, codex, at most 13 launches.
-After approval, in a throwaway repository, for each scenario: aw bench SUITE --arm balanced --graph <scenario> > <file>; aw workflow plan <file>; aw workflow run <file> --apply. Record tokens with aw metrics --transcript where available, then: aw bench SUITE --arm balanced --collect > balanced.json.
+A live run needs a person's explicit approval for: suite core v1 (sha256 8b96eabf5dfd), arm balanced, scenarios small, normal, risky, multi, providers claude, codex, plus the reviewer provider you name for each review, at most 15 launches (13 workflow launches and 2 independent reviews).
+After approval, in a throwaway repository with its own state dir and one Orca worktree named like each task id (or pass --worktree SEL), for each scenario: aw bench SUITE --arm balanced --graph <scenario> > <file>; aw workflow plan <file>; aw workflow run <file> --apply. Each risk high task also needs an independent review before it completes: aw review <task id> <agent> (billed, counted above). Then for each task: aw metrics --task <task id> --transcript <path> --apply, and finally: aw bench SUITE --arm balanced --collect > balanced.json.
 See docs/benchmark.md.
 ```
 
@@ -35,7 +35,8 @@ See docs/benchmark.md.
 - One run per scenario (n=1), and model output varies between runs.
 - Providers define token counts differently, so totals are never summed across providers.
 - `defect_escape` has no source yet: it is always `not measured`.
-- `duration_s` is the sum of per-task wall-clock time, not the run's makespan.
+- `duration_s` is the sum of per-task wall-clock time from `workflow run` events, not the run's makespan. Transcript durations are left out because they span the same work.
+- Cache hit rate (claude only) uses only events that hold input, cache read and cache creation counts together.
 - The baseline is one choice (the `default` role under `balanced`).
 - Only the built-in route table is used, not your routing config.
 - Cache state carries over between runs and between arms.

@@ -201,8 +201,7 @@ class CompareTests(Base):
         state = self.tmp / "state"
         for arm, tokens, ok in (("single", 500, "pass"), ("balanced", 300, "pass")):
             wfmstore.append(state, [
-                {"v": 1, "at": now, "task": f"bench.{arm}.small.all" if arm == "single"
-                 else f"bench.{arm}.small.fix", "provider": "codex", "raw_tokens": tokens,
+                {"v": 1, "at": now, "task": wfbench._prefix(SUITE, arm, "small") + ("all" if arm == "single" else "fix"), "provider": "codex", "raw_tokens": tokens,
                  "validation": ok, "rework": 1}], now + 10)
         arts = {}
         for arm in ("single", "balanced"):
@@ -217,8 +216,8 @@ class CompareTests(Base):
         self.assertIn("validation_pass_rate (higher preferred): 1 -> 1 (delta 0)", out)
 
     def test_collect_folds_tasks_per_scenario_provider(self):
-        evs = [{"v": 1, "at": 1.8e9, "task": f"bench.eco.normal.{t}", "provider": "codex",
-                "raw_tokens": n, "peak_context": p} for t, n, p in (("a", 10, 5), ("b", 20, 9))]
+        evs = [{"v": 1, "at": 1.8e9, "task": wfbench._prefix(SUITE, "eco", "normal") + t, "provider": "codex",
+                "raw_tokens": n, "peak_context": p} for t, n, p in (("plan", 10, 5), ("build", 20, 9))]
         art = wfbench.recorded_artifact(SUITE, "eco", evs, [])
         e = art["scenarios"]["normal"]["providers"]["codex"]
         self.assertEqual((e["raw_tokens"], e["peak_context"]), (M(30, 2), M(9, 2)))
@@ -234,7 +233,7 @@ class CompareTests(Base):
         self.assertIn("5 (1 of 4 scenarios)", out)
 
     def test_cache_rate_claude_only(self):
-        e = {"input_tokens": M(50), "cached_input_tokens": M(100), "cache_creation_tokens": M(50)}
+        e = {"cache": {"input": 50, "cached_input": 100, "cache_creation": 50, "observed": 1}}
         a = recorded({"small": {"claude": e, "codex": e}}, "single")
         cmp = wfbench.compare(a, a)
         sm = cmp["scenarios"]["small"]["providers"]
@@ -288,3 +287,123 @@ class CompareTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewFixTests(Base):
+    """Codex review of 243051f."""
+    def task_ids(self, arm="balanced"):
+        return {t["id"] for sc in SUITE["scenarios"] for t in wfbench.arm_graph(SUITE, sc["id"], arm)["tasks"]}
+
+    def ev(self, task, **kw):
+        return {"v": 1, "at": 1.8e9, "task": task, "provider": "claude", **kw}
+
+    def test_edited_suite_does_not_collect_old_events(self):
+        tid = f"{wfbench._prefix(SUITE, 'eco', 'small')}fix"
+        evs = [self.ev(tid, raw_tokens=7)]
+        self.assertEqual(wfbench.recorded_artifact(SUITE, "eco", evs, [])["scenarios"]["small"]["providers"]["claude"]["raw_tokens"], M(7))
+        edited = copy.deepcopy(SUITE)
+        edited["scenarios"][0]["workflow"]["tasks"][0]["objective"] = "something else"
+        art = wfbench.recorded_artifact(edited, "eco", evs, [])
+        self.assertEqual(art["scenarios"]["small"]["providers"], {})
+        stray = [self.ev(tid + "x", raw_tokens=7)]  # a suffix no graph task has
+        self.assertEqual(wfbench.recorded_artifact(SUITE, "eco", stray, [])["scenarios"]["small"]["providers"], {})
+
+    def test_duration_not_double_counted(self):
+        tid = f"{wfbench._prefix(SUITE, 'eco', 'small')}fix"
+        evs = [self.ev(tid, duration_s=100.0), self.ev(tid, duration_s=60.0, raw_tokens=5, source="claude:" + "a" * 16)]
+        e = wfbench.recorded_artifact(SUITE, "eco", evs, [])["scenarios"]["small"]["providers"]["claude"]
+        self.assertEqual(e["duration_s"], M(100.0))
+        self.assertEqual(e["raw_tokens"], M(5))
+
+    def test_cache_rate_only_from_joint_samples(self):
+        tid = f"{wfbench._prefix(SUITE, 'eco', 'small')}fix"
+        split = [self.ev(tid, input_tokens=50), self.ev(tid, cached_input_tokens=100, cache_creation_tokens=50)]
+        e = wfbench.recorded_artifact(SUITE, "eco", split, [])["scenarios"]["small"]["providers"]["claude"]
+        self.assertIsNone(e["cache"])
+        joint = split + [self.ev(tid, input_tokens=50, cached_input_tokens=100, cache_creation_tokens=50)]
+        e = wfbench.recorded_artifact(SUITE, "eco", joint, [])["scenarios"]["small"]["providers"]["claude"]
+        self.assertEqual(e["cache"], {"input": 50, "cached_input": 100, "cache_creation": 50, "observed": 1})
+        art = wfbench.recorded_artifact(SUITE, "eco", joint, [])
+        self.assertEqual(wfbench.check_artifact(art), [])
+        cmp = wfbench.compare(art, art)
+        self.assertEqual(cmp["scenarios"]["small"]["providers"]["claude"]["cache_hit_rate"]["baseline"], 0.5)
+        partial = wfbench.recorded_artifact(SUITE, "eco", split, [])
+        partial["scenarios"]["small"]["providers"]["claude"]["input_tokens"] = M(50)
+        self.assertIsNone(wfbench.compare(partial, partial)["scenarios"]["small"]["providers"]["claude"]["cache_hit_rate"]["baseline"])
+
+    def test_empty_recorded_artifacts_print_every_metric(self):
+        a = wfbench.recorded_artifact(SUITE, "single", [], [])
+        out = "\n".join(wfbench.render_compare(wfbench.compare(a, a)))
+        lines = [l for l in out.splitlines() if "preferred)" in l]
+        self.assertTrue(lines and all("not measured -> not measured" in l for l in lines))
+        self.assertIn("validation_pass_rate", out)
+        self.assertEqual(out.count("no provider recorded on either side"), 5)  # 4 scenarios and the totals
+
+    def test_gate_counts_independent_reviews(self):
+        text = wfbench.gate_text(SUITE, "balanced")
+        self.assertIn("at most 15 launches (13 workflow launches and 2 independent reviews)", text)
+        self.assertIn("aw review <task id> <agent>", text)
+        self.assertIn("named like each task id", text)
+        self.assertIn("--task <task id> --transcript <path> --apply", text)
+        self.assertNotIn("independent reviews", wfbench.gate_text(
+            {**SUITE, "scenarios": [s for s in SUITE["scenarios"] if s["id"] != "risky"]}, "eco").replace("0 independent reviews", ""))
+
+    def test_privacy_filter_and_no_echo(self):
+        art = wfbench.mock_artifact(SUITE, "eco")
+        for mutate in (lambda a: a["suite"].update(name="sk-" + "A" * 40),
+                       lambda a: a["scenarios"].update({"sk-abcdefgh": a["scenarios"].pop("small")}),
+                       lambda a: a["scenarios"].update({"x" * 17: a["scenarios"].pop("small")}),
+                       lambda a: a.update(**{"SECRET-KEY": 1})):
+            doc = copy.deepcopy(art)
+            mutate(doc)
+            bad = "\n".join(wfbench.check_artifact(doc))
+            self.assertTrue(bad)
+            for word in ("sk-", "SECRET", "xxxxx"):
+                self.assertNotIn(word, bad)
+        doc = recorded({"small": {"codex": {"usage": [{"unit": "sk-xxxxxxxx", "value": 1, "observed": 1}]}}})
+        self.assertTrue(wfbench.check_artifact(doc))
+        s = copy.deepcopy(SUITE)
+        s["SECRET-KEY"] = 1
+        s["scenarios"][0]["id"] = "sk-abcdefgh"
+        self.assertNotIn("SECRET", "\n".join(wfbench.check_suite(s)))
+
+    def test_malformed_input_is_refused_not_a_crash(self):
+        s = copy.deepcopy(SUITE)
+        s["scenarios"][0]["workflow"]["tasks"][0]["id"] = ["a"]
+        self.assertTrue(wfbench.check_suite(s))
+        a = recorded({"small": {"codex": {"raw_tokens": M(10 ** 321)}}})
+        self.assertTrue(wfbench.check_artifact(a))
+        code, _ = self.cli("report", "--compare", write(self.tmp / "a.json", a), write(self.tmp / "b.json", a))
+        self.assertEqual(code, REFUSED)
+        sf = write(self.tmp / "s.json", s)
+        self.assertEqual(self.cli("bench", sf, "--arm", "eco", "--mock")[0], REFUSED)
+
+    def test_recorded_defect_escape_is_refused(self):
+        a = recorded({"small": {"codex": {"defect_escape": M(1)}}})
+        self.assertTrue(any("defect_escape" in e for e in wfbench.check_artifact(a)))
+
+    def test_bad_bench_arguments_are_not_echoed(self):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            wf.main(["bench", str(SUITE_PATH), "--arm", "TOPSECRET9", "--mock"], env=self.env)
+        self.assertNotIn("TOPSECRET9", err.getvalue())
+
+    def test_files_must_be_regular_not_symlinks_and_small(self):
+        link = self.tmp / "link.json"
+        link.symlink_to(SUITE_PATH)
+        code, out = self.cli("bench", str(link), "--arm", "eco", "--mock")
+        self.assertEqual(code, REFUSED)
+        big = self.tmp / "big.json"
+        big.write_text(" " * (wf.BENCH_MAX_BYTES + 1))
+        self.assertEqual(self.cli("bench", str(big), "--arm", "eco", "--mock")[0], REFUSED)
+        # a symlinked ledger is skipped, not read
+        ledgers = wf._budget_dir(self.home, self.env) / "ledgers"
+        ledgers.mkdir(parents=True)
+        real = self.tmp / "real.json"
+        real.write_text(json.dumps({"launches": [{"task": "x", "agent": "claude"}]}))
+        (ledgers / "a@12345678.json").symlink_to(real)
+        code, out = self.cli("bench", str(SUITE_PATH), "--arm", "eco", "--collect")
+        self.assertEqual(code, OK)
+        self.assertNotIn("launches\": {", out)

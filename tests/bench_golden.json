@@ -9,6 +9,7 @@
         "providers": {
           "claude": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -25,6 +26,7 @@
           },
           "codex": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -59,6 +61,7 @@
         "providers": {
           "claude": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -75,6 +78,7 @@
           },
           "codex": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -109,6 +113,7 @@
         "providers": {
           "claude": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -125,6 +130,7 @@
           },
           "codex": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -161,6 +167,7 @@
         "providers": {
           "codex": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -208,6 +215,7 @@
         "providers": {
           "claude": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -224,6 +232,7 @@
           },
           "codex": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -258,6 +267,7 @@
         "providers": {
           "claude": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -274,6 +284,7 @@
           },
           "codex": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -308,6 +319,7 @@
         "providers": {
           "claude": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -324,6 +336,7 @@
           },
           "codex": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -360,6 +373,7 @@
         "providers": {
           "codex": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -407,6 +421,7 @@
         "providers": {
           "claude": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -423,6 +438,7 @@
           },
           "codex": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -457,6 +473,7 @@
         "providers": {
           "claude": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -473,6 +490,7 @@
           },
           "codex": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -507,6 +525,7 @@
         "providers": {
           "claude": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -523,6 +542,7 @@
           },
           "codex": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -559,6 +579,7 @@
         "providers": {
           "codex": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -606,6 +627,7 @@
         "providers": {
           "codex": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -639,6 +661,7 @@
         "providers": {
           "codex": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -672,6 +695,7 @@
         "providers": {
           "codex": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
@@ -705,6 +729,7 @@
         "providers": {
           "codex": {
             "billable": null,
+            "cache": null,
             "cache_creation_tokens": null,
             "cached_input_tokens": null,
             "defect_escape": null,
