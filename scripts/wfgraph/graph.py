@@ -86,13 +86,18 @@ def load(path: Path) -> dict:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise WorkflowError([f"cannot read {_show(str(path))}: {exc}"])
+    return loads(text, _show(str(path)))
+
+
+def loads(text: str, where: str) -> dict:
+    """Parse workflow JSON text: duplicate keys and absurd nesting are refused."""
     try:
         data = json.loads(text, object_pairs_hook=_no_duplicates)
     except (ValueError, RecursionError) as exc:  # RecursionError: absurdly nested arrays
-        raise WorkflowError([f"{_show(str(path))} is not valid JSON: {exc}"])
+        raise WorkflowError([f"{where} is not valid JSON: {exc}"])
     depth = _depth(data)
     if depth > MAX_DEPTH:
-        raise WorkflowError([f"{_show(str(path))} is nested deeper than {MAX_DEPTH} levels"])
+        raise WorkflowError([f"{where} is nested deeper than {MAX_DEPTH} levels"])
     return data
 
 
@@ -178,18 +183,21 @@ def planned_launches(data: dict) -> int:
 
 
 def _check_task(t: dict, where: str, errors: list[str], task_keys=TASK_KEYS,
-                v2_hint: bool = False) -> None:
+                v2_hint: bool = False, custom: dict | None = None) -> None:
+    """`custom` maps a custom role name to whether it is read-only (from the role catalog)."""
+    custom = custom or {}
     for key in sorted(set(t) - task_keys):
         hint = ' (needs "version": 2)' if v2_hint and key in V2_TASK_KEYS else ""
         errors.append(f"{where}: unknown field {key!r}{hint}")
     if not isinstance(t.get("objective"), str) or not t["objective"].strip():
         errors.append(f"{where}: objective must be a non-empty string")
-    for key, allowed in (("role", ROLES), ("effort", EFFORTS), ("status", INITIAL_STATUSES)):
+    for key, allowed in (("role", ROLES + tuple(custom)), ("effort", EFFORTS),
+                         ("status", INITIAL_STATUSES)):
         if key in t and t[key] not in allowed:
             errors.append(f"{where}: {key} {t[key]!r} is not one of {', '.join(allowed)}"
                           if key != "role" else f"{where}: unknown role {t[key]!r} "
                           f"(one of {', '.join(allowed)})")
-    if t.get("role") in READ_ONLY_ROLES and t.get("files"):
+    if (t.get("role") in READ_ONLY_ROLES or custom.get(t.get("role"))) and t.get("files"):
         errors.append(f"{where}: role {t['role']} is read-only and cannot own files "
                       "(list report paths under outputs, or change the role)")
     if t.get("role") == "auditor" and not t.get("outputs"):
@@ -270,20 +278,21 @@ def _find_cycle(deps: dict[str, list[str]]) -> list[str] | None:
     return None
 
 
-def validate(data, max_launches: int | None = None) -> list[str]:
+def validate(data, max_launches: int | None = None, custom: dict | None = None) -> list[str]:
     """Return every problem found (empty list = valid). `max_launches` overrides the file's.
     Version 2 is expanded first; the version 1 rules then run on the expanded tasks."""
     if isinstance(data, dict) and _int(data.get("version")) and data["version"] == 2:
         from . import expand  # lazy: expand imports this module
-        problems = expand.check(data)
+        problems = expand.check(data, custom)
         if problems:
             return problems
-        return _validate_core(expand.expand(data), max_launches, TASK_KEYS | V2_TASK_KEYS)
-    return _validate_core(data, max_launches, TASK_KEYS, v2_hint=True)
+        return _validate_core(expand.expand(data), max_launches, TASK_KEYS | V2_TASK_KEYS,
+                              custom=custom)
+    return _validate_core(data, max_launches, TASK_KEYS, v2_hint=True, custom=custom)
 
 
 def _validate_core(data, max_launches: int | None, task_keys,
-                   v2_hint: bool = False) -> list[str]:
+                   v2_hint: bool = False, custom: dict | None = None) -> list[str]:
     errors: list[str] = []
     if not isinstance(data, dict):
         return ["workflow must be a JSON object"]
@@ -325,7 +334,7 @@ def _validate_core(data, max_launches: int | None, task_keys,
             seen.add(tid)
             if _strs(t.get("depends_on", [])):
                 deps.setdefault(tid, list(t.get("depends_on", [])))
-        _check_task(t, where, errors, task_keys, v2_hint and version == 1)
+        _check_task(t, where, errors, task_keys, v2_hint and version == 1, custom)
 
     status = {t["id"]: t.get("status", "pending") for t in tasks
               if isinstance(t, dict) and isinstance(t.get("id"), str)}

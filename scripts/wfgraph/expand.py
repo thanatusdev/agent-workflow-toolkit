@@ -23,7 +23,7 @@ def _tasks(data) -> list:
     return tasks if isinstance(tasks, list) else []
 
 
-def check(data) -> list[str]:
+def check(data, custom: dict | None = None) -> list[str]:
     """Problems in the version 2 fields only (the version 1 rules run on the expansion)."""
     errors: list[str] = []
     for i, t in enumerate(_tasks(data)):
@@ -35,7 +35,7 @@ def check(data) -> list[str]:
         for key in sorted(set(t) - graph.TASK_KEYS - V2_KEYS):
             errors.append(f"{where}: unknown field {key!r}")
         if "fan_out" in t:
-            _check_fan_out(t, where, errors)
+            _check_fan_out(t, where, errors, custom or {})
         if "when" in t:
             conditions.check(t["when"], t, where, errors)
     _check_groups(data, errors)
@@ -94,7 +94,7 @@ def _check_reuse(data, errors: list[str]) -> None:
         named[dep] = str(tid)
 
 
-def _check_fan_out(t: dict, where: str, errors: list[str]) -> None:
+def _check_fan_out(t: dict, where: str, errors: list[str], custom: dict) -> None:
     shards = t["fan_out"]
     tid = t.get("id")
     if not isinstance(tid, str) or not graph.ID_RE.fullmatch(tid):
@@ -133,7 +133,8 @@ def _check_fan_out(t: dict, where: str, errors: list[str]) -> None:
         for key in ("files", "docs", "outputs"):
             if key in s and not graph._strs(s[key]):
                 errors.append(f"{label}: {key} must be a list of non-empty strings")
-        if t.get("role") not in graph.READ_ONLY_ROLES and not s.get("files"):
+        if (t.get("role") not in graph.READ_ONLY_ROLES and not custom.get(t.get("role"))
+                and not s.get("files")):
             errors.append(f"{label}: a writer shard must own at least one file")
 
 
