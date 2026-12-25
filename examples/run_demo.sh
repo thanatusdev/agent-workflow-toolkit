@@ -125,6 +125,11 @@ run report --home "$H"
 echo; echo "### Local metrics: record one event (fake numbers), then a per-model view"
 run metrics --task 42 --provider codex --model gpt-demo --input-tokens 1200 --output-tokens 300 --raw-tokens 1500 --billable 0.4 --billable-unit usd --home "$H" --apply
 run report --by model --home "$H"
+echo; echo "### Benchmark: two mock artifacts (nothing is launched), then the comparison"
+S="$(dirname "$0")/../benchmarks/suite.json"
+python3 "$TOOL" bench "$S" --arm single --mock > "$T/single.json"
+python3 "$TOOL" bench "$S" --arm balanced --mock > "$T/balanced.json"
+run report --compare "$T/single.json" "$T/balanced.json"
 printf '%s\n' '{"type":"assistant","sessionId":"demo","timestamp":"2026-12-07T10:00:00Z","message":{"id":"m1","model":"claude-demo","usage":{"input_tokens":50,"cache_read_input_tokens":900,"cache_creation_input_tokens":100,"output_tokens":40}}}' > "$T/demo-transcript.jsonl"
 run metrics --task 42 --transcript "$T/demo-transcript.jsonl" --home "$H"
 

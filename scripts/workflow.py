@@ -37,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # the wfgraph package 
 _dwb = sys.dont_write_bytecode
 sys.dont_write_bytecode = True  # importing the package must not write __pycache__ beside it
 try:
+    import wfbench  # noqa: E402
     import wfbudget  # noqa: E402
     import wfcontext  # noqa: E402
     import wfdiscover  # noqa: E402
@@ -4343,9 +4344,69 @@ def _report_metrics(args, env: dict, home: Path, ledgers: list) -> int:
     return OK
 
 
+def _load_json(path: str):
+    try:
+        return wfgraph.load(Path(path))
+    except wfgraph.WorkflowError as exc:
+        raise Refused("; ".join(_plain(e) for e in exc.errors)) from None
+
+
+def _report_compare(args) -> int:
+    """`report --compare BASE ENH`: two benchmark artifacts side by side. Reads two files only."""
+    if args.daily or args.weekly or any(getattr(args, k) is not None for k in REPORT_METRICS_FLAGS):
+        raise Refused("--compare cannot be combined with --daily, --weekly, --by, a filter, "
+                      "--since or --until")
+    try:
+        cmp = wfbench.compare(_load_json(args.compare[0]), _load_json(args.compare[1]))
+    except wfbench.BenchError as exc:
+        raise Refused(str(exc)) from None
+    if args.json:
+        print(json.dumps(wfbench.compare_json(cmp), indent=2, sort_keys=True))
+    else:
+        print("\n".join(_visible(x) for x in wfbench.render_compare(cmp)))
+    return OK
+
+
+def cmd_bench(args, env: dict, home: Path) -> int:
+    """Benchmark suite: print the mock artifact, one arm's workflow, or the artifact collected from
+    the local store. Read-only; a live run is always refused (it would launch billed sessions)."""
+    suite = _load_json(args.suite)
+    bad = wfbench.check_suite(suite)
+    if bad:
+        raise Refused("; ".join(_plain(e) for e in bad))
+    arm = args.arm
+    if args.live:
+        raise Refused(wfbench.gate_text(suite, arm))
+    try:
+        if args.mock:
+            out = wfbench.mock_artifact(suite, arm)
+        elif args.graph:
+            out = wfbench.arm_graph(suite, args.graph, arm)
+        else:
+            ledgers_dir = _budget_dir(home, env) / "ledgers"
+            named = []
+            for f in sorted(ledgers_dir.glob("*.json")) if ledgers_dir.is_dir() else []:
+                try:
+                    named.append((f.name, json.loads(f.read_text(encoding="utf-8"))))
+                except (OSError, ValueError):
+                    pass
+            try:
+                events = wfmstore.read(state_dir(home, env), time.time())
+            except (wfmetrics.MetricsError, wfmstore.StoreError) as exc:
+                raise Refused(str(exc)) from None
+            out = wfbench.recorded_artifact(suite, arm, events,
+                                            wfreport.ledger_launches(named, worktree_name))
+    except wfbench.BenchError as exc:
+        raise Refused(str(exc)) from None
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return OK
+
+
 def cmd_report(args, env: dict, home: Path) -> int:
     """Read-only: launch counts per profile from the ledgers (the legacy view, byte-identical
     without flags), or with any metrics flag the local metrics store plus the ledgers."""
+    if args.compare:
+        return _report_compare(args)
     ledgers_dir = _budget_dir(home, env) / "ledgers"
     docs, named = [], []
     for f in sorted(ledgers_dir.glob("*.json")) if ledgers_dir.is_dir() else []:
@@ -9780,6 +9841,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--since", help="first UTC day, YYYY-MM-DD")
     p.add_argument("--until", help="last UTC day, YYYY-MM-DD (inclusive)")
     p.add_argument("--json", action="store_true", help="the metrics view as JSON")
+    p.add_argument("--compare", nargs=2, metavar=("BASE", "ENH"), help="compare two benchmark "
+                   "artifacts (from aw bench) per provider; reads the two files only")
+    p = common(sub.add_parser("bench", allow_abbrev=False, help="benchmark suite: print the mock "
+                              "artifact, one arm's workflow or the recorded artifact; never "
+                              "starts a live run"), targets=False)
+    p.add_argument("suite", help="suite file (benchmarks/suite.json)")
+    p.add_argument("--arm", required=True, choices=wfbench.ARMS)
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--mock", action="store_true", help="print the mock artifact (touches nothing)")
+    g.add_argument("--graph", metavar="SCENARIO", help="print the arm's workflow for a scenario")
+    g.add_argument("--collect", action="store_true", help="print the artifact recorded in the "
+                   "local metrics store and ledgers")
+    g.add_argument("--live", action="store_true", help="always refused: needs a person's approval")
     p = common(sub.add_parser("metrics", allow_abbrev=False, help="record one local metrics "
                               "event typed in by a person (dry run without --apply); no "
                               "--task shows the store"), targets=False)
@@ -10004,7 +10078,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "discover": cmd_discover,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt, "roles": cmd_roles, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "metrics": cmd_metrics, "exec": cmd_exec, "inspect": cmd_inspect, "prune-artifacts": cmd_prune_artifacts, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
+                   "prompt": cmd_prompt, "roles": cmd_roles, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "bench": cmd_bench, "metrics": cmd_metrics, "exec": cmd_exec, "inspect": cmd_inspect, "prune-artifacts": cmd_prune_artifacts, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
                    "watchdog": cmd_watchdog,
                    "advisor": cmd_advisor,
                    "review": cmd_review, "review-gate": cmd_review_gate,

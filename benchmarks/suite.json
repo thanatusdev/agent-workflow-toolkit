@@ -1,0 +1,225 @@
+{
+  "version": 1,
+  "name": "core",
+  "scenarios": [
+    {
+      "id": "small",
+      "size": "small",
+      "workflow": {
+        "version": 1,
+        "tasks": [
+          {
+            "id": "fix",
+            "objective": "Fix one small off-by-one bug in the date helper.",
+            "role": "implementer",
+            "files": [
+              "src/dates.py"
+            ],
+            "validation": [
+              [
+                "python3",
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                "tests",
+                "-q"
+              ]
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "normal",
+      "size": "normal",
+      "workflow": {
+        "version": 1,
+        "tasks": [
+          {
+            "id": "plan",
+            "objective": "Plan a new input validation helper.",
+            "role": "planner",
+            "outputs": [
+              "plan.md"
+            ]
+          },
+          {
+            "id": "build",
+            "objective": "Implement the validation helper from the plan.",
+            "role": "implementer",
+            "depends_on": [
+              "plan"
+            ],
+            "files": [
+              "src/validate.py"
+            ],
+            "validation": [
+              [
+                "python3",
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                "tests",
+                "-q"
+              ]
+            ]
+          },
+          {
+            "id": "review",
+            "objective": "Review the helper against the plan.",
+            "role": "reviewer",
+            "depends_on": [
+              "build"
+            ],
+            "outputs": [
+              "review.md"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "risky",
+      "size": "risky",
+      "mock_fail": [
+        "build"
+      ],
+      "workflow": {
+        "version": 1,
+        "tasks": [
+          {
+            "id": "plan",
+            "objective": "Plan a change to the session token handling.",
+            "role": "planner",
+            "outputs": [
+              "plan.md"
+            ]
+          },
+          {
+            "id": "build",
+            "objective": "Implement the token handling change.",
+            "role": "implementer",
+            "depends_on": [
+              "plan"
+            ],
+            "files": [
+              "src/session.py"
+            ],
+            "validation": [
+              [
+                "python3",
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                "tests",
+                "-q"
+              ]
+            ],
+            "risk": "high",
+            "retry": {
+              "max_attempts": 2
+            }
+          },
+          {
+            "id": "audit",
+            "objective": "Review the token change for security problems.",
+            "role": "security-reviewer",
+            "depends_on": [
+              "build"
+            ],
+            "outputs": [
+              "security.md"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "multi",
+      "size": "multi",
+      "workflow": {
+        "version": 1,
+        "tasks": [
+          {
+            "id": "plan",
+            "objective": "Plan a feature that touches two modules.",
+            "role": "planner",
+            "outputs": [
+              "plan.md"
+            ]
+          },
+          {
+            "id": "api",
+            "objective": "Implement the API half.",
+            "role": "implementer",
+            "depends_on": [
+              "plan"
+            ],
+            "files": [
+              "src/api.py"
+            ],
+            "validation": [
+              [
+                "python3",
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                "tests",
+                "-q"
+              ]
+            ]
+          },
+          {
+            "id": "ui",
+            "objective": "Implement the UI half.",
+            "role": "implementer",
+            "depends_on": [
+              "plan"
+            ],
+            "files": [
+              "src/ui.py"
+            ],
+            "validation": [
+              [
+                "python3",
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                "tests",
+                "-q"
+              ]
+            ]
+          },
+          {
+            "id": "join",
+            "objective": "Integrate both halves.",
+            "role": "integration",
+            "depends_on": [
+              "api",
+              "ui"
+            ],
+            "outputs": [
+              "integration.md"
+            ]
+          },
+          {
+            "id": "review",
+            "objective": "Review the combined change.",
+            "role": "reviewer",
+            "depends_on": [
+              "join"
+            ],
+            "outputs": [
+              "review.md"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
