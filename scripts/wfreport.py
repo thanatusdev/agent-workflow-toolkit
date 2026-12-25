@@ -134,18 +134,23 @@ def _week(at) -> str:
     return f"{iso[0]}-W{iso[1]:02d}"
 
 
+def dedupe(events: list) -> list:
+    """Source-tagged events (Part 3) count only as the last line for their (source, model, day)."""
+    last = {}
+    for i, ev in enumerate(events):
+        if "source" in ev:
+            last[(ev["source"], ev.get("model"), _day(ev.get("at")))] = i
+    return [ev for i, ev in enumerate(events)
+            if "source" not in ev or last[(ev["source"], ev.get("model"), _day(ev.get("at")))] == i]
+
+
 def aggregate(events: list, launches: list, by: list, filters: dict, since: str | None,
               until: str | None) -> list:
     """Rows keyed by `by` (provider is always a key, so nothing is summed across providers).
     `since`/`until` are UTC `YYYY-MM-DD`, inclusive. A source-tagged event (Part 3) counts only
     as the last line for its (source, model, day)."""
     by = list(by) + (["provider"] if "provider" not in by else [])
-    last = {}
-    for i, ev in enumerate(events):
-        if "source" in ev:
-            last[(ev["source"], ev.get("model"), _day(ev.get("at")))] = i
-    items = [(ev, True) for i, ev in enumerate(events)
-             if "source" not in ev or last[(ev["source"], ev.get("model"), _day(ev.get("at")))] == i]
+    items = [(ev, True) for ev in dedupe(events)]
     items += [(la, False) for la in launches]
     names, groups = {}, {}
     for it, is_event in items:

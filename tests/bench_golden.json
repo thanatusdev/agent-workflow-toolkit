@@ -1,0 +1,770 @@
+{
+  "balanced": {
+    "arm": "balanced",
+    "concurrency": 2,
+    "kind": "aw-bench-artifact",
+    "mode": "mock",
+    "scenarios": {
+      "multi": {
+        "providers": {
+          "claude": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          },
+          "codex": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          }
+        },
+        "simulated": {
+          "attempts": 5,
+          "launches_by_provider": {
+            "claude": 2,
+            "codex": 3
+          },
+          "planned_launches": 5,
+          "rework": 0,
+          "rounds": 4,
+          "status": {
+            "done": 5
+          },
+          "tasks": 5
+        }
+      },
+      "normal": {
+        "providers": {
+          "claude": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          },
+          "codex": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          }
+        },
+        "simulated": {
+          "attempts": 3,
+          "launches_by_provider": {
+            "claude": 1,
+            "codex": 2
+          },
+          "planned_launches": 3,
+          "rework": 0,
+          "rounds": 3,
+          "status": {
+            "done": 3
+          },
+          "tasks": 3
+        }
+      },
+      "risky": {
+        "providers": {
+          "claude": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          },
+          "codex": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          }
+        },
+        "simulated": {
+          "attempts": 3,
+          "launches_by_provider": {
+            "claude": 1,
+            "codex": 2
+          },
+          "planned_launches": 4,
+          "rework": 1,
+          "rounds": 3,
+          "status": {
+            "blocked": 1,
+            "done": 1,
+            "failed": 1
+          },
+          "tasks": 3
+        }
+      },
+      "small": {
+        "providers": {
+          "codex": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          }
+        },
+        "simulated": {
+          "attempts": 1,
+          "launches_by_provider": {
+            "codex": 1
+          },
+          "planned_launches": 1,
+          "rework": 0,
+          "rounds": 1,
+          "status": {
+            "done": 1
+          },
+          "tasks": 1
+        }
+      }
+    },
+    "suite": {
+      "name": "core",
+      "sha256": "8b96eabf5dfd5b46d100641990c01291ee8cab62d1cede2d16e81b23bf0158ed",
+      "version": 1
+    },
+    "version": 1
+  },
+  "deep": {
+    "arm": "deep",
+    "concurrency": 2,
+    "kind": "aw-bench-artifact",
+    "mode": "mock",
+    "scenarios": {
+      "multi": {
+        "providers": {
+          "claude": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          },
+          "codex": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          }
+        },
+        "simulated": {
+          "attempts": 5,
+          "launches_by_provider": {
+            "claude": 3,
+            "codex": 2
+          },
+          "planned_launches": 5,
+          "rework": 0,
+          "rounds": 4,
+          "status": {
+            "done": 5
+          },
+          "tasks": 5
+        }
+      },
+      "normal": {
+        "providers": {
+          "claude": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          },
+          "codex": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          }
+        },
+        "simulated": {
+          "attempts": 3,
+          "launches_by_provider": {
+            "claude": 2,
+            "codex": 1
+          },
+          "planned_launches": 3,
+          "rework": 0,
+          "rounds": 3,
+          "status": {
+            "done": 3
+          },
+          "tasks": 3
+        }
+      },
+      "risky": {
+        "providers": {
+          "claude": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          },
+          "codex": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          }
+        },
+        "simulated": {
+          "attempts": 3,
+          "launches_by_provider": {
+            "claude": 1,
+            "codex": 2
+          },
+          "planned_launches": 4,
+          "rework": 1,
+          "rounds": 3,
+          "status": {
+            "blocked": 1,
+            "done": 1,
+            "failed": 1
+          },
+          "tasks": 3
+        }
+      },
+      "small": {
+        "providers": {
+          "codex": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          }
+        },
+        "simulated": {
+          "attempts": 1,
+          "launches_by_provider": {
+            "codex": 1
+          },
+          "planned_launches": 1,
+          "rework": 0,
+          "rounds": 1,
+          "status": {
+            "done": 1
+          },
+          "tasks": 1
+        }
+      }
+    },
+    "suite": {
+      "name": "core",
+      "sha256": "8b96eabf5dfd5b46d100641990c01291ee8cab62d1cede2d16e81b23bf0158ed",
+      "version": 1
+    },
+    "version": 1
+  },
+  "eco": {
+    "arm": "eco",
+    "concurrency": 2,
+    "kind": "aw-bench-artifact",
+    "mode": "mock",
+    "scenarios": {
+      "multi": {
+        "providers": {
+          "claude": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          },
+          "codex": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          }
+        },
+        "simulated": {
+          "attempts": 5,
+          "launches_by_provider": {
+            "claude": 1,
+            "codex": 4
+          },
+          "planned_launches": 5,
+          "rework": 0,
+          "rounds": 4,
+          "status": {
+            "done": 5
+          },
+          "tasks": 5
+        }
+      },
+      "normal": {
+        "providers": {
+          "claude": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          },
+          "codex": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          }
+        },
+        "simulated": {
+          "attempts": 3,
+          "launches_by_provider": {
+            "claude": 1,
+            "codex": 2
+          },
+          "planned_launches": 3,
+          "rework": 0,
+          "rounds": 3,
+          "status": {
+            "done": 3
+          },
+          "tasks": 3
+        }
+      },
+      "risky": {
+        "providers": {
+          "claude": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          },
+          "codex": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          }
+        },
+        "simulated": {
+          "attempts": 3,
+          "launches_by_provider": {
+            "claude": 1,
+            "codex": 2
+          },
+          "planned_launches": 4,
+          "rework": 1,
+          "rounds": 3,
+          "status": {
+            "blocked": 1,
+            "done": 1,
+            "failed": 1
+          },
+          "tasks": 3
+        }
+      },
+      "small": {
+        "providers": {
+          "codex": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          }
+        },
+        "simulated": {
+          "attempts": 1,
+          "launches_by_provider": {
+            "codex": 1
+          },
+          "planned_launches": 1,
+          "rework": 0,
+          "rounds": 1,
+          "status": {
+            "done": 1
+          },
+          "tasks": 1
+        }
+      }
+    },
+    "suite": {
+      "name": "core",
+      "sha256": "8b96eabf5dfd5b46d100641990c01291ee8cab62d1cede2d16e81b23bf0158ed",
+      "version": 1
+    },
+    "version": 1
+  },
+  "single": {
+    "arm": "single",
+    "concurrency": 2,
+    "kind": "aw-bench-artifact",
+    "mode": "mock",
+    "scenarios": {
+      "multi": {
+        "providers": {
+          "codex": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          }
+        },
+        "simulated": {
+          "attempts": 1,
+          "launches_by_provider": {
+            "codex": 1
+          },
+          "planned_launches": 1,
+          "rework": 0,
+          "rounds": 1,
+          "status": {
+            "done": 1
+          },
+          "tasks": 1
+        }
+      },
+      "normal": {
+        "providers": {
+          "codex": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          }
+        },
+        "simulated": {
+          "attempts": 1,
+          "launches_by_provider": {
+            "codex": 1
+          },
+          "planned_launches": 1,
+          "rework": 0,
+          "rounds": 1,
+          "status": {
+            "done": 1
+          },
+          "tasks": 1
+        }
+      },
+      "risky": {
+        "providers": {
+          "codex": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          }
+        },
+        "simulated": {
+          "attempts": 1,
+          "launches_by_provider": {
+            "codex": 1
+          },
+          "planned_launches": 1,
+          "rework": 0,
+          "rounds": 1,
+          "status": {
+            "failed": 1
+          },
+          "tasks": 1
+        }
+      },
+      "small": {
+        "providers": {
+          "codex": {
+            "billable": null,
+            "cache": null,
+            "cache_creation_tokens": null,
+            "cached_input_tokens": null,
+            "defect_escape": null,
+            "duration_s": null,
+            "input_tokens": null,
+            "launches": null,
+            "output_tokens": null,
+            "peak_context": null,
+            "raw_tokens": null,
+            "requests": null,
+            "rework": null,
+            "usage": null,
+            "validation": null
+          }
+        },
+        "simulated": {
+          "attempts": 1,
+          "launches_by_provider": {
+            "codex": 1
+          },
+          "planned_launches": 1,
+          "rework": 0,
+          "rounds": 1,
+          "status": {
+            "done": 1
+          },
+          "tasks": 1
+        }
+      }
+    },
+    "suite": {
+      "name": "core",
+      "sha256": "8b96eabf5dfd5b46d100641990c01291ee8cab62d1cede2d16e81b23bf0158ed",
+      "version": 1
+    },
+    "version": 1
+  }
+}

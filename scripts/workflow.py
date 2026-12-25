@@ -37,6 +37,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # the wfgraph package 
 _dwb = sys.dont_write_bytecode
 sys.dont_write_bytecode = True  # importing the package must not write __pycache__ beside it
 try:
+    import wfbench  # noqa: E402
     import wfbudget  # noqa: E402
     import wfcatalog  # noqa: E402
     import wfcontext  # noqa: E402
@@ -4469,9 +4470,113 @@ def _report_metrics(args, env: dict, home: Path, ledgers: list) -> int:
     return OK
 
 
+BENCH_MAX_BYTES = 4 * 1024 * 1024
+
+
+class _BenchDup(ValueError):
+    pass
+
+
+def _bench_pairs(pairs: list) -> dict:
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise _BenchDup("has a duplicate key")
+    return dict(pairs)
+
+
+def _read_bench_json(path):
+    """JSON for `aw bench`: a regular file (never a symlink or pipe) of at most BENCH_MAX_BYTES,
+    no duplicate keys, bounded depth. Raises ValueError with a fixed message: neither the path nor
+    anything parsed or raised by the JSON module is echoed."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        raise ValueError("cannot be opened (missing, unreadable or a symlink)") from None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > BENCH_MAX_BYTES:
+                raise ValueError("is not a regular file of at most 4 MiB")
+            raw = fh.read(BENCH_MAX_BYTES + 1)
+    except OSError:
+        raise ValueError("cannot be read") from None
+    if len(raw) > BENCH_MAX_BYTES:
+        raise ValueError("is not a regular file of at most 4 MiB")
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_bench_pairs)
+    except _BenchDup:
+        raise ValueError("has a duplicate key") from None
+    except (ValueError, RecursionError):  # includes bad UTF-8 and bad JSON
+        raise ValueError("is not valid JSON") from None
+    if wfgraph.graph._depth(data) > wfgraph.graph.MAX_DEPTH:
+        raise ValueError("is nested too deeply")
+    return data
+
+
+def _load_json(path: str, what: str = "file"):
+    try:
+        return _read_bench_json(path)
+    except ValueError as exc:
+        raise Refused(f"the {what} {exc}") from None
+
+
+def _report_compare(args) -> int:
+    """`report --compare BASE ENH`: two benchmark artifacts side by side. Reads two files only."""
+    if args.daily or args.weekly or any(getattr(args, k) is not None for k in REPORT_METRICS_FLAGS):
+        raise Refused("--compare cannot be combined with --daily, --weekly, --by, a filter, "
+                      "--since or --until")
+    try:
+        cmp = wfbench.compare(_load_json(args.compare[0], "baseline artifact"),
+                              _load_json(args.compare[1], "enhanced artifact"))
+    except wfbench.BenchError as exc:
+        raise Refused(str(exc)) from None
+    if args.json:
+        print(json.dumps(wfbench.compare_json(cmp), indent=2, sort_keys=True))
+    else:
+        print("\n".join(_visible(x) for x in wfbench.render_compare(cmp)))
+    return OK
+
+
+def cmd_bench(args, env: dict, home: Path) -> int:
+    """Benchmark suite: print the mock artifact, one arm's workflow, or the artifact collected from
+    the local store. Read-only; a live run is always refused (it would launch billed sessions)."""
+    suite = _load_json(args.suite, "suite")
+    bad = wfbench.check_suite(suite)
+    if bad:
+        raise Refused("; ".join(_plain(e) for e in bad))
+    arm = args.arm
+    if args.live:
+        raise Refused(wfbench.gate_text(suite, arm))
+    try:
+        if args.mock:
+            out = wfbench.mock_artifact(suite, arm)
+        elif args.graph:
+            out = wfbench.arm_graph(suite, args.graph, arm)
+        else:
+            ledgers_dir = _budget_dir(home, env) / "ledgers"
+            named = []
+            for f in sorted(ledgers_dir.glob("*.json")) if ledgers_dir.is_dir() else []:
+                try:
+                    named.append((f.name, _read_bench_json(f)))
+                except ValueError:
+                    pass  # a symlink, oversized or unreadable ledger is skipped
+            try:
+                events = wfmstore.read(state_dir(home, env), time.time())
+            except (wfmetrics.MetricsError, wfmstore.StoreError) as exc:
+                raise Refused(str(exc)) from None
+            out = wfbench.recorded_artifact(suite, arm, events,
+                                            wfreport.ledger_launches(named, worktree_name))
+    except wfbench.BenchError as exc:
+        raise Refused(str(exc)) from None
+    print(json.dumps(out, indent=2, sort_keys=True))
+    return OK
+
+
 def cmd_report(args, env: dict, home: Path) -> int:
     """Read-only: launch counts per profile from the ledgers (the legacy view, byte-identical
     without flags), or with any metrics flag the local metrics store plus the ledgers."""
+    if args.compare:
+        return _report_compare(args)
     ledgers_dir = _budget_dir(home, env) / "ledgers"
     docs, named = [], []
     for f in sorted(ledgers_dir.glob("*.json")) if ledgers_dir.is_dir() else []:
@@ -9991,6 +10096,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--since", help="first UTC day, YYYY-MM-DD")
     p.add_argument("--until", help="last UTC day, YYYY-MM-DD (inclusive)")
     p.add_argument("--json", action="store_true", help="the metrics view as JSON")
+    p.add_argument("--compare", nargs=2, metavar=("BASE", "ENH"), help="compare two benchmark "
+                   "artifacts (from aw bench) per provider; reads the two files only")
+    p = common(sub.add_parser("bench", allow_abbrev=False, help="benchmark suite: print the mock "
+                              "artifact, one arm's workflow or the recorded artifact; never "
+                              "starts a live run"), targets=False)
+    p.quiet = True
+    p.add_argument("suite", help="suite file (benchmarks/suite.json)")
+    p.add_argument("--arm", required=True, choices=wfbench.ARMS)
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--mock", action="store_true", help="print the mock artifact (touches nothing)")
+    g.add_argument("--graph", metavar="SCENARIO", help="print the arm's workflow for a scenario")
+    g.add_argument("--collect", action="store_true", help="print the artifact recorded in the "
+                   "local metrics store and ledgers")
+    g.add_argument("--live", action="store_true", help="always refused: needs a person's approval")
     p = common(sub.add_parser("metrics", allow_abbrev=False, help="record one local metrics "
                               "event typed in by a person (dry run without --apply); no "
                               "--task shows the store"), targets=False)
@@ -10189,7 +10308,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
         # after a "--" are literal request words (intermixed parsing would drop that marker).
         raw = list(sys.argv[1:] if argv is None else argv)
         if args.cmd not in ("start", "review", "switch") or raw[0] != args.cmd:
-            if args.cmd in ("metrics", "report"):  # nothing typed is repeated: it may be a secret
+            if args.cmd in ("metrics", "report", "bench"):  # nothing typed is repeated: it may be a secret
                 ap.subparser_for(args.cmd).error("unrecognized arguments")
             ap.error("unrecognized arguments: " + " ".join(extra))
         if args.cmd != "start":  # review, switch: the optional agent word came after an option
@@ -10223,7 +10342,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
                    "restore": cmd_restore, "bootstrap-project": cmd_bootstrap,
                    "discover": cmd_discover,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
-                   "prompt": cmd_prompt, "roles": cmd_roles, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "metrics": cmd_metrics, "exec": cmd_exec, "inspect": cmd_inspect, "prune-artifacts": cmd_prune_artifacts, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
+                   "prompt": cmd_prompt, "roles": cmd_roles, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "bench": cmd_bench, "metrics": cmd_metrics, "exec": cmd_exec, "inspect": cmd_inspect, "prune-artifacts": cmd_prune_artifacts, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
                    "watchdog": cmd_watchdog,
                    "advisor": cmd_advisor,
                    "review": cmd_review, "review-gate": cmd_review_gate,
