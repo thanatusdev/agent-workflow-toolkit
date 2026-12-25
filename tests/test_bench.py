@@ -29,6 +29,7 @@ from test_workflow import Base  # noqa: E402
 
 SUITE_PATH = ROOT / "benchmarks" / "suite.json"
 SUITE = wfgraph.load(SUITE_PATH)
+SH = wfbench.suite_hash(SUITE)[:8]
 OK, REFUSED = wf.OK, wf.REFUSED
 
 
@@ -201,7 +202,7 @@ class CompareTests(Base):
         state = self.tmp / "state"
         for arm, tokens, ok in (("single", 500, "pass"), ("balanced", 300, "pass")):
             wfmstore.append(state, [
-                {"v": 1, "at": now, "task": wfbench._prefix(SUITE, arm, "small") + ("all" if arm == "single" else "fix"), "provider": "codex", "raw_tokens": tokens,
+                {"v": 1, "at": now, "task": wfbench._prefix(SH, arm, "small") + ("all" if arm == "single" else "fix"), "provider": "codex", "raw_tokens": tokens,
                  "validation": ok, "rework": 1}], now + 10)
         arts = {}
         for arm in ("single", "balanced"):
@@ -216,7 +217,7 @@ class CompareTests(Base):
         self.assertIn("validation_pass_rate (higher preferred): 1 -> 1 (delta 0)", out)
 
     def test_collect_folds_tasks_per_scenario_provider(self):
-        evs = [{"v": 1, "at": 1.8e9, "task": wfbench._prefix(SUITE, "eco", "normal") + t, "provider": "codex",
+        evs = [{"v": 1, "at": 1.8e9, "task": wfbench._prefix(SH, "eco", "normal") + t, "provider": "codex",
                 "raw_tokens": n, "peak_context": p} for t, n, p in (("plan", 10, 5), ("build", 20, 9))]
         art = wfbench.recorded_artifact(SUITE, "eco", evs, [])
         e = art["scenarios"]["normal"]["providers"]["codex"]
@@ -298,7 +299,7 @@ class ReviewFixTests(Base):
         return {"v": 1, "at": 1.8e9, "task": task, "provider": "claude", **kw}
 
     def test_edited_suite_does_not_collect_old_events(self):
-        tid = f"{wfbench._prefix(SUITE, 'eco', 'small')}fix"
+        tid = f"{wfbench._prefix(SH, 'eco', 'small')}fix"
         evs = [self.ev(tid, raw_tokens=7)]
         self.assertEqual(wfbench.recorded_artifact(SUITE, "eco", evs, [])["scenarios"]["small"]["providers"]["claude"]["raw_tokens"], M(7))
         edited = copy.deepcopy(SUITE)
@@ -309,14 +310,14 @@ class ReviewFixTests(Base):
         self.assertEqual(wfbench.recorded_artifact(SUITE, "eco", stray, [])["scenarios"]["small"]["providers"], {})
 
     def test_duration_not_double_counted(self):
-        tid = f"{wfbench._prefix(SUITE, 'eco', 'small')}fix"
+        tid = f"{wfbench._prefix(SH, 'eco', 'small')}fix"
         evs = [self.ev(tid, duration_s=100.0), self.ev(tid, duration_s=60.0, raw_tokens=5, source="claude:" + "a" * 16)]
         e = wfbench.recorded_artifact(SUITE, "eco", evs, [])["scenarios"]["small"]["providers"]["claude"]
         self.assertEqual(e["duration_s"], M(100.0))
         self.assertEqual(e["raw_tokens"], M(5))
 
     def test_cache_rate_only_from_joint_samples(self):
-        tid = f"{wfbench._prefix(SUITE, 'eco', 'small')}fix"
+        tid = f"{wfbench._prefix(SH, 'eco', 'small')}fix"
         split = [self.ev(tid, input_tokens=50), self.ev(tid, cached_input_tokens=100, cache_creation_tokens=50)]
         e = wfbench.recorded_artifact(SUITE, "eco", split, [])["scenarios"]["small"]["providers"]["claude"]
         self.assertIsNone(e["cache"])
@@ -402,8 +403,133 @@ class ReviewFixTests(Base):
         ledgers = wf._budget_dir(self.home, self.env) / "ledgers"
         ledgers.mkdir(parents=True)
         real = self.tmp / "real.json"
-        real.write_text(json.dumps({"launches": [{"task": "x", "agent": "claude"}]}))
+        tid = f"{wfbench._prefix(SH, 'eco', 'small')}fix"  # a task bench would collect
+        real.write_text(json.dumps({"launches": [{"task": tid, "agent": "claude"}]}))
         (ledgers / "a@12345678.json").symlink_to(real)
         code, out = self.cli("bench", str(SUITE_PATH), "--arm", "eco", "--collect")
         self.assertEqual(code, OK)
-        self.assertNotIn("launches\": {", out)
+        self.assertEqual(json.loads(out)["scenarios"]["small"]["providers"], {})
+        (ledgers / "a@12345678.json").unlink()
+        (ledgers / "b@12345678.json").write_text(real.read_text())  # the same file, regular: read
+        code, out = self.cli("bench", str(SUITE_PATH), "--arm", "eco", "--collect")
+        self.assertIn("claude", json.loads(out)["scenarios"]["small"]["providers"])
+
+
+class SecondReviewTests(Base):
+    """Codex recheck of d136cfd."""
+    LEAK = "sk-LEAKMARKER12345"
+
+    def refused(self, *argv):
+        code, out = self.cli(*argv)
+        self.assertEqual(code, REFUSED, out)
+        self.assertNotIn("LEAK", out)
+        return out
+
+    def suite_with(self, mutate):
+        s = copy.deepcopy(SUITE)
+        mutate(s)
+        return write(self.tmp / "s.json", s)
+
+    def test_no_bench_refusal_echoes_input(self):
+        leak, bare = self.LEAK, "LEAKKEY"
+        for mutate in (
+                lambda s: s["scenarios"][0]["workflow"].update({leak: 1}),
+                lambda s: s["scenarios"][0]["workflow"].update({bare: 1}),
+                lambda s: s["scenarios"][0]["workflow"]["tasks"][0].update({leak: 1}),
+                lambda s: s["scenarios"][0]["workflow"]["tasks"][0].update({bare: 1}),
+                lambda s: s["scenarios"][0]["workflow"]["tasks"][0].update(id=leak),
+                lambda s: s["scenarios"][0]["workflow"]["tasks"][0].update(objective=["LEAKOBJ"]),
+                lambda s: s["scenarios"][0].update({leak: 1}),
+                lambda s: s.update({leak: 1}),
+                lambda s: s["scenarios"][0].update(id=leak),
+                lambda s: s["scenarios"][0].update(mock_fail=[leak])):
+            self.refused("bench", self.suite_with(mutate), "--arm", "eco", "--mock")
+        dup = self.tmp / "dup.json"
+        dup.write_text('{"version": 1, "version": 1, "LEAKJSON": 1, "LEAKJSON": 2}')
+        self.refused("bench", str(dup), "--arm", "eco", "--mock")
+        art = wfbench.mock_artifact(SUITE, "eco")
+        good = write(self.tmp / "good.json", art)
+        for n, mutate in enumerate((
+                lambda a: a["scenarios"]["small"]["providers"]["claude"].update({leak: 1}),
+                lambda a: a["scenarios"]["small"].update({leak: 1}),
+                lambda a: a["suite"].update({leak: 1}),
+                lambda a: a.update({leak: 1}))):
+            doc = copy.deepcopy(art)
+            try:
+                mutate(doc)
+            except KeyError:
+                continue
+            self.refused("report", "--compare", good, write(self.tmp / f"m{n}.json", doc))
+        text = json.dumps(art).replace('"version"', '"LEAKJSON": 1, "LEAKJSON": 2, "version"', 1)
+        (self.tmp / "d.json").write_text(text)
+        self.refused("report", "--compare", good, str(self.tmp / "d.json"))
+        self.refused("report", "--compare", str(self.tmp / "d.json"), good)
+
+    def test_task_ids_bench_emits_pass_the_metrics_filter(self):
+        import wfmetrics
+        for arm in wfbench.ARMS:
+            for sc in SUITE["scenarios"]:
+                for t in wfbench.arm_graph(SUITE, sc["id"], arm)["tasks"]:
+                    wfmetrics.check_event({"v": 1, "at": 1.8e9, "task": t["id"], "provider": "claude",
+                                           "requests": 1}, 1.8e9)
+        s = copy.deepcopy(SUITE)
+        s["scenarios"][0]["workflow"]["tasks"][0]["id"] = "sk-abcdefgh"
+        self.assertTrue(wfbench.check_suite(s))
+        s = copy.deepcopy(SUITE)
+        s["scenarios"][0]["workflow"]["tasks"][0]["id"] = "a" * 40  # past 64 once prefixed
+        bad = wfbench.check_suite(s)
+        self.assertTrue(bad)
+        self.assertNotIn("a" * 40, "\n".join(bad))
+
+    def test_versions_are_exactly_the_integer_one(self):
+        for v in (True, 1.0):
+            s = copy.deepcopy(SUITE)
+            s["version"] = v
+            self.assertTrue(wfbench.check_suite(s), v)
+            s = copy.deepcopy(SUITE)
+            s["scenarios"][0]["workflow"]["version"] = v
+            self.assertTrue(wfbench.check_suite(s), v)
+            a = wfbench.mock_artifact(SUITE, "eco")
+            a["version"] = v
+            self.assertTrue(wfbench.check_artifact(a), v)
+            a = wfbench.mock_artifact(SUITE, "eco")
+            a["suite"]["version"] = v
+            self.assertTrue(wfbench.check_artifact(a), v)
+
+    def test_suite_is_hashed_once(self):
+        calls = []
+        real = wfbench.suite_hash
+        wfbench.suite_hash = lambda d: calls.append(1) or real(d)
+        try:
+            wfbench.check_suite(SUITE)
+            self.assertEqual(len(calls), 1)
+            calls.clear()
+            wfbench.gate_text(SUITE, "balanced")
+            self.assertEqual(len(calls), 2)  # the ids once, the gate's own hash once
+            calls.clear()
+            wfbench.recorded_artifact(SUITE, "eco", [], [])
+            self.assertEqual(len(calls), 2)  # the ids once, the artifact's suite ref once
+        finally:
+            wfbench.suite_hash = real
+
+    def test_instructions_send_only_claude_tasks_to_transcript(self):
+        text = wfbench.gate_text(SUITE, "single")
+        doc = (ROOT / "docs" / "benchmark.md").read_text()
+        for t in (text, doc):
+            self.assertIn("run by claude", t)
+            self.assertIn("--provider", t)
+            self.assertIn("--raw-tokens", t)
+            self.assertIn("fresh, empty state dir", t)
+            self.assertNotIn("Then for each task: aw metrics --task <task id> --transcript", t)
+        self.assertEqual({t["provider"] for t in wfbench.arm_graph(SUITE, "small", "single")["tasks"]},
+                         {"codex"})
+        # every command the instructions print is accepted by the parser (dry runs, fake home)
+        tid = wfbench.arm_graph(SUITE, "small", "single")["tasks"][0]["id"]
+        code, out = self.cli("metrics", "--task", tid, "--provider", "codex", "--requests", "3",
+                             "--raw-tokens", "100", "--duration-min", "2")
+        self.assertEqual(code, wf.CHANGES, out)
+        code, out = self.cli("metrics", "--task", tid, "--provider", "codex", "--transcript", "/x")
+        self.assertEqual(code, REFUSED)
+        g = write(self.tmp / "g.json", wfbench.arm_graph(SUITE, "small", "single"))
+        self.assertEqual(self.cli("bench", str(SUITE_PATH), "--arm", "single", "--graph", "small")[0], OK)
+        self.assertIn(self.cli("workflow", "plan", g)[0], (OK, wf.CHANGES))

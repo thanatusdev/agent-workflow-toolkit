@@ -70,6 +70,11 @@ def _int(x) -> bool:
     return isinstance(x, int) and not isinstance(x, bool)
 
 
+def _one(x) -> bool:
+    """Exactly the integer 1: not true, not 1.0."""
+    return type(x) is int and x == 1
+
+
 LIMIT = 10 ** 18  # a count or amount past this is refused (sums of store events stay far below)
 
 
@@ -101,7 +106,7 @@ def check_suite(doc) -> list[str]:
     v = doc.get("version")
     if _int(v) and v > VERSION:
         return errors + [f"suite version {v} was written by a newer aw"]
-    if v != VERSION or isinstance(v, bool):
+    if not _one(v):
         errors.append("version must be 1")
     if not _name_ok(doc.get("name"), NAME_RE):
         errors.append(f"name must match {NAME_RE.pattern}")
@@ -111,6 +116,7 @@ def check_suite(doc) -> list[str]:
     if len(scs) > MAX_SCENARIOS:
         errors.append(f"at most {MAX_SCENARIOS} scenarios")
     seen, sizes = set(), set()
+    h = suite_hash(doc)[:8]  # once: it is part of every task id
     for i, sc in enumerate(scs):
         where = f"scenarios[{i}]"
         if not isinstance(sc, dict):
@@ -132,20 +138,24 @@ def check_suite(doc) -> list[str]:
             sizes.add(size)
         wf = sc.get("workflow")
         tasks = wf.get("tasks") if isinstance(wf, dict) else None
-        if isinstance(wf, dict) and wf.get("version") != 1:
+        if isinstance(wf, dict) and not _one(wf.get("version")):
             errors.append(f"{where}: workflow must be version 1")
-        errors += [f"{where}: {e}" for e in wfgraph.validate(wf)]
+        if wfgraph.validate(wf):  # the validator quotes keys and ids, so none of its text is shown
+            errors.append(f"{where}: workflow is not a valid version 1 workflow (details "
+                          "are not shown because they would quote the input)")
         if not isinstance(tasks, list):
             continue
         tasks = [t for t in tasks if isinstance(t, dict)]
         ids = {t["id"] for t in tasks if isinstance(t.get("id"), str)}
-        for t in tasks:
+        for n, t in enumerate(tasks):
             pinned = [k for k in PIN_KEYS if k in t]
             if pinned:
-                errors.append(f"{where}: task {t.get('id')!r} pins {', '.join(pinned)}; "
-                              "the arm chooses these")
-            if isinstance(t.get("id"), str) and len(f"{_prefix(doc, 'balanced', sid)}{t['id']}") > 64:
-                errors.append(f"{where}: task id {t['id']!r} is too long once prefixed")
+                errors.append(f"{where}: task {n} pins {', '.join(pinned)}; the arm chooses these")
+            # every id bench emits must pass the metrics filter (balanced has the longest prefix)
+            if isinstance(t.get("id"), str) and not _name_ok(
+                    f"{_prefix(h, 'balanced', sid)}{t['id']}", wfmetrics.PATTERNS["task"]):
+                errors.append(f"{where}: task {n} id is too long once prefixed, or not a name the "
+                              "metrics filter accepts")
         if size == "risky" and not any(t.get("risk") == "high" for t in tasks):
             errors.append(f"{where}: a risky scenario needs a task with risk high")
         if size == "multi" and sum(t.get("role", "implementer") not in _graph.READ_ONLY_ROLES
@@ -170,18 +180,18 @@ def _pin(role: str, preset: str) -> dict:
     return {"provider": r["agent"], "model": r["model"], "effort": r["effort"]}
 
 
-def _prefix(suite: dict, arm: str, sid: str) -> str:
-    """Task ids carry the suite hash (8 hex), so events of an edited suite never match."""
-    return f"bench.{arm}.{sid}.{suite_hash(suite)[:8]}."
+def _prefix(h: str, arm: str, sid: str) -> str:
+    """Task ids carry the suite hash (`h`, 8 hex), so events of an edited suite never match."""
+    return f"bench.{arm}.{sid}.{h}."
 
 
-def arm_graph(suite: dict, sid: str, arm: str) -> dict:
+def arm_graph(suite: dict, sid: str, arm: str, h: str | None = None) -> dict:
     """The version 1 workflow `arm` runs for one scenario."""
     if arm not in ARMS:
         raise BenchError(f"arm must be one of {', '.join(ARMS)}")
     sc = _scenario(suite, sid)
     src = sc["workflow"]
-    pre = _prefix(suite, arm, sid)
+    pre = _prefix(h or suite_hash(suite)[:8], arm, sid)
     out = {"version": 1, "name": f"bench-{arm}-{sid}"}
     if "max_launches" in src:
         out["max_launches"] = src["max_launches"]
@@ -227,9 +237,10 @@ def _suite_ref(suite: dict) -> dict:
 def mock_artifact(suite: dict, arm: str, concurrency: int = MOCK_CONCURRENCY) -> dict:
     """Run every scenario through the mock scheduler. No observation is possible here."""
     scenarios = {}
+    h = suite_hash(suite)[:8]
     for sc in suite["scenarios"]:
-        g = arm_graph(suite, sc["id"], arm)
-        pre = _prefix(suite, arm, sc["id"])
+        g = arm_graph(suite, sc["id"], arm, h)
+        pre = _prefix(h, arm, sc["id"])
         fail = {pre + x for x in sc.get("mock_fail", [])}
         if arm == "single" and fail:
             fail = {pre + "all"}
@@ -285,7 +296,8 @@ def recorded_artifact(suite: dict, arm: str, events: list, launches: list) -> di
     `duration_s` comes from workflow run events only: a transcript event spans the same work, so
     adding it would count the time twice. The cache rate is built only from events that hold all
     three of its counts, never from counts measured in different samples."""
-    tasks = {sc["id"]: {t["id"] for t in arm_graph(suite, sc["id"], arm)["tasks"]}
+    h = suite_hash(suite)[:8]
+    tasks = {sc["id"]: {t["id"] for t in arm_graph(suite, sc["id"], arm, h)["tasks"]}
              for sc in suite["scenarios"]}
     every = set().union(*tasks.values())
     evs = [{k: v for k, v in e.items() if not (k == "duration_s" and "source" in e)}
@@ -376,11 +388,11 @@ def check_artifact(doc) -> list[str]:
     errors += [f"missing field {k!r}" for k in sorted(ART_KEYS - set(doc))]
     if errors:
         return errors
-    if doc["kind"] != "aw-bench-artifact" or v != VERSION or isinstance(v, bool):
+    if doc["kind"] != "aw-bench-artifact" or not _one(v):
         errors.append("kind must be aw-bench-artifact and version 1")
     s = doc["suite"]
     if not (isinstance(s, dict) and set(s) == {"name", "version", "sha256"}
-            and _name_ok(s["name"], NAME_RE) and s["version"] == 1
+            and _name_ok(s["name"], NAME_RE) and _one(s["version"])
             and isinstance(s["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", s["sha256"])):
         errors.append("suite must be {name, version 1, sha256}")
     if doc["arm"] not in ARMS:
@@ -576,7 +588,8 @@ def review_launches(g: dict) -> int:
 
 def gate_text(suite: dict, arm: str) -> str:
     ids = [s["id"] for s in suite["scenarios"]]
-    graphs = [arm_graph(suite, i, arm) for i in ids]
+    h = suite_hash(suite)[:8]
+    graphs = [arm_graph(suite, i, arm, h) for i in ids]
     provs = sorted({t["provider"] for g in graphs for t in g["tasks"]})
     work = sum(wfgraph.planned_launches(g) for g in graphs)
     revs = sum(review_launches(g) for g in graphs)
@@ -587,11 +600,15 @@ def gate_text(suite: dict, arm: str) -> str:
         f"(sha256 {suite_hash(suite)[:12]}), arm {arm}, scenarios {', '.join(ids)}, providers "
         f"{', '.join(provs)}{extra}, at most {work + revs} launches ({work} workflow launches "
         f"and {revs} independent reviews).\n"
-        "After approval, in a throwaway repository with its own state dir and one Orca worktree "
-        "named like each task id (or pass --worktree SEL), for each scenario: aw bench SUITE "
+        "After approval, in a throwaway repository with a fresh, empty state dir for each trial "
+        "(AGENT_WORKFLOW_STATE_DIR; collect sums everything in it) and one Orca worktree named "
+        "like each task id (or pass --worktree SEL), for each scenario: aw bench SUITE "
         f"--arm {arm} --graph <scenario> > <file>; aw workflow plan <file>; aw workflow run "
         "<file> --apply. Each risk high task also needs an independent review before it "
-        "completes: aw review <task id> <agent> (billed, counted above). Then for each task: "
-        f"aw metrics --task <task id> --transcript <path> --apply, and finally: aw bench SUITE "
-        f"--arm {arm} --collect > {arm}.json.\n"
+        "completes: aw review <task id> <agent> (billed, counted above). Then record each task: "
+        "for a task run by claude, aw metrics --task <task id> --transcript <path> --apply; for a "
+        "task run by another provider no transcript is read, so type in what its own report "
+        "shows: aw metrics --task <task id> --provider <provider> --requests N --raw-tokens N "
+        "--duration-min X --apply, and what you do not enter stays not measured. Finally: aw bench "
+        f"SUITE --arm {arm} --collect > {arm}.json.\n"
         "See docs/benchmark.md.")

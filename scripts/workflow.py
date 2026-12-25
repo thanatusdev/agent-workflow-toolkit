@@ -4347,9 +4347,21 @@ def _report_metrics(args, env: dict, home: Path, ledgers: list) -> int:
 BENCH_MAX_BYTES = 4 * 1024 * 1024
 
 
+class _BenchDup(ValueError):
+    pass
+
+
+def _bench_pairs(pairs: list) -> dict:
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise _BenchDup("has a duplicate key")
+    return dict(pairs)
+
+
 def _read_bench_json(path):
     """JSON for `aw bench`: a regular file (never a symlink or pipe) of at most BENCH_MAX_BYTES,
-    no duplicate keys, bounded depth. Raises ValueError; the message never echoes the path."""
+    no duplicate keys, bounded depth. Raises ValueError with a fixed message: neither the path nor
+    anything parsed or raised by the JSON module is echoed."""
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except OSError:
@@ -4360,13 +4372,16 @@ def _read_bench_json(path):
             if not stat.S_ISREG(st.st_mode) or st.st_size > BENCH_MAX_BYTES:
                 raise ValueError("is not a regular file of at most 4 MiB")
             raw = fh.read(BENCH_MAX_BYTES + 1)
-        if len(raw) > BENCH_MAX_BYTES:
-            raise ValueError("is not a regular file of at most 4 MiB")
-        data = json.loads(raw.decode("utf-8"), object_pairs_hook=wfgraph.graph._no_duplicates)
-    except (OSError, UnicodeDecodeError, RecursionError):
-        raise ValueError("cannot be read as JSON") from None
-    except ValueError as exc:
-        raise ValueError("is not valid JSON" if "JSON" not in str(exc) else str(exc)) from None
+    except OSError:
+        raise ValueError("cannot be read") from None
+    if len(raw) > BENCH_MAX_BYTES:
+        raise ValueError("is not a regular file of at most 4 MiB")
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_bench_pairs)
+    except _BenchDup:
+        raise ValueError("has a duplicate key") from None
+    except (ValueError, RecursionError):  # includes bad UTF-8 and bad JSON
+        raise ValueError("is not valid JSON") from None
     if wfgraph.graph._depth(data) > wfgraph.graph.MAX_DEPTH:
         raise ValueError("is nested too deeply")
     return data
