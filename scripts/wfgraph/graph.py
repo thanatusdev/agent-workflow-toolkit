@@ -197,7 +197,8 @@ def _check_task(t: dict, where: str, errors: list[str], task_keys=TASK_KEYS,
             errors.append(f"{where}: {key} {t[key]!r} is not one of {', '.join(allowed)}"
                           if key != "role" else f"{where}: unknown role {t[key]!r} "
                           f"(one of {', '.join(allowed)})")
-    if (t.get("role") in READ_ONLY_ROLES or custom.get(t.get("role"))) and t.get("files"):
+    role = t.get("role")
+    if isinstance(role, str) and (role in READ_ONLY_ROLES or custom.get(role)) and t.get("files"):
         errors.append(f"{where}: role {t['role']} is read-only and cannot own files "
                       "(list report paths under outputs, or change the role)")
     if t.get("role") == "auditor" and not t.get("outputs"):

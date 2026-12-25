@@ -296,6 +296,26 @@ class RefusalTests(CatalogBase):
         (self.dir("project", "roles") / "Foo Bar.md").write_text("x")
         self.assertIn("invalid", self.refused("list"))
 
+    def test_a_directory_named_like_a_definition_is_refused_not_a_crash(self):
+        for kind, name, run in (("roles", "wrong.md", lambda: self.roles("list")),
+                                ("workflows", "bad.json", lambda: self.tmpl("list"))):
+            d = self.dir("project", kind)
+            (d / name).mkdir(parents=True)
+            code, out = run()
+            self.assertEqual(code, 2, out)
+            self.assertIn("not a regular file", out)
+
+    def test_an_array_or_object_role_is_refused_in_both_versions(self):
+        for bad in (["implementer"], {"a": 1}):
+            for data in (tw.wf_data(tw.wf_task("a", role=bad)),
+                         {"version": 2, "tasks": [tw.wf_task("a", role=bad, fan_out=[
+                             {"id": "x", "files": ["f"]}])]}):
+                path = self.tmp / "w.json"
+                path.write_text(json.dumps(data))
+                code, out = self.cli("workflow", "validate", str(path))
+                self.assertEqual(code, 2, (bad, out))
+                self.assertIn("unknown role", out)
+
     def test_too_many_files(self):
         for i in range(cat.MAX_ENTRIES + 1):
             self.put("project", "roles", f"r{i:03d}", "x")
@@ -392,6 +412,34 @@ class ScaffoldTests(CatalogBase):
         self.assertEqual(self.tmpl("use", "starter", str(out_file), "--apply")[0], 0)  # same bytes
         out_file.write_text("{}")
         self.assertEqual(self.tmpl("use", "starter", str(out_file), "--apply")[0], 2)
+
+    def test_templates_new_validates_against_the_target_repo_not_the_cwd(self):
+        other = self.tmp / "other"
+        other.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(other)], check=True,
+                       env={"PATH": os.environ["PATH"], "HOME": str(self.home)})
+        d = other / ".agent-workflow" / "roles"
+        d.mkdir(parents=True)
+        (d / "gizmo.md").write_text(role_text("gizmo"))
+        src = self.tmp / "t.json"
+        src.write_text(json.dumps(tw.wf_data(tw.wf_task("a", role="gizmo"))))
+        code, out = self.tmpl("new", "t", "--from", str(src), "--repo", str(other), "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertTrue((other / ".agent-workflow" / "workflows" / "t.json").exists())
+        self.assertFalse(self.dir("project", "workflows").exists())  # nothing written in cwd's repo
+        src.write_text(json.dumps(tw.wf_data(tw.wf_task("a", role="nope"))))
+        code, out = self.tmpl("new", "u", "--from", str(src), "--repo", str(other), "--apply")
+        self.assertEqual(code, 2, out)
+        self.assertFalse((other / ".agent-workflow" / "workflows" / "u.json").exists())
+
+    def test_new_refuses_to_pass_the_entry_limit(self):
+        for i in range(cat.MAX_ENTRIES):
+            self.put("project", "roles", f"r{i:03d}", role_text(f"r{i:03d}"))
+        code, out = self.roles("new", "extra", "--from", "reviewer", "--apply")
+        self.assertEqual(code, 2, out)
+        self.assertIn("64", out)
+        self.assertFalse((self.dir("project", "roles") / "extra.md").exists())
+        self.assertEqual(self.roles("list")[0], 0)
 
     def test_templates_new_from_a_file_validates_it(self):
         bad = self.tmp / "bad.json"

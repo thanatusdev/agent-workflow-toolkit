@@ -133,8 +133,9 @@ def _check_fan_out(t: dict, where: str, errors: list[str], custom: dict) -> None
         for key in ("files", "docs", "outputs"):
             if key in s and not graph._strs(s[key]):
                 errors.append(f"{label}: {key} must be a list of non-empty strings")
-        if (t.get("role") not in graph.READ_ONLY_ROLES and not custom.get(t.get("role"))
-                and not s.get("files")):
+        role = t.get("role")
+        read_only = isinstance(role, str) and (role in graph.READ_ONLY_ROLES or custom.get(role))
+        if not read_only and not s.get("files"):
             errors.append(f"{label}: a writer shard must own at least one file")
 
 

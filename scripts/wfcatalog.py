@@ -84,8 +84,11 @@ def read_definition(path: Path, cap: int) -> str | None:
     """The file's text, or None when it does not exist. Refuses a symlink, anything but a regular
     file, a file over `cap` bytes and bad UTF-8. Never blocks on a named pipe."""
     try:
-        if stat.S_ISLNK(os.lstat(path).st_mode):
+        mode = os.lstat(path).st_mode
+        if stat.S_ISLNK(mode):
             raise CatalogError(f"{_show(path)}: a symlink; replace it with a regular file")
+        if not stat.S_ISREG(mode):
+            raise CatalogError(f"{_show(path)}: not a regular file")
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
         return None

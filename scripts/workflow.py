@@ -1815,6 +1815,11 @@ def _scaffold(kind: str, name: str, new: bytes, args, env: dict, home: Path,
     if old is not None and owned.get(fname) != wfcatalog.sha256(old):
         raise Refused(f"{_visible(str(path))} exists and was not created by aw, or was edited "
                       "since; move it away or edit it by hand")
+    if old is None and d.is_dir():
+        count = sum(1 for e in os.scandir(d) if not e.name.startswith("."))
+        if count >= wfcatalog.MAX_ENTRIES:
+            raise Refused(f"{_visible(str(d))} already holds {count} entries; discovery refuses "
+                          f"more than {wfcatalog.MAX_ENTRIES}, so remove one first")
     old_marker, marker_mode = _installed_file(mpath)
     files = {**owned, fname: wfcatalog.sha256(new)}
     mark = wfcatalog.render_marker(TOOLKIT_VERSION, files)
@@ -9569,7 +9574,8 @@ def cmd_templates(args, env: dict, home: Path) -> int:
     """Workflow templates (#68): list, show, new (scaffold), use (install as a workflow file)."""
     act = args.action or "list"
     usage = "usage: aw workflow templates [list | show NAME | new NAME [--from FILE] | use NAME OUT]"
-    rl, tl = _catalog_layers("roles"), _catalog_layers("workflows")
+    top = _scaffold_top(args) if act == "new" else None  # new validates against its target repo
+    rl, tl = _catalog_layers("roles", top), _catalog_layers("workflows", top)
     want = {"list": 0, "show": 1, "new": 1, "use": 2}
     if act not in want or len(args.rest) != want[act]:
         raise Refused(usage)
