@@ -40,12 +40,14 @@ try:
     import wfbudget  # noqa: E402
     import wfcontext  # noqa: E402
     import wfdiscover  # noqa: E402
+    import wfhooks  # noqa: E402
     import wfowner  # noqa: E402
     import wfpcache  # noqa: E402
     import wfmetrics  # noqa: E402
     import wfmstore  # noqa: E402
     import wfreport  # noqa: E402
     import wfspecialist  # noqa: E402
+    import wfwatch  # noqa: E402
     import wfspill  # noqa: E402
     import wfgraph  # noqa: E402
     import wfreview  # noqa: E402
@@ -1603,6 +1605,26 @@ def check_project(root: Path, home: Path) -> list[tuple[str, str]]:
     return list(dict.fromkeys(findings))  # drop duplicates, keep order
 
 
+def _post_check_findings(root: Path, findings: list, home: Path, env: dict) -> list:
+    """The post-check hooks' verdicts as findings: a warn is a warning, a block (or a timeout,
+    signal or other exit) an error. The command is read-only, so there is no dry run."""
+    hooks = [h for h in _policy_hooks(home, env) or [] if h["event"] == "post-check"]
+    counts = {lvl: sum(1 for f in findings if f[0] == lvl) for lvl in ("error", "warning", "info")}
+    payload = {"version": 1, "event": "post-check", "task": None, "agent": None, "model": None,
+               "effort": None, "role": None, "worktree": None, "repo": str(root),
+               "root": str(root), "counts": counts}
+    extra = []
+    for hook in hooks:
+        out = wfhooks.run(hook, payload, env, str(root))
+        if out.verdict == "allow":
+            continue
+        text = (f"policy hook post-check {_visible(hook['name'])}: {out.verdict}"
+                + (f" (exit {out.code})" if out.code is not None else "")
+                + (f": {out.line}" if out.line else ""))
+        extra.append(("warning" if out.verdict == "warn" else "error", text))
+    return extra
+
+
 def cmd_check_project(args, env: dict, home: Path) -> int:
     try:
         root = project_root(args.path, True)
@@ -1610,6 +1632,11 @@ def cmd_check_project(args, env: dict, home: Path) -> int:
         print(f"Refused: {exc}")
         return REFUSED
     findings = check_project(root, home)
+    try:
+        findings += _post_check_findings(root, findings, home, env)
+    except Refused as exc:  # an invalid hooks.json refuses, as for every command that runs a hook
+        print(f"Refused: {exc}")
+        return REFUSED
     print(f"Project root: {root}")
     order = {"error": 0, "warning": 1, "info": 2}
     for level, msg in sorted(findings, key=lambda f: order[f[0]]):
@@ -1696,11 +1723,11 @@ def _load_role(name: str) -> tuple[dict, str]:
         raise Refused(str(exc)) from None
 
 
-def _specialist(name: str) -> tuple[dict, str]:
+def _specialist(name: str, schema: bool = True) -> tuple[dict, str]:
     """(contract, the brief to append to a launch prompt) for one invoked specialist role.
     Loaded before the budget gate, so a broken role file launches and charges nothing."""
     contract, body = _load_role(name)
-    return contract, wfspecialist.brief(contract, body)
+    return contract, wfspecialist.brief(contract, body, schema)
 
 
 def _specialist_note(contract: dict, agent: str) -> str:
@@ -1739,7 +1766,7 @@ def cmd_roles(args, env: dict, home: Path) -> int:
         r = _role_route(contract["model_role"], None, layers, args.agent, None, None)
         print(f"route: role {r['role']}, preset {r['preset']}, agent {r['agent']}, "
               f"model {r['model'] or 'provider default'}, effort {r['effort'] or 'provider default'}")
-        for prov in ([args.agent] if args.agent else list(wfspecialist.READ_ONLY_FLAGS)):
+        for prov in ([args.agent] if args.agent else list(wfgraph.providers.READ_ONLY_FLAGS)):
             try:
                 pm = wfspecialist.permission(prov, contract, via_orca=True)
                 direct = wfspecialist.permission(prov, contract, via_orca=False)
@@ -1929,10 +1956,90 @@ def _launch_identity(text: str) -> str | None:
     return None
 
 
+def _policy_hooks(home: Path, env: dict) -> list | None:
+    """The global hooks.json hooks, or None when there is no file. An invalid or unsafe file
+    refuses (fail closed). Global only: a project file is never read."""
+    path = routing_config_paths(None, home, env, name="hooks.json")[0]
+    if path is None:  # no absolute global config dir: no hooks, and never a checkout's file
+        return None
+    try:
+        return wfhooks.load(str(path))
+    except wfhooks.HookError as exc:
+        raise Refused(f"policy hooks: {_visible(exc)}") from None
+
+
+def _run_policy(event: str, payload: dict, home: Path, env: dict, dry_run: bool,
+                cwd: str | None, hooks: list | None = None, out=None) -> None:
+    """Run each hook for `event` in file order. A warn is printed (stderr) and goes on; a block
+    raises Refused. A dry run prints what would run and runs nothing. No hooks.json: no output.
+    Callers hold no ledger, launch or owner lock."""
+    if hooks is None:
+        hooks = _policy_hooks(home, env)
+    for hook in hooks or []:
+        if hook["event"] != event:
+            continue
+        if dry_run:
+            print(wfhooks.describe_dry(hook), file=out or sys.stdout)
+            continue
+        full = dict(payload, version=1, event=event)
+        res = wfhooks.run(hook, full, env, cwd or str(home))
+        shown = f"policy hook {event} {_visible(hook['name'])}"
+        if res.verdict == "block":
+            raise Refused(f"{shown}: block"
+                          + (f" (exit {res.code})" if res.code is not None else "")
+                          + (f": {res.line}" if res.line else "") + "; nothing was launched")
+        if res.verdict == "warn":
+            print(f"{shown}: warn (exit {res.code}): {res.line}", file=sys.stderr)
+
+
+def _cmd_opt(cmd: list, flag: str) -> str | None:
+    """The value after `flag` in a launch command, before its --prompt."""
+    end = cmd.index("--prompt") if "--prompt" in cmd else len(cmd)
+    at = cmd.index(flag) if flag in cmd[:end] else -1
+    return cmd[at + 1] if 0 <= at < end - 1 else None
+
+
+def _launch_hook(home: Path, args, agent: str, role: str, worktree: str, repo, cwd) -> tuple:
+    """The `hook=` argument of _run_orca: (event, payload, cwd, home). The prompt is never sent."""
+    payload = {"task": args.task_id, "agent": agent, "model": args.model, "effort": args.effort,
+               "role": role, "worktree": worktree, "repo": str(repo) if repo else None}
+    return ("pre-launch", payload, str(cwd) if cwd else None, home)
+
+
+def _budget_signals(ctx: dict, agent: str) -> list[str]:
+    """What makes the launching provider's budget worth a policy hook: a metered limit the entered
+    measurement has crossed (policy warn; under gate _metered_check refused already), or its
+    advisory quota near or exhausted. Read-only. Fixed strings only."""
+    signals = []
+    for key, limit, label, _value, crossed in _metered(ctx, [agent])["providers"][agent]:
+        if crossed:
+            signals.append(f"metered {key} {limit} crossed ({label})")
+    q = ctx["usage"].get("providers", {}).get(agent)
+    if q:
+        now = time.time()
+        if wfbudget.quota_exhausted(q, now):
+            signals.append("quota exhausted")
+        elif wfbudget.quota_state(q, now, ctx["usage"].get("reserve_pct", wfbudget.RESERVE_PCT)) \
+                == "near":
+            signals.append("quota near")
+    return signals
+
+
+def _on_budget(ctx: dict, home: Path, env: dict, dry_run: bool, payload: dict,
+               cwd: str | None, hooks: list | None = None) -> None:
+    """Run the on-budget hooks, only when the provider has a budget signal. Before anything is
+    reserved and under no lock. A block raises Refused."""
+    signals = _budget_signals(ctx, payload["agent"])
+    if signals:
+        _run_policy("on-budget", dict(payload, signals=signals), home, env, dry_run, cwd,
+                    hooks=hooks)
+
+
 def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
               supervised: bool = False, reserve=None, after=None, hold=None,
-              child_depth=None) -> int:
-    """`child_depth` is (home, depth) for a launch whose child's depth is to be recorded: orca is
+              child_depth=None, hook=None) -> int:
+    """`hook` is (event, payload, cwd, home): the policy hooks run after the orca check and
+    before anything is reserved. `child_depth` is (home, depth) for a launch whose child's depth is to be recorded: orca is
     run with --json (not shown above), its reply is passed on as printed, and the identity it
     names goes into the session index. A reply without one is said so, never guessed."""
     # shell quoting is not terminal escaping: show control characters escaped (the prompt's own
@@ -1944,12 +2051,16 @@ def _run_orca(cmd: list[str], env: dict, dry_run: bool, exe_name: str = "orca",
         line = line.encode(enc, "backslashreplace").decode(enc)
     print(line)
     if dry_run:
+        if hook:
+            _run_policy(hook[0], hook[1], hook[3], env, True, hook[2])
         print("Dry run: nothing launched.")
         return OK
     exe = shutil.which(exe_name, path=env.get("PATH", ""))
     if not exe:
         raise Refused(f"'{exe_name}' is not on PATH; run the command above from a shell where it "
                       "is, or use --dry-run")
+    if hook:  # before reserve(): a block leaves no ledger entry, lease or launch
+        _run_policy(hook[0], hook[1], hook[3], env, False, hook[2])
     out = None
     if child_depth:  # before reserve(): a failure here must not leave a charged launch
         try:
@@ -2081,19 +2192,32 @@ ROUTING_MAX_BYTES = 64 * 1024
 
 
 def routing_config_paths(top: Path | None, home: Path, env: dict,
-                         name: str = "routing.json") -> list[Path]:
+                         name: str = "routing.json") -> list[Path | None]:
     """routing.json (or another config `name`) files, lowest precedence first: global, then the
-    project's (if any)."""
-    base = Path(env["XDG_CONFIG_HOME"]).expanduser() if env.get("XDG_CONFIG_HOME") \
-        else home / ".config"
+    project's (if any). For hooks.json and adapters.json the global entry is None unless it is
+    absolute (see below), so a relative HOME never makes a checkout supply it."""
+    if name in ("hooks.json", "adapters.json"):
+        # as hooks/context_guard.py global_policy_path: an absolute XDG_CONFIG_HOME, else an
+        # absolute HOME/.config, else no global file; a relative one (or ~) would resolve
+        # inside whatever checkout is current, and a repository must never supply hooks
+        xdg = env.get("XDG_CONFIG_HOME")
+        base = Path(xdg) if xdg and os.path.isabs(xdg) else home / ".config"
+        paths = [base / "agent-workflow" / name if base.is_absolute() else None]
+        if top is not None:
+            paths.append(top / ".agent-workflow" / name)
+        return paths
+    else:
+        base = Path(env["XDG_CONFIG_HOME"]).expanduser() if env.get("XDG_CONFIG_HOME") \
+            else home / ".config"
     paths = [base / "agent-workflow" / name]
     if top is not None:
         paths.append(top / ".agent-workflow" / name)
     return paths
 
 
-def _read_routing_config(path: Path) -> dict | None:
-    """The validated file, or None when it does not exist; any other failure is a refusal."""
+def _read_routing_config(path: Path, validate=None) -> dict | None:
+    """The validated file, or None when it does not exist; any other failure is a refusal.
+    `validate(doc, path)` (default wfroles.validate) may raise ValueError."""
     try:
         # O_NONBLOCK so a named pipe cannot hang the open; regular files only, bounded read
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
@@ -2111,9 +2235,30 @@ def _read_routing_config(path: Path) -> dict | None:
     except (OSError, ValueError) as exc:  # bad UTF-8, bad JSON, duplicate keys, too deep
         raise Refused(f"{path}: cannot read as JSON: {exc}") from None
     try:
-        return wfroles.validate(doc, str(path))
-    except wfroles.RolesError as exc:
+        return (validate or wfroles.validate)(doc, str(path))
+    except (wfroles.RolesError, ValueError) as exc:
         raise Refused(str(exc)) from None
+
+
+def _custom_adapters(top: Path | None, home: Path, env: dict) -> tuple[dict, list[str]]:
+    """({name: Adapter}, errors) from the global then the project adapters.json. A broken or
+    colliding layer adds an error and contributes nothing; the other layer still loads."""
+    P = wfgraph.providers
+    found: dict = {}
+    errors: list[str] = []
+    paths = routing_config_paths(top, home, env, name="adapters.json")
+    for source, path in zip(("global", "project"), paths):
+        if path is None:
+            continue
+        try:
+            specs = _read_routing_config(
+                path, lambda doc, p: P.validate_adapters(doc, p, reserved=tuple(found)))
+        except Refused as exc:
+            errors.append(str(exc))
+            continue
+        for name, spec in (specs or {}).items():
+            found[name] = P.custom_adapter(name, spec, source, path)
+    return found, errors
 
 
 def _routing_layers(top: Path | None, home: Path, env: dict) -> tuple[list, list[Path]]:
@@ -3263,6 +3408,14 @@ def _budget_gate(args, env: dict, home: Path, scope: str, role: str, agent: str,
         _metered_check(ctx, agent)
     except wfbudget.BudgetError as exc:
         raise Refused(f"budget: {exc}")
+    try:  # no lock is held; a block leaves nothing counted
+        _on_budget(ctx, home, env, bool(getattr(args, "dry_run", False)),
+                   {"task": task, "agent": agent, "model": getattr(args, "model", None),
+                    "effort": getattr(args, "effort", None), "role": role,
+                    "worktree": getattr(args, "worktree", None),
+                    "repo": str(repo) if repo else None}, str(repo) if repo else None)
+    except Refused as exc:
+        raise Refused(f"budget: {exc}") from None
 
     def reserve():
         try:
@@ -4384,11 +4537,22 @@ def _launch_opts(args) -> list[str]:
     return _model_opts(args.model, args.effort)
 
 
-def _degrade(args) -> list[str]:
+def _degrade(args, top: Path | None = None, home: Path | None = None,
+             env: dict | None = None) -> list[str]:
     """Drop the --model or --effort the agent cannot take (the capability table), and return the
-    notes to print after the budget summary."""
-    args.model, args.effort, notes = wfgraph.providers.launch_options(args.agent, args.model,
-                                                                      args.effort)
+    notes to print after the budget summary. adapters.json is read only for an agent that is not
+    built-in; a broken file then refuses the launch."""
+    P = wfgraph.providers
+    adapter = None
+    if args.agent and args.agent not in P.BUILTINS and home is not None:
+        custom, errors = _custom_adapters(top, home, env or {})
+        if errors:
+            raise Refused("; ".join(errors))
+        adapter = custom.get(args.agent)
+    if adapter is not None:
+        args.model, args.effort, notes = adapter.launch_options(args.model, args.effort)
+    else:
+        args.model, args.effort, notes = P.launch_options(args.agent, args.model, args.effort)
     return [_visible(f"note: {n}") for n in notes]
 
 
@@ -4485,7 +4649,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
         route_line = _role_defaults(args, "implementer", top, home, env)
         if route_line is None:  # the legacy default only when no configured role applies
             args.model = args.model or START_MODELS.get(args.agent)
-    dropped = _degrade(args)
+    dropped = _degrade(args, top, home, env)
     cmd = ["orca", "worktree", "create", "--repo", f"path:{repo}", "--name", name,
            "--branch", branch]
     if args.base:
@@ -4501,14 +4665,13 @@ def cmd_start(args, env: dict, home: Path) -> int:
     if brief_text:
         prompt += "\n\n" + brief_text
     cmd += ["--agent", args.agent, *_launch_opts(args), "--prompt", prompt]
+    # one role for the budget gate, the fence ledger and the pre-launch hook
+    launch_role = budget_role if args.role else KIND_ROLES.get(args.kind, "implementer")
     reserve = _budget_gate(args, env, home, _task_scope(args.task_id, Path(ck_here.top)),
-                           (budget_role if args.role else KIND_ROLES.get(args.kind, "implementer")),
-                           args.agent, args.task_id, repo)
+                           launch_role, args.agent, args.task_id, repo)
     task = n or args.task_id
     fence = _Fence(env, home, task, _owner_scope(args.task_id, ck_here.common), ck_here.common,
-                   "start",
-                   (budget_role if args.role else KIND_ROLES.get(args.kind, "implementer")),
-                   args.agent, args.model, args.effort, f"name:{name}", branch,
+                   "start", launch_role, args.agent, args.model, args.effort, f"name:{name}", branch,
                    force=_confirm_force if args.force else None, fallback_sig=fallback_sig)
     fence.check(args.dry_run)
     reserve = fence.wrap(reserve)
@@ -4519,7 +4682,9 @@ def cmd_start(args, env: dict, home: Path) -> int:
     for note in dropped:
         print(note)
     rc = _run_orca(cmd, env, args.dry_run, reserve=reserve, after=fence.after,
-                   hold=lambda: fence.launch_fd, child_depth=(home, args.child_depth))
+                   hold=lambda: fence.launch_fd, child_depth=(home, args.child_depth),
+                   hook=_launch_hook(home, args, args.agent, launch_role,
+                                     f"name:{name}", repo, repo))
     if rc == OK:
         tid = n or args.task_id
         print(f"Next: when it stops, it runs aw release {tid} --handoff <comment URL or "
@@ -4577,9 +4742,11 @@ def _selector_repo(selector: str | None, env: dict | None = None,
 
 def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str = "",
               ctx: dict | None = None, role_line: str | None = None,
-              cfg_role: str | None = None) -> int:
+              cfg_role: str | None = None, spec_role: str | None = None,
+              base_prompt: str | None = None) -> int:
     selector = args.worktree or f"name:{worktree_name(args.task_id)}"
-    spec = _specialist(role) if role == "reviewer" else None  # before any budget or orca call
+    spec = (_specialist(spec_role or role, schema=base_prompt is None)  # advisor: one schema
+            if role == "reviewer" else None)  # before any budget or orca call
     if role == "takeover":
         _check_selector(selector)
     # the budget and ledger are the target repo's; with a context already printed, that context's
@@ -4598,14 +4765,15 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
         tl = ck.top if ck else (git_toplevel(target) if target else None)
         role_line = _role_defaults(args, cfg_role, Path(tl) if tl else _cwd_top(), home, env)
         _need_agent(args, "switch")
-    prompt = fill_prompt(launch_prompts(root)[role], args.task_id) + note
+    prompt = (base_prompt if base_prompt is not None
+              else fill_prompt(launch_prompts(root)[role], args.task_id)) + note
     if spec:
         prompt += "\n\n" + spec[1]
     supervised = role == "reviewer" and any(env.get(v) for v in ORCA_SESSION_ENVS)
-    dropped = _degrade(args)
+    dropped = _degrade(args, root, home, env)
+    launch_role = "reviewer" if role == "reviewer" else "implementer"  # budget and hook agree
     reserve = _budget_gate(args, env, home, _task_scope(args.task_id, target),
-                           "reviewer" if role == "reviewer" else "implementer", args.agent,
-                           args.task_id, target, ctx)
+                           launch_role, args.agent, args.task_id, target, ctx)
     fence = None
     if role == "takeover":  # a writer: fenced like `start`
         common = ck.common if ck else None
@@ -4629,13 +4797,15 @@ def _relaunch(args, env: dict, role: str, note: str, home: Path, preamble: str =
         print("note: " + _specialist_note(spec[0], args.agent))
     for line in dropped:
         print(line)
+    hook = _launch_hook(home, args, args.agent, launch_role,
+                        (args.worktree or "current") if supervised else selector, root, root)
     if supervised:
         return _run_worker(args.worktree or "current", args.agent, args.model, args.effort, prompt,
-                           env, args.dry_run, reserve, (home, args.child_depth))
+                           env, args.dry_run, reserve, (home, args.child_depth), hook=hook)
     return _run_orca(cmd, env, args.dry_run, reserve=reserve,
                      after=fence.after if fence else None,
                      hold=(lambda: fence.launch_fd) if fence else None,
-                     child_depth=(home, args.child_depth))
+                     child_depth=(home, args.child_depth), hook=hook)
 
 
 # Orca documents no single "inside an agent session" marker. ORCA_TERMINAL_HANDLE is documented
@@ -4645,13 +4815,13 @@ ORCA_SESSION_ENVS = ("ORCA_TERMINAL_HANDLE", "ORCA_AGENT_SESSION_ID")
 
 
 def _run_worker(selector: str, agent: str, model: str | None, effort: str | None, prompt: str,
-                env: dict, dry_run: bool, reserve=None, child_depth=None) -> int:
+                env: dict, dry_run: bool, reserve=None, child_depth=None, hook=None) -> int:
     """Inside an Orca agent session the reviewer is a supervised worker, so the caller can wait
     for its result. The prompt goes in a spec file; a dry run prints a placeholder, writes none."""
     cmd = ["orca", "orchestration", "worker-start", "--environment", "local", "--spec-file",
            "<spec file>", "--worktree", selector, "--agent", agent, *_model_opts(model, effort)]
     if dry_run:
-        return _run_orca(cmd, env, True, supervised=True)
+        return _run_orca(cmd, env, True, supervised=True, hook=hook)
     path = None
     try:
         fd, path = tempfile.mkstemp(prefix="aw-review-spec-", suffix=".md")
@@ -4666,7 +4836,7 @@ def _run_worker(selector: str, agent: str, model: str | None, effort: str | None
         # Orca exports ORCA_CLI_COMMAND in sessions it starts; its guides say to use that
         # executable and never fall back to another. Only the supervised launch does so.
         return _run_orca(cmd, env, False, env.get("ORCA_CLI_COMMAND") or "orca",
-                         supervised=True, reserve=reserve, child_depth=child_depth)
+                         supervised=True, reserve=reserve, child_depth=child_depth, hook=hook)
     finally:
         _unlink_quietly(path)
 
@@ -5626,6 +5796,18 @@ def cmd_release(args, env: dict, home: Path) -> int:
     doc = _read_task_owner(path, task, repo)
     new, handoff, stamp = build(doc)
     changed = doc is None or _release_changed(doc, new)
+    if changed and handoff:  # before the owner lock; the lock's re-check catches any change
+        _lease = doc["current"] if doc else None
+        _run_policy("pre-handoff",
+                    {"task": task, "agent": _lease["agent"] if _lease else None,
+                     "model": _lease["model"] if _lease else None,
+                     "effort": _lease["effort"] if _lease else None,
+                     "role": _lease["role"] if _lease else "release",
+                     "worktree": f"path:{top}", "repo": str(_main_checkout(repo)),
+                     "handoff": {"kind": handoff["kind"], "ref": handoff["ref"]},
+                     "head": stamp["head"]},
+                    home, env, not args.apply, top,
+                    out=sys.stderr if args.json else None)  # stdout stays pure JSON
     if args.apply and changed:
         with _owner_lock(home, env):
             again = _read_task_owner(path, task, repo)
@@ -6530,9 +6712,20 @@ def review_config_paths(top: Path, home: Path, env: dict) -> list[Path]:
     return [base / "agent-workflow" / "review.json", top / ".agent-workflow" / "review.json"]
 
 
-def _review_store(args, home: Path, env: dict):
+# The advisor's review is a separate Review instance with a fixed policy: 1 initial round and 2
+# follow-ups, and it never reads review.json.
+ADVISOR_COMPLEXITY = "complex"
+ADVISOR_STAGNATION = 2
+
+
+def _review_store(args, home: Path, env: dict, advisor: bool | None = None):
+    """The task's review store; the advisor's (`<state dir>/advisor/`) when `advisor` is true,
+    or when it is None and `--advisor` was given."""
+    if advisor is None:
+        advisor = bool(getattr(args, "advisor", False))
     try:
-        return wfreview.Store(state_dir(home, env), args.task_id)
+        return wfreview.Store(state_dir(home, env), args.task_id,
+                              dirname="advisor" if advisor else "reviews")
     except wfreview.ReviewError as exc:
         raise Refused(str(exc))
 
@@ -6540,13 +6733,13 @@ def _review_store(args, home: Path, env: dict):
 def _run_checks(commands: list[str], top: Path, env: dict, head: str) -> list[tuple]:
     """Run each deterministic check (no shell) in the repo; (command, ok, output tail)."""
     out = []
-    for cmd in commands:
+    for n, cmd in enumerate(commands, 1):
         try:
             argv = shlex.split(cmd)
-        except ValueError as exc:
-            raise Refused(f"check {cmd!r}: {exc}")
+        except ValueError:  # never echo the text or the parser's message: it can hold a secret
+            raise Refused(f"check {n} cannot be parsed (an unmatched quote?); text not shown")
         if not argv:
-            raise Refused("an empty --check")
+            raise Refused(f"check {n} is empty")
         try:
             r = subprocess.run(argv, cwd=str(top), env=env, capture_output=True, text=True,
                                timeout=CHECK_TIMEOUT_SECONDS)
@@ -6574,14 +6767,26 @@ def _review_state(args, home: Path, env: dict, top: Path):
                           "run `git fetch` first)")
         scope = args.scope if args.scope is not None else (existing.scope if existing else "")
         cfg = {"overrides": {}, "stagnation": None, "sources": []}
-        if not existing:  # a stored review keeps the limits it started with
+        advisor = bool(getattr(args, "advisor", False))
+        if not existing and not advisor:  # a stored review keeps the limits it started with
             cfg = wfreview.load_config(review_config_paths(top, home, env))
 
         def new():
+            if advisor:  # fixed policy: no review.json, no --complexity
+                return wfreview.Review(ADVISOR_COMPLEXITY, stagnation=ADVISOR_STAGNATION)
             kw = {} if cfg["stagnation"] is None else {"stagnation": cfg["stagnation"]}
             return wfreview.Review(args.complexity, cfg["overrides"], **kw)
 
         state, notes = store.load(new, sha, scope)
+        if advisor:  # the limits are code, not data: a stored state cannot raise them
+            fixed = wfreview.Review(ADVISOR_COMPLEXITY, stagnation=ADVISOR_STAGNATION)
+            r = state.review
+            if (r.complexity, r.policy, r.stagnation) != (
+                    fixed.complexity, fixed.policy, fixed.stagnation):
+                raise Refused(f"the advisor state {store.path} has limits other than the fixed "
+                              f"ones (complexity {ADVISOR_COMPLEXITY}, {fixed.policy['max_rounds']} "
+                              f"rounds, stagnation {ADVISOR_STAGNATION}); it was edited or damaged: "
+                              "fix or move it aside")
         if cfg["sources"]:
             notes.append("review limits from " + ", ".join(cfg["sources"]))
     except wfreview.ReviewError as exc:
@@ -6673,6 +6878,39 @@ def _pairs(items: list[str], what: str) -> list[tuple]:
     return out
 
 
+def _screen_advisor(args, home: Path, env: dict, top: Path, state, findings: list,
+                    other_answers: bool) -> list:
+    """Run the advisor finding screen; print what it rejected or dropped. Refuses when every
+    finding was rejected and nothing else is being recorded (a round must not be spent on it)."""
+    try:
+        run, _ = _watch_git(top)
+        mb = run("merge-base", "HEAD", state.base).decode("utf-8", "replace").strip()
+        names = run("diff", "--name-status", "-z", "--no-renames", "--no-ext-diff",
+                    "--no-textconv", mb, "--", ".")
+        untracked = run("ls-files", "--others", "--exclude-standard", "-z")
+        tracked = run("ls-tree", "-r", "-z", "--name-only", "HEAD", cap=wfdiscover.LISTING_BYTES)
+        if getattr(tracked, "truncated", False):
+            raise Refused("the tracked-file listing passed "
+                          f"{wfdiscover.LISTING_BYTES >> 20} MiB; the findings could not be "
+                          "checked, so nothing was recorded")
+        known = {p.decode("utf-8", "replace") for p in wfwatch.split_z(bytes(tracked))} | set(
+            wfwatch.changed(bytes(names), bytes(untracked)))
+        theirs = _review_store(args, home, env, advisor=False).peek()
+        other = [f["fingerprint"] for f in theirs.review.findings] if theirs else []
+        accepted, rejected, dropped = wfwatch.screen(findings, known, other)
+    except wfwatch.WatchError as exc:
+        raise Refused(str(exc)) from None
+    except wfreview.ReviewError as exc:
+        raise Refused(str(exc))
+    for label, items in (("rejected", rejected), ("dropped", dropped)):
+        for raw, why in items:
+            desc = raw.get("description") if isinstance(raw, dict) else raw
+            print(f"advisor finding {label} ({why}): {_visible(str(desc))[:120]}")
+    if rejected and not accepted and not other_answers:
+        raise Refused("every advisor finding was rejected; nothing recorded and no round spent")
+    return accepted
+
+
 def cmd_review_record(args, env: dict, home: Path) -> int:
     """Record a reviewer round and the implementer's answers. Dry run unless --apply."""
     top = Path(git_toplevel(Path.cwd()) or "")
@@ -6698,6 +6936,13 @@ def cmd_review_record(args, env: dict, home: Path) -> int:
             if state.lookup(wfreview.request_key(state, sha)):
                 raise Refused(f"a round for commit {sha[:9]} is already recorded; "
                               "recording it again would spend another round")
+            if getattr(args, "advisor", False):
+                if rev.round >= rev.policy["max_rounds"]:  # the fixed limit holds for recording too
+                    raise Refused(f"the advisor has used its {rev.policy['max_rounds']} rounds; "
+                                  "nothing recorded: human decision")
+                data = dict(data, findings=_screen_advisor(
+                    args, home, env, top, state, data.get("findings", []),
+                    bool(resolves or rejects or settles)))
             out = rev.report(data.get("findings", []), sha=sha, verdicts=data.get("verdicts"))
             print(f"Round {rev.round}: " + ", ".join(f"{len(v)} {k}" for k, v in out.items() if v)
                   if any(out.values()) else f"Round {rev.round}: no findings")
@@ -6814,6 +7059,206 @@ def _cmd_review(args, env: dict, gate_note: str, gate_head: str | None, home: Pa
             "confirm `git rev-parse HEAD` equals it before reading the diff." + gate_note)
     return _relaunch(args, env, "reviewer", note, home, ctx=args.budget_ctx,
                      role_line=args.role_line)
+
+
+# --------------------------------------------------------------------------- watchdog and advisor
+# Deterministic risk detectors (wfwatch). `watchdog` makes no AI call and writes only the failure
+# history, and only with --apply.
+
+def _watch_git(top):
+    """(run, env): a local-only git runner on this checkout. A repo-local filter and a populated
+    submodule are refused first, the same as `discover`."""
+    env = _own_git_env(top)
+
+    def index_listing(t):
+        raw = _discover_git(t, "ls-files", "--stage", "-z", env=env, cap=wfdiscover.LISTING_BYTES)
+        if raw.truncated:
+            raise Refused("the index listing passed "
+                          f"{wfdiscover.LISTING_BYTES >> 20} MiB; the submodules could not be "
+                          "checked, so nothing was verified")
+        return raw
+    _refuse_populated_submodules(top, env, index_listing)
+
+    def run(*argv, **kw):
+        return _discover_git(top, *argv, env=env, **kw)
+    return run, env
+
+
+def _watch_base(args, home: Path, env: dict, top: Path) -> str:
+    """The base commit: --base, else the base stored in the advisor state, else the one stored
+    in the task's review state."""
+    base = args.base
+    if not base:
+        try:
+            for advisor in (True, False):
+                existing = _review_store(args, home, env, advisor=advisor).peek()
+                base = existing.base if existing else None
+                if base:
+                    break
+        except wfreview.ReviewError as exc:
+            raise Refused(str(exc))
+    if not base:
+        raise Refused("give --base REF, the commit the task started from")
+    if base.startswith("-") or any(c.isspace() or not c.isprintable() for c in base):
+        raise Refused("--base must be a ref name")
+    sha = git(top, "rev-parse", "--verify", f"{base}^{{commit}}")
+    if not sha:
+        raise Refused(f"cannot resolve {_visible(base)!r} in {_visible(str(top))} (aw never "
+                      "fetches a missing commit: run `git fetch` first)")
+    return sha
+
+
+def _watchdog(args, home: Path, env: dict, record: bool) -> dict:
+    """Run the detectors; the report dict. Writes the failure history when `record`."""
+    try:
+        return _watchdog_run(args, home, env, record)
+    except wfwatch.WatchError as exc:
+        raise Refused(str(exc)) from None
+
+
+def _watchdog_run(args, home: Path, env: dict, record: bool) -> dict:
+    for flag in ("owns", "sensitive"):
+        for v in getattr(args, flag):
+            if not v or not v.isprintable():
+                raise Refused(f"--{flag} must be non-empty text on one line")
+    top = Path(git_toplevel(Path.cwd()) or "")
+    if not top.is_dir():
+        raise Refused("not inside a git repository")
+    try:
+        key = wfreview.task_key(args.task_id)
+    except wfreview.ReviewError as exc:
+        raise Refused(str(exc))
+    run, _ = _watch_git(top)
+    base = _watch_base(args, home, env, top)
+    head = git(top, "rev-parse", "HEAD")
+    if not head:
+        raise Refused("cannot resolve HEAD")
+    mb = run("merge-base", "HEAD", base).decode("utf-8", "replace").strip()
+    names = run("diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+                mb, "--", ".")
+    untracked = run("ls-files", "--others", "--exclude-standard", "-z")
+    files = wfwatch.changed(bytes(names), bytes(untracked))
+    # explicit prefixes and no color: diff.noprefix, diff.srcPrefix and color.diff must not
+    # change the header the scanner reads
+    diff = run("diff", "--unified=0", "--no-renames", "--no-ext-diff", "--no-textconv",
+               "--src-prefix=a/", "--dst-prefix=b/", "--no-color", mb, "--", ".",
+               cap=wfwatch.DIFF_CAP)
+    hpath = state_dir(home, env) / "watchdog" / f"{key}.json"
+    history = wfwatch.load_history(hpath, key)
+    results = _run_checks(args.check, top, env, head) if args.check else []
+    _head_unchanged(top, head)
+    triggers, skipped = wfwatch.check_triggers(results, history), []
+    if args.owns:
+        t = wfwatch.out_of_scope(files, args.owns)
+        triggers += [t] if t else []
+    else:
+        skipped.append("out-of-scope: no --owns given")
+    for t in (wfwatch.sensitive(files, args.sensitive),
+              wfwatch.interface(diff.decode("utf-8", "replace"),
+                                bool(getattr(diff, "truncated", False)), files)):
+        if t:
+            triggers.append(t)
+    rep = wfwatch.report(key, head, base, args.boundary, triggers, skipped, results)
+    if record and results:
+        now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        wfwatch.save_history(hpath, wfwatch.append_run(
+            history, wfwatch.make_run(results, head, args.boundary, now)))
+    return rep
+
+
+def cmd_watchdog(args, env: dict, home: Path) -> int:
+    rep = _watchdog(args, home, env, record=args.apply)
+    if args.json:
+        print(json.dumps(rep, separators=(",", ":")))
+    else:
+        sys.stdout.write(wfwatch.render(rep))
+        if args.check and not args.apply:
+            print("dry run: this run's check outcomes were not recorded (pass --apply)")
+    return CHANGES if rep["triggers"] else OK
+
+
+ADVISOR_PROMPT = (
+    "Advise on task {id}. Read the task record ({task}) and the diff named below, and apply "
+    "docs/agent/REVIEW_CHECKLIST.md. You are an advisor, not the implementer: edit nothing, run "
+    "only read-only commands, and post nothing anywhere (no issue comment, no pull request "
+    "comment, no push). Your answer is the only output.")
+ADVISOR_NOTE = (
+    "\nReport only real problems you can show. End your answer with one JSON object "
+    '{"findings": [...]}. Each finding needs `file`, `line` (an integer >= 1), `severity` '
+    "(P0, P1 or P2 for a problem, P3 for a note), `description`, `evidence` and "
+    "`failure_scenario` (concrete input or state, then the wrong result). A finding without "
+    "them is rejected. Prefer no finding to a vague one.")
+
+
+def _advisor_stop(msg: str) -> int:
+    print("escalate to a human: " + msg)
+    return CHANGES
+
+
+def cmd_advisor(args, env: dict, home: Path) -> int:
+    args.advisor, args.scope, args.worktree = True, None, None
+    rep = _watchdog(args, home, env, record=not args.dry_run)
+    sys.stdout.write(wfwatch.render(rep))
+    triggers = rep["triggers"]
+    if not triggers and not args.opt_in:
+        if args.boundary == "pre-merge":  # read-only: open advisor blockers stop a merge
+            try:
+                existing = _review_store(args, home, env, advisor=True).peek()
+            except wfreview.ReviewError as exc:
+                raise Refused(str(exc))
+            if existing:  # open blockers and rejected-but-unsettled (disputed) ones both stop
+                rev = existing.review
+                ids = sorted({f["id"] for f in rev.blockers() + rev.disputed()})
+                if ids:
+                    return _advisor_stop(f"open or disputed advisor findings {', '.join(ids)}: "
+                                         "resolve them or settle the dispute first")
+        print("no risk signals; no advisor launched")
+        return OK
+    top = Path(git_toplevel(Path.cwd()) or "")
+    try:
+        if _review_store(args, home, env, advisor=True).peek() is None:
+            args.base = rep["base"]  # a new advisor state starts from the watchdog's base
+    except wfreview.ReviewError as exc:
+        raise Refused(str(exc))
+    _, state, notes, head = _review_state(args, home, env, top)
+    for n in notes:
+        print(f"Note: {n}")
+    d = _decide(state.review, head, gates_passed=True)  # a failing check is why we are here
+    if d.action == "blocked":
+        return _advisor_stop(d.reason)
+    if d.action == "fix":
+        ids = ", ".join(f["id"] for f in state.review.blockers())
+        return _advisor_stop(f"resolve or reject {ids} first")
+    if d.action == "approved" or state.lookup(wfreview.request_key(state, head)):
+        return _advisor_stop(f"an advisor already ran on commit {head[:9]}")
+    sensitive = any(t["kind"] == "sensitive-path" for t in triggers)
+    ctx = _budget_ctx(args, env, home, None)  # this checkout, like a gated review
+    args.role_line = _role_defaults(args, "reviewer", top, home, env)
+    _need_agent(args, "review")
+    _budget_header(ctx, [args.agent])
+    args.budget_ctx = ctx
+    args.worktree = f"path:{top}"
+    ctx["target"] = str(top)
+    ev = [f"Boundary: {args.boundary}."]
+    for t in triggers:
+        ev.append(f"Risk signal {t['kind']}:")
+        ev += [f"  {e}" for e in t["evidence"]]
+    if not triggers:
+        ev.append("Opted in: no risk signal fired.")
+    tid, n = shlex.quote(args.task_id), issue_number(args.task_id)
+    record = (f"aw review-record {tid} --advisor --base {state.base} --sha {head} "
+              "--findings FILE --apply")
+    note = (ADVISOR_NOTE + "\n" + "\n".join(ev) + "\n"
+            + wfreview.launch_note(state, head, [c["command"] for c in rep["checks"] if c["ok"]])
+            + f"\nThe caller saves your JSON to FILE and records it with: {record}")
+    base_prompt = ADVISOR_PROMPT.format(
+        id=f"#{n}" if n else args.task_id,
+        task=f"GitHub issue #{n}, read with `gh issue view {n} --comments`" if n
+        else f"docs/agent/tasks/{args.task_id}/TASK.md")
+    _head_unchanged(top, head)
+    return _relaunch(args, env, "reviewer", note, home, ctx=ctx, role_line=args.role_line,
+                     spec_role="security-reviewer" if sensitive else None,
+                     base_prompt=base_prompt)
 
 
 # --------------------------------------------------------------------------- extra skills
@@ -7326,7 +7771,7 @@ def _host_state(env: dict) -> dict:
     return {"cli": found, "orca": shutil.which("orca", path=path)}
 
 
-def _doctor_report(env: dict) -> dict:
+def _doctor_report(env: dict, home: Path) -> dict:
     """What `doctor` prints, as the versioned document `--json` writes. Reads PATH and
     `orca agent installed` only; a missing CLI or Orca is part of the report, never an error."""
     P = wfgraph.providers
@@ -7340,17 +7785,32 @@ def _doctor_report(env: dict) -> dict:
         providers[prov] = {"installed": bool(path), "orca_listed": in_orca, "executable": exe,
                            "path": path, "orca_agent": orca_id,
                            "capabilities": P.describe(prov, bool(path), in_orca)}
+    top = _cwd_top()
+    custom, errors = _custom_adapters(top, home, env)
+    cfg_paths = dict(zip(("global", "project"),
+                         routing_config_paths(top, home, env, name="adapters.json")))
+    custom_providers = {}
+    for name, ad in custom.items():
+        path = shutil.which(ad.executable, path=env.get("PATH", ""))
+        in_orca = ad.orca_id in listed if usable else None
+        custom_providers[name] = {"installed": bool(path), "orca_listed": in_orca,
+                                  "executable": ad.executable, "path": path,
+                                  "orca_agent": ad.orca_id, "source": ad.source,
+                                  "config": _visible(str(cfg_paths[ad.source] or "")),
+                                  "capabilities": P.describe(ad, bool(path), in_orca)}
     return {"schema": "agent-workflow/doctor", "version": DOCTOR_SCHEMA_VERSION,
             "orca": {"path": host["orca"], "agent_list_readable": listed is not None,
                      "capabilities": P.describe_orca(bool(host["orca"]), usable)},
-            "providers": providers}
+            "providers": providers, "custom_providers": custom_providers,
+            "adapter_errors": errors}
 
 
 def cmd_doctor(args, env: dict, home: Path) -> int:
-    report = _doctor_report(env)
+    report = _doctor_report(env, home)
+    code = REFUSED if report["adapter_errors"] else OK
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
-        return OK
+        return code
 
     def table(caps: dict) -> None:
         for c in wfgraph.providers.CAPABILITIES:
@@ -7367,7 +7827,20 @@ def cmd_doctor(args, env: dict, home: Path) -> int:
                   None: "no orca agent list"}[info["orca_listed"]]
         print(_visible(f"{prov}: {local}; {listed}"))
         table(info["capabilities"])
-    return OK  # a missing CLI is a report, not a failure
+    for prov, info in report["custom_providers"].items():
+        local = info["path"] or f"{info['executable']} not on PATH"
+        listed = {True: "orca lists it", False: "orca does not list it",
+                  None: "no orca agent list"}[info["orca_listed"]]
+        print(_visible(f"{prov} (custom, {info['source']}): {local}; {listed}"))
+        table(info["capabilities"])
+    for err in report["adapter_errors"]:
+        print(_visible(f"adapters: {err}"), file=sys.stderr)
+    top = _cwd_top()
+    if top:  # hooks are global-only: a repository's own file is never run, only noticed
+        proj = routing_config_paths(top, home, env, name="hooks.json")[1]
+        if os.path.lexists(proj):
+            print(_visible(f"project hooks.json found at {proj}: not run (hooks are global-only)"))
+    return code  # a missing CLI is a report, not a failure; an invalid adapters.json is
 
 
 def _host_key(env: dict) -> str:
@@ -7980,6 +8453,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 t["status"] = "pending"
         print("re-running dependents of " + ", ".join(sorted(args.changed)) + ": "
               + (", ".join(sorted(reset)) or "none"))
+    policy_hooks = _policy_hooks(home, env)  # an invalid hooks.json refuses before any launch
     target = _workflow_target(data, args, env)  # a workflow aimed at another repo uses its budget
     ctx = _budget_ctx(args, env, home, target)
     ctx["scope"] = scope  # a workflow's measurements are kept under its own scope
@@ -8469,6 +8943,21 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 _metered_check(ctx, ln["agent"], warned)
             except wfbudget.BudgetError as exc:  # nothing of this task started: it stays pending
                 unlaunched(tid, exc)
+            try:  # before the slot is reserved; no lock is held
+                _pin = pinned.get(tid)
+                _on_budget(ctx, home, env, not args.apply,
+                           {"task": tid, "agent": ln["agent"],
+                            "model": _cmd_opt(ln["cmd"], "--model"),
+                            "effort": _cmd_opt(ln["cmd"], "--effort"), "role": ln["role"],
+                            "worktree": f"path:{_pin.top}" if _pin else None,
+                            "repo": _pin.top if _pin else str(base)},
+                           _pin.top if _pin else str(base), policy_hooks)
+            except Refused as exc:  # the task stays pending, as for a metered gate
+                unlaunched(tid, exc)
+            except BaseException:  # Ctrl-C in a hook: nothing launched, so pending, not running
+                sched.defer(tid)
+                persist()
+                raise
             try:  # a retry (second attempt on) counts against the retry limit, keeps its role
                 ledger = _budget_check(ctx, scope, ln["role"], ln["agent"], tid,
                                        record=args.apply, ledger=ledger,
@@ -8505,6 +8994,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 line = wfgraph.conditions.pending_findings(tasks[tid], tasks)
                 if line:
                     print(f"{tid}: {line}")
+                _run_policy("pre-launch", {}, home, env, True, None, hooks=policy_hooks)
                 dry.append(tid)  # a dry run assumes success, after the whole batch has started
                 continue
             # this attempt's checkout: the one the preflight pinned, launched into by path (the
@@ -8530,6 +9020,23 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 why[tid] = changed_since
                 print(f"{tid}: {finish_task(tid, False, retry=False)}")
                 continue
+            try:  # before the journal entry and the launch; no lock is held here
+                _run_policy("pre-launch",
+                            {"task": tid, "agent": ln["agent"], "model": _cmd_opt(ln["cmd"], "--model"),
+                             "effort": _cmd_opt(ln["cmd"], "--effort"), "role": ln["role"],
+                             "worktree": f"path:{pin.top}", "repo": pin.top},
+                            home, env, False, pin.top, hooks=policy_hooks)
+            except Refused as exc:
+                print(f"{tid}: {exc}")
+                ledger = _release_slot(ctx, scope, ledger)  # the slot was reserved above
+                why[tid] = str(exc)
+                print(f"{tid}: {finish_task(tid, False, retry=False)}")
+                continue
+            except BaseException:  # Ctrl-C: the hook's group is killed; give the slot back, and
+                ledger = _release_slot(ctx, scope, ledger)  # take the start back: nothing launched
+                sched.defer(tid)
+                persist()
+                raise
             i = ln["cmd"].index("--worktree") + 1
             ln = launches[tid] = dict(ln, cmd=[*ln["cmd"][:i], f"path:{pin.top}",
                                                *ln["cmd"][i + 1:]])
@@ -9350,7 +9857,39 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--resolve", action="append", default=[], metavar="ID=COMMIT")
     p.add_argument("--reject", action="append", default=[], metavar="ID=WHY")
     p.add_argument("--settle", action="append", default=[], metavar="ID=accept|reopen")
+    p.add_argument("--advisor", action="store_true", help="record into the advisor's own state "
+                   "(fixed 3-round policy), after screening the findings for evidence")
     p.add_argument("--apply", action="store_true", help="write the state (default: dry run)")
+    p = sub.add_parser("watchdog", help="run the deterministic risk detectors; no AI call "
+                       "(writes the failure history only with --apply)")
+    p.add_argument("task_id")
+    p.add_argument("--home", help=argparse.SUPPRESS)
+    p.add_argument("--base", metavar="REF", help="the commit the task started from (default: "
+                   "the stored review base)")
+    p.add_argument("--owns", action="append", default=[], metavar="PATH",
+                   help="a file, directory/ or glob the task owns (repeatable)")
+    p.add_argument("--sensitive", action="append", default=[], metavar="GLOB",
+                   help="an extra sensitive path pattern (repeatable; adds to the built-ins)")
+    p.add_argument("--check", action="append", default=[], metavar="CMD",
+                   help="a deterministic check to run (repeatable)")
+    p.add_argument("--boundary", default="manual",
+                   choices=("post-check", "pre-handoff", "pre-merge", "manual"))
+    p.add_argument("--json", action="store_true", help="print the versioned JSON report")
+    p.add_argument("--apply", action="store_true", help="record this run's check outcomes")
+    p = launch_args(sub.add_parser("advisor", help="run the watchdog; launch a read-only advisor "
+                                   "only when a risk fired (or --opt-in), at most 3 rounds a task"))
+    p.add_argument("--base", metavar="REF", help="the commit the task started from (default: "
+                   "the stored one)")
+    p.add_argument("--owns", action="append", default=[], metavar="PATH",
+                   help="a file, directory/ or glob the task owns (repeatable)")
+    p.add_argument("--sensitive", action="append", default=[], metavar="GLOB",
+                   help="an extra sensitive path pattern (repeatable)")
+    p.add_argument("--check", action="append", default=[], metavar="CMD",
+                   help="a deterministic check to run (repeatable); a failure is a trigger")
+    p.add_argument("--boundary", required=True,
+                   choices=("post-check", "pre-handoff", "pre-merge", "manual"))
+    p.add_argument("--opt-in", action="store_true", help="launch the advisor even with no risk "
+                   "signal (still bounded by the round limit and the budget)")
     wf = sub.add_parser("workflow", help="validate and run workflow task graphs (JSON)")
     wfsub = wf.add_subparsers(dest="wf_cmd", required=True)
     p = common(wfsub.add_parser("validate", help="check a workflow file; never runs anything"),
@@ -9466,6 +10005,8 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
                    "discover": cmd_discover,
                    "new-task": cmd_new_task, "check-project": cmd_check_project,
                    "prompt": cmd_prompt, "roles": cmd_roles, "route": cmd_route, "profiles": cmd_profiles, "context": cmd_context, "usage": cmd_usage, "report": cmd_report, "metrics": cmd_metrics, "exec": cmd_exec, "inspect": cmd_inspect, "prune-artifacts": cmd_prune_artifacts, "doctor": cmd_doctor, "start": cmd_start, "switch": cmd_switch, "release": cmd_release, "sessions": cmd_sessions, "status": cmd_task_status,
+                   "watchdog": cmd_watchdog,
+                   "advisor": cmd_advisor,
                    "review": cmd_review, "review-gate": cmd_review_gate,
                    "review-record": cmd_review_record, "install-extras": cmd_install_extras,
                    "prompt-cache": cmd_prompt_cache,

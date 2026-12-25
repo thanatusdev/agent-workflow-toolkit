@@ -82,13 +82,15 @@ class ReviewState:
 
 
 class Store:
-    """`<root>/reviews/<task key>.json`. Writes are atomic; symlinks and damaged or
+    """`<root>/reviews/<task key>.json` (or `advisor/`). Writes are atomic; symlinks and damaged or
     newer-version files are refused, never replaced or reset. No lock: two writers at once
     can race between the check and the replace, and the last one wins."""
 
-    def __init__(self, root: Path, task_id: str):
+    def __init__(self, root: Path, task_id: str, dirname: str = "reviews"):
+        if dirname not in ("reviews", "advisor"):
+            raise ReviewError(f"unknown state directory {dirname!r}")
         self.key = task_key(task_id)
-        self.dir = Path(root) / "reviews"
+        self.dir = Path(root) / dirname
         self.path = self.dir / f"{self.key}.json"
 
     def load(self, new: Callable[[], Review], base: str, scope: str,
