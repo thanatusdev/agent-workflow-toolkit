@@ -49,7 +49,7 @@ RUBRIC = {
     "peak_context": ("consumption", "lower", "aw metrics --transcript"),
     "raw_tokens": ("consumption", "lower", "aw metrics --transcript"),
     "cache_hit_rate": ("consumption", "higher", "aw metrics --transcript (claude only)"),
-    "duration_s": ("consumption", "lower", "entered by a person"),
+    "duration_s": ("consumption", "lower", "workflow run events"),
 }
 METRICS = ("rework", "defect_escape", "launches", "requests", "peak_context", "raw_tokens",
            "input_tokens", "cached_input_tokens", "cache_creation_tokens", "output_tokens",
@@ -609,6 +609,7 @@ def gate_text(suite: dict, arm: str) -> str:
         "for a task run by claude, aw metrics --task <task id> --transcript <path> --apply; for a "
         "task run by another provider no transcript is read, so type in what its own report "
         "shows: aw metrics --task <task id> --provider <provider> --requests N --raw-tokens N "
-        "--duration-min X --apply, and what you do not enter stays not measured. Finally: aw bench "
+        "--apply (do not enter a duration: workflow run already records each task's time), and what "
+        "you do not enter stays not measured. Finally: aw bench "
         f"SUITE --arm {arm} --collect > {arm}.json.\n"
         "See docs/benchmark.md.")

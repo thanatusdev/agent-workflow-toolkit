@@ -519,6 +519,7 @@ class SecondReviewTests(Base):
             self.assertIn("run by claude", t)
             self.assertIn("--provider", t)
             self.assertIn("--raw-tokens", t)
+            self.assertNotIn("--duration-min", t)
             self.assertIn("fresh, empty state dir", t)
             self.assertNotIn("Then for each task: aw metrics --task <task id> --transcript", t)
         self.assertEqual({t["provider"] for t in wfbench.arm_graph(SUITE, "small", "single")["tasks"]},
@@ -533,3 +534,16 @@ class SecondReviewTests(Base):
         g = write(self.tmp / "g.json", wfbench.arm_graph(SUITE, "small", "single"))
         self.assertEqual(self.cli("bench", str(SUITE_PATH), "--arm", "single", "--graph", "small")[0], OK)
         self.assertIn(self.cli("workflow", "plan", g)[0], (OK, wf.CHANGES))
+
+    def test_documented_codex_commands_collect_the_workflow_duration_once(self):
+        tid = wfbench.arm_graph(SUITE, "small", "single")["tasks"][0]["id"]
+        # what `workflow run` records, then what the documented `aw metrics` line adds (no duration)
+        run = {"v": 1, "at": 1.8e9, "task": tid, "provider": "codex", "duration_s": 120, "validation": "pass"}
+        manual = {"v": 1, "at": 1.8e9 + 1, "task": tid, "provider": "codex", "requests": 3, "raw_tokens": 100}
+        e = wfbench.recorded_artifact(SUITE, "single", [run, manual], [])["scenarios"]["small"]["providers"]["codex"]
+        self.assertEqual(e["duration_s"]["value"], 120)
+        self.assertEqual(e["raw_tokens"]["value"], 100)
+        # and the dry run of that exact line is accepted by the parser without a duration
+        code, out = self.cli("metrics", "--task", tid, "--provider", "codex", "--requests", "3", "--raw-tokens", "100")
+        self.assertEqual(code, wf.CHANGES, out)
+        self.assertNotIn("duration_s", out)
