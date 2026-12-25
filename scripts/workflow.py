@@ -7680,7 +7680,7 @@ def _load_workflow(args) -> dict:
         errors = exc.errors
     if errors:
         raise Refused(f"{_plain(path)} is not a valid workflow:\n" + "\n".join(f"  - {e}" for e in errors))
-    return data
+    return wfgraph.expand.expand(data)  # version 2 becomes plain tasks; version 1 is unchanged
 
 
 def cmd_validate(args, env: dict, home: Path) -> int:
@@ -8151,6 +8151,17 @@ def _log_evidence(path: Path, tid: str, entry: dict) -> None:
     _write_budget_json(path, log)
 
 
+def _findings_count(task: dict, cwd: Path) -> int | None:
+    """The number of findings in an auditor's first output ({"findings": [...]}); None when the
+    file is missing, unreadable or lacks the list (_audit_problems' rules)."""
+    try:
+        doc = json.loads((cwd / task["outputs"][0]).read_text(encoding="utf-8"))
+    except (OSError, ValueError, IndexError, KeyError):
+        return None
+    found = doc.get("findings") if isinstance(doc, dict) else None
+    return len(found) if isinstance(found, list) else None
+
+
 def _audit_problems(task: dict, cwd: Path, peers: dict | None = None) -> list[str]:
     """An auditor's first output is its findings file ({"findings": [...]}), its optional second a
     verifier's verdicts ({finding id: {verifier: confirmed|refuted}}). Equivalent findings are
@@ -8283,12 +8294,65 @@ def _release_slot(ctx: dict, scope: str, ledger: dict) -> dict:
     return ledger
 
 
-def _launch_order(data: dict, concurrency: int, launches: dict) -> list[str]:
+def _priority(data: dict, mode: str) -> dict | None:
+    """Start order inside a batch under the budget modes that ration launches: checkers (0)
+    before everything else (1). None in other modes, which keeps plain ID order."""
+    if mode not in ("reserve", "protective"):
+        return None
+    return {t["id"]: 0 if TASK_BUDGET_ROLES.get(t.get("role"), "implementer") in wfbudget.CHECKERS
+            else 1 for t in data["tasks"]}
+
+
+def _reuse_route(t: dict, agent: str | None = None) -> tuple:
+    """(agent, model, effort) a task would run with: what must match for a prompt cache to carry."""
+    r = resolve_route(ROLE_KINDS.get(t.get("role"), "feature"), t.get("provider"), t.get("model"),
+                      t.get("effort"))
+    return (agent or r["agent"], r["model"], r["effort"])
+
+
+def _reuse_facts(task: dict, prior: dict | None, info: dict) -> dict:
+    """The facts `wfgraph.pool.decide` needs, from what the run knows. `info`: launched (ids),
+    status, sessions, skipped, held, timedout, unsure (ids), agent and spot ({id: agent or checkout
+    key}) and log ([(id, checkout key)] in launch order). Context size is never known (Orca has no
+    context inspection), and nothing here can resume a session: both come from the tables."""
+    P = wfgraph.providers
+    tid, pid = task["id"], prior["id"] if prior else None
+    agent = info["agent"].get(tid)
+    resume = (P.TABLE.get(info["agent"].get(pid) or "", {}).get("resume") or (None,))[0]
+    key, pkey = info["spot"].get(tid), info["spot"].get(pid)
+    between: list[str] = []
+    if key and key == pkey and pid in info["launched"]:
+        at = max(n for n, (i, _) in enumerate(info["log"]) if i == pid) if any(
+            i == pid for i, _ in info["log"]) else -1
+        between = [i for i, k in info["log"][at + 1:] if k == key and i not in (tid, pid)]
+        between += [i for i in sorted(info["held"]) if info["spot"].get(i) == key
+                    and i not in (tid, pid) and i not in between]
+    return {"launched": pid in info["launched"], "status": info["status"].get(pid),
+            "session": info["sessions"].get(pid), "skipped": pid in info["skipped"],
+            "held": pid in info["held"], "timed_out": pid in info["timedout"],
+            "unknown": pid in info["unsure"], "cli": info["agent"].get(pid),
+            "resume_cli": resume, "resume_orca": P.ORCA_TABLE["resume"][0],
+            "context_tokens": None,
+            "route": {"prior": _reuse_route(prior, info["agent"].get(pid)) if prior else None,
+                      "task": _reuse_route(task, agent)},
+            "checkout": {"prior": pkey, "task": key, "between": between}}
+
+
+def _reuse_line(tid: str, prior: str, decision: str, reasons: list[str]) -> str:
+    if decision == "reuse":
+        return f"{tid}: could reuse {prior}'s worker (decided only; a fresh worker is launched)"
+    return f"{tid}: fresh worker: " + "; ".join(reasons)
+
+
+def _launch_order(data: dict, concurrency: int, launches: dict,
+                  priority: dict | None = None) -> list[str]:
     """The tasks in the order the scheduler starts them when every launch succeeds (the order a
-    dry run prints), so the budget preflight spends slots exactly as the run will."""
-    sched, order = wfgraph.Scheduler(data, concurrency), []
+    dry run prints), so the budget preflight spends slots exactly as the run will. `priority` is
+    the run's (`_priority`)."""
+    sched, order = wfgraph.Scheduler(data, concurrency, priority), []
     sched.propagate_blocked()
     while True:
+        sched.bypass_false()  # a task whose static `when` is false never launches: no slot
         batch = sched.ready(set())
         if not batch:
             return order
@@ -8299,6 +8363,12 @@ def _launch_order(data: dict, concurrency: int, launches: dict) -> list[str]:
             sched.finish(tid, True)
 
 
+def _static_skips(data: dict) -> set:
+    """Ids of tasks whose `when` is statically false: they are skipped, never launched."""
+    by_id = {t["id"]: t for t in data["tasks"]}
+    return {i for i, t in by_id.items() if t.get("when") and wfgraph.conditions.static(t, by_id) is False}
+
+
 def _workflow_target(data: dict, args, env: dict) -> Path | None:
     """The repository whose budget a workflow uses: the one --worktree points into, else the one
     its tasks' own worktrees (name:<task>) resolve to. Tasks in two repositories are refused."""
@@ -8307,8 +8377,9 @@ def _workflow_target(data: dict, args, env: dict) -> Path | None:
     probe = wfgraph.Scheduler(data, 1)
     probe.propagate_blocked()
     roots, cache = {}, {}
+    never = _static_skips(data)  # a task that never launches names no checkout
     for t in data["tasks"]:
-        if probe.status[t["id"]] == "pending":
+        if probe.status[t["id"]] == "pending" and t["id"] not in never:
             found = _selector_repo(f"name:{worktree_name(t['id'])}", env, strict=args.apply,
                                    roots=cache)
             if found:
@@ -8394,9 +8465,10 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                       f"limit; --concurrency {args.concurrency} needs a higher --profile")
     probe = wfgraph.Scheduler(data, args.concurrency)
     probe.propagate_blocked()  # tasks behind an already-failed dependency never launch
-    launchable = {i for i, st in probe.status.items() if st == "pending"}
-    # only tasks that will launch are routed: a finished task's fields are never used
     by_id = {t["id"]: t for t in data["tasks"]}
+    never = _static_skips(data)  # a static `when` that is false: never launched, no route or budget
+    launchable = {i for i, st in probe.status.items() if st == "pending"} - never
+    # only tasks that will launch are routed: a finished task's fields are never used
     # a resumed run's producers stay where they ran, whatever --worktree says now
     producers = {i: (e.get("launch") or {}).get("selector")
              for i, e in ((resumed or {}).get("tasks") or {}).items()}
@@ -8472,7 +8544,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             _metered_check(ctx, a, warned)  # a gate refusal comes before anything launches
         resolved = dict(data, tasks=[dict(t, status="done") if t.get("status") == "running" else t
                                      for t in data["tasks"]])  # recovered before new launches
-        for tid in _launch_order(resolved, args.concurrency, launches):
+        for tid in _launch_order(resolved, args.concurrency, launches,
+                                 _priority(resolved, ctx["mode"])):
             sim = _budget_check(ctx, scope, launches[tid]["role"], launches[tid]["agent"], tid,
                                 record=False, ledger=sim)
     except wfbudget.BudgetError as exc:
@@ -8516,11 +8589,14 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         """The task whose unknown launch holds the checkout `sel` names. A hold whose checkout
         could not be identified may be any checkout, so it holds them all."""
         return held.get(spot(sel)) or held.get(UNIDENTIFIED)
-    sched = wfgraph.Scheduler(data, args.concurrency)
+    sched = wfgraph.Scheduler(data, args.concurrency, _priority(data, ctx["mode"]))
     tasks = {t["id"]: t for t in data["tasks"]}
     stopped = False
     timedout: set = set()  # answered by the clock: never retried
     launched_in: dict = {}  # tid -> the resolved checkout this run launched it in
+    refs: dict = {}  # tid -> the session reference its launch returned
+    launch_log: list = []  # (tid, checkout key) in launch order, for the reuse decision
+    worker_of: dict = {}  # tid -> {"decision", "reasons"} for a task that sets `reuse`
     tainted: list = []  # timed out: input is untagged, so a late reply could settle another task
     _read_budget_json(_verified_file(home, env, scope), "evidence log")  # refuse an unreadable log before launching
     state = (resumed or store.new(data)) if store else None
@@ -8560,6 +8636,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             state["tasks"][tid].update(fp, inputs=inputs or launched or fp["inputs"])
             state["tasks"][tid]["checkpoint"] = {"commit": commits.get(tid)}
             state["tasks"][tid].pop("failure", None)
+            state["tasks"][tid].pop("skipped", None)
         elif store and not ok:
             state["tasks"][tid]["failure"] = why.get(tid) or "the agent reported failed"
         persist()
@@ -8571,6 +8648,27 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 sched.attempts[tid],
                 launched_at.get(tid))
         return res
+
+    def findings_of(dep: str) -> int | None:
+        """How many findings the auditor `dep` reported: 0 if it was skipped, None when unknown
+        (a dry run, or a missing or unreadable file), which counts as holding."""
+        if dep in sched.skipped:
+            return 0
+        if not args.apply or sched.status.get(dep) != "done" or not bases.get(dep):
+            return None  # an unresolved checkout may not hold the report: never read another one
+        return _findings_count(tasks[dep], Path(bases[dep]))
+
+    def skip_task(tid: str, why_not: str) -> None:
+        """Record a bypassed task: completed without an attempt, its inputs fingerprinted. The
+        `skipped` key makes a later resume refuse the run. No launch, slot or metrics."""
+        if store:
+            fp = wfgraph.runstore.fingerprints(data, base, bases)[tid]
+            entry = state["tasks"][tid]
+            entry.pop("launch", None)
+            entry.pop("failure", None)
+            entry.update(fp, skipped=why_not, checkpoint={"commit": None})
+        persist()
+        print(f"{tid}: skipped ({why_not})")
 
     def control() -> str | None:
         """'paused' or 'cancelled' once a pause or cancel was asked for (also by another process,
@@ -8624,7 +8722,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
         persist()
         left = sorted(t for t in sessions if t != tid)
         raise Refused(f"budget: {exc}; {_plain(tid)} was not launched"
-                      + (f" (already launched, settle with `aw workflow resume`: "
+                      + (f" (already launched, settle with {_resume_note(data, resumed)}: "
                          f"{', '.join(map(_plain, left))})" if left else ""))
 
     def journal(tid: str, **fields) -> None:
@@ -8645,7 +8743,8 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             peers = {}
             if tasks[tid].get("role") == "auditor":  # reports of auditors that already passed
                 for pid, pt in tasks.items():
-                    if pid != tid and pt.get("role") == "auditor" and sched.status[pid] == "done":
+                    if pid != tid and pt.get("role") == "auditor" and sched.status[pid] == "done" \
+                            and pid not in sched.skipped:  # a skipped auditor has no report to count
                         pcwd = _selector_repo(args.worktree or f"name:{worktree_name(pid)}", env)
                         if pcwd:
                             peers[pid] = (pt, pcwd)
@@ -8768,7 +8867,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             print(f"{tid}: {finish_task(tid, ok, retry=not unsure_t and tid in launches and tid not in timedout, inputs=j.get('inputs'))}")
             if tainted:
                 print("a task timed out, so a late reply could be taken for another task's: "
-                      "stopping; `aw workflow resume` settles the rest")
+                      f"stopping; {_resume_note(data, resumed)} settles the rest")
                 return True
             if control():
                 print(f"run {control()}: the tasks not yet settled are left running")
@@ -8785,8 +8884,11 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             ctx = _budget_ctx(args, env, home, target)
             ctx["scope"] = scope
             sched.cap = min(args.concurrency, ctx["eff"]["concurrency"])
-        skip = {i for i in launches if held and holder(selector[i])
-                or stale.intersection(tasks[i].get("depends_on", []))}  # never on stale work
+            sched.priority = _priority(data, ctx["mode"])  # the mode may have changed
+        skip = {i for i in launches if held and holder(selector[i])}
+        skip |= {i for i, t in tasks.items() if stale.intersection(t.get("depends_on", []))}  # never on stale work
+        for tid, why_not in sched.bypass_false(findings_of, skip).items():
+            skip_task(tid, why_not)  # a false `when`: settled, never launched
         batch = sched.ready(skip)
         if not batch:
             break
@@ -8832,7 +8934,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
             if store and args.apply and quota and wfbudget.quota_exhausted(quota, time.time()):
                 reason = f"quota exhausted for {ln['agent']} ({quota.get('used')}/{quota.get('limit')} used)"
                 print(f"{tid}: {reason}: pausing the run; raise the quota with `aw usage`, then "
-                      "`aw workflow resume` (or cancel)")
+                      f"{_resume_note(data, state)} (or cancel)")
                 sched.defer(tid)
                 persist()  # the deferred start is saved with the pause: no phantom launch
                 pause_run(reason)
@@ -8868,11 +8970,30 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 print(f"{tid}: {finish_task(tid, False, retry=False)}")
                 persist()
                 continue
+            spot_key = (pinned[tid].key if tid in pinned else None) if args.apply else selector[tid]
+            if "reuse" in tasks[tid]:  # decided, journaled and printed; the launch stays fresh
+                prior_id = tasks[tid]["reuse"]
+                keys = {i: (pinned[i].key if i in pinned else None) if args.apply else selector.get(i)
+                        for i in set(selector) | set(pinned)}
+                keys[tid] = spot_key
+                decision, reasons = wfgraph.pool.decide(tasks[tid], tasks.get(prior_id), _reuse_facts(
+                    tasks[tid], tasks.get(prior_id),
+                    {"launched": set(ran), "status": dict(sched.status), "sessions": refs,
+                     "skipped": set(sched.skipped), "held": set(sched.held),
+                     "timedout": set(timedout), "unsure": set(unsure),
+                     "agent": {i: launches[i]["agent"] for i in launches}, "spot": keys,
+                     "log": launch_log}))
+                worker_of[tid] = {"decision": decision, "reasons": reasons}
+                print(_reuse_line(tid, prior_id, decision, reasons))
+            launch_log.append((tid, spot_key))
             print("$ " + _visible(" ".join(shlex.quote(c) for c in ln["cmd"])))
             for note in ln["notes"]:
                 print(f"  note: {note}")
             planned += 1
             if not args.apply:
+                line = wfgraph.conditions.pending_findings(tasks[tid], tasks)
+                if line:
+                    print(f"{tid}: {line}")
                 _run_policy("pre-launch", {}, home, env, True, None, hooks=policy_hooks)
                 dry.append(tid)  # a dry run assumes success, after the whole batch has started
                 continue
@@ -8929,10 +9050,11 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                     cwd=str(base), depth=_budget_depth(ctx)[0],
                     host=_host_key(env), attempt=sched.attempts[tid], operation_id=None,
                     reference=None, inputs=(wfgraph.runstore.fingerprints(data, base, bases)[tid]["inputs"]
-                                            if store else None))
+                                            if store else None),
+                    **({"worker": worker_of[tid]} if tid in worker_of else {}))
             try:
                 got = _launch_task(ln, env)
-                sessions[tid] = got["reference"]
+                sessions[tid] = refs[tid] = got["reference"]
                 isession[tid] = bool(got["session_id"])
                 _record_session_depth(home, env, got["reference"], _budget_depth(ctx)[0])
                 journal(tid, state="launched", reference=got["reference"], session=isession[tid])
@@ -8974,7 +9096,7 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
                 left = [t for t in sorted(sessions) if t > tid]
                 print("a task timed out, so a late 'done' could be taken for another task's: "
                       "stopping" + (f"; left running, not asked about: {', '.join(left)}" if left else "")
-                      + ". `aw workflow resume` settles them")
+                      + f". {_resume_note(data, state)} settles them")
                 stopped = True
                 break
             if control():  # the tasks not yet asked about stay `running`; a resume settles them
@@ -9015,8 +9137,9 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
     ctl = wfgraph.runstore.control_of(state)
     if ctl.get("state") == "paused":
         print("run paused" + (f" ({_visible(ctl['reason'])})" if ctl.get("reason") else "")
-              + f": `aw workflow resume {_plain(args.file)} --apply` continues; tasks left "
-              "running are settled first")
+              + (f": `aw workflow resume {_plain(args.file)} --apply` continues; tasks left "
+                 "running are settled first" if not _conditional(data, state) else
+                 ": resume is refused for a graph with `when` (see its refusal for how to start over)"))
         return CHANGES
     if ctl.get("state") == "cancelled":
         gone = sum(t["status"] == "cancelled" for t in state["tasks"].values())
@@ -9031,6 +9154,34 @@ def _run_real(data: dict, args, env: dict, home: Path, store=None, resumed: dict
 def cmd_plan(args, env: dict, home: Path) -> int:
     args.apply, args.mock = False, False
     return cmd_run(args, env, home)
+
+
+def _conditional(data: dict, stored: dict | None = None) -> bool:
+    """A graph with a `when` task, or a stored run with a `skipped` key (present, whatever its
+    value, also after the `when` was removed): resume does not support it (#113)."""
+    return any(t.get("when") for t in data["tasks"]) or any(
+        "skipped" in (e or {}) for e in ((stored or {}).get("tasks") or {}).values())
+
+
+def _resume_note(data: dict, stored: dict | None = None) -> str:
+    """What to tell the user about resuming: it is refused for a conditional graph."""
+    return ("`aw workflow resume` is refused for a graph with `when`; see its refusal for how to "
+            "start over" if _conditional(data, stored) else "`aw workflow resume` continues")
+
+
+def _refuse_resume_of_conditional(data: dict, stored: dict, file, state_path) -> None:
+    """Resume does not support `when`: a skip is decided against the state of the run, which a
+    resume cannot rebuild (#113). Covers a stored skip whose `when` was removed since."""
+    if _conditional(data, stored):
+        raise Refused(
+            f"cannot resume {_plain(file)}: the graph has a task with `when`, or the stored run "
+            "has a skipped task, and resume does not support conditional graphs. To start over: "
+            f"cancel the run (`aw workflow cancel {_plain(file)} --apply`), wait for the runner "
+            "to exit, confirm that every agent the old run launched has stopped (`orca agent "
+            "list` alone does not stop a writer), and only then move the stale state file "
+            f"{_plain(state_path)} aside (rename it, do not delete it) and run again without "
+            "--resume; finished tasks run again. A run that finished needs no cancel or move. "
+            "If you are unsure an agent has stopped, keep the file and do not restart")
 
 
 def cmd_run(args, env: dict, home: Path) -> int:
@@ -9061,6 +9212,9 @@ def cmd_run(args, env: dict, home: Path) -> int:
             with store.lock():
                 stored = store.load()
                 R = wfgraph.runstore
+                if stored is not None and args.resume:
+                    # before take_request, which saves: a refusal leaves the state file untouched
+                    _refuse_resume_of_conditional(data, stored, args.file, store.path)
                 if stored is not None:
                     store.take_request(stored)  # a request a crashed live run never applied
                     if getattr(args, "clear_pause", False) and R.clear_pause(stored):
@@ -9069,6 +9223,8 @@ def cmd_run(args, env: dict, home: Path) -> int:
                         print("run: pause lifted")
                 ctl = R.control_of(stored).get("state")
                 if ctl == "paused":
+                    if _conditional(data, stored):
+                        _refuse_resume_of_conditional(data, stored, args.file, store.path)
                     raise Refused(f"the run is paused; `aw workflow resume {_plain(args.file)} "
                                   "--apply` lifts the pause and continues")
                 if not args.resume:
@@ -9104,17 +9260,36 @@ def cmd_run(args, env: dict, home: Path) -> int:
     unknown = sorted(set(args.fail) - ids)
     if unknown:
         raise Refused("--fail names unknown task(s): " + ", ".join(u if u.isprintable() else repr(u) for u in unknown))
-    result = wfgraph.run_mock(data, args.concurrency, frozenset(args.fail))
+    def mock_facts(task, prior, info):  # nothing launches in a mock: no session is known
+        agents = {i: _reuse_route(t)[0] for i, t in ((t["id"], t) for t in data["tasks"])}
+        sel = {t["id"]: args.worktree or f"name:{worktree_name(t['id'])}" for t in data["tasks"]}
+        return _reuse_facts(task, prior, {
+            "launched": info["launched"], "status": info["status"], "sessions": {},
+            "skipped": info["skipped"], "held": set(), "timedout": set(), "unsure": set(),
+            "agent": agents, "spot": sel,
+            "log": [(i, sel[i]) for i in info["log"]]})
+    result = wfgraph.run_mock(data, args.concurrency, frozenset(args.fail), mock_facts)
+    by_id_mock = {t["id"]: t for t in data["tasks"]}
     shown = {"pending": "retry"}  # a failed attempt with attempts left goes back to pending
     for n, rnd in enumerate(result["rounds"], 1):
-        print(f"round {n}: " + ", ".join(f"{i} {shown.get(rnd['results'][i], rnd['results'][i])}"
-                                         for i in rnd["start"]))
+        print(f"round {n}: " + ", ".join(
+            [f"{i} skipped" for i in rnd.get("skipped", ())]
+            + [f"{i} {shown.get(rnd['results'][i], rnd['results'][i])}" for i in rnd["start"]]))
+        for i, (decision, reasons) in sorted(rnd.get("workers", {}).items()):
+            print(_reuse_line(i, by_id_mock[i]["reuse"], decision, reasons))
+    by_id = {t["id"]: t for t in data["tasks"]}
+    for i in sorted(result["status"]):
+        if result["status"][i] == "done" and i not in result.get("skipped", ()):
+            line = wfgraph.conditions.pending_findings(by_id[i], by_id)
+            if line:
+                print(f"{i}: {line}")
     status = result["status"]
     blocked = sorted(i for i, st in status.items() if st == "blocked")
     if blocked:
         print("blocked (a dependency failed, never started): " + ", ".join(blocked))
     counts = {k: sum(1 for v in status.values() if v == k) for k in wfgraph.STATUSES}
-    print("mock run: " + ", ".join(f"{n} {k}" for k, n in counts.items() if n))
+    print("mock run: " + ", ".join(f"{n} {k}" for k, n in counts.items() if n)
+          + (f" ({len(result['skipped'])} skipped)" if result.get("skipped") else ""))
     return OK if all(v == "done" for v in status.values()) else CHANGES
 
 
@@ -9189,7 +9364,8 @@ def cmd_control(args, env: dict, home: Path, kind: str) -> int:
                                  f"`orca agent list`): {', '.join(map(_plain, left))}"
                                  if left else ""))
     else:
-        print("run paused: `aw workflow resume FILE --apply` continues it")
+        print("run paused: `aw workflow resume FILE --apply` continues it (refused for a graph "
+              "with `when`)")
     return OK
 
 
@@ -9207,6 +9383,7 @@ def cmd_resume(args, env: dict, home: Path) -> int:
         state = wfgraph.runstore.control_of(doc).get("state")
         if state == "cancelled":
             raise Refused("the run was cancelled and cannot be resumed")
+        _refuse_resume_of_conditional(_load_workflow(args), doc, args.file, store.path)
         print("Dry run: would " + ("lift the pause and " if state == "paused" else "")
               + "continue the stored run. Add --apply.")
         return CHANGES
@@ -9226,7 +9403,8 @@ def cmd_status(args, env: dict, home: Path) -> int:
         return CHANGES
     for tid in sorted(doc["tasks"]):
         t = doc["tasks"][tid]
-        print(f"{_plain(tid)}: {t['status']} (attempts {t['attempts']}"
+        print(f"{_plain(tid)}: {t['status']}{' (skipped)' if t.get('skipped') else ''}"
+              f" (attempts {t['attempts']}"
               + (", removed from the workflow)" if t.get("removed") else ")")
               + (f"; last failure: {_visible(t['failure'])}"
                  if t.get("failure") and t["status"] != "completed" else "")

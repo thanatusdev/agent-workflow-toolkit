@@ -1,12 +1,17 @@
-"""Workflow file format (version 1) and its validator.
+"""Workflow file format (versions 1 and 2) and its validator.
 
-A workflow is JSON: {"version": 1, "name": str?, "max_launches": int?, "tasks": [task, ...]}.
+A workflow is JSON: {"version": 1 or 2, "name": str?, "max_launches": int?, "tasks": [task, ...]}.
 Task fields (unknown keys are errors, so later versions can add fields safely):
   id (required), objective (required), role, provider, model, effort, depends_on [id],
   files [path] (owned: no other task may own the same path), docs [path] (read only),
   outputs [path], acceptance [str], validation [[argv, ...]] (allowlisted, no shell),
   budget {max_minutes, max_tokens}, retry {max_attempts}, status, risk (low|high).
-Roles (ROLES) include the specialist roles scout, verifier, security-reviewer and integration.
+Version 2 adds optional task fields (V2_TASK_KEYS): `fan_out` (static shards, see expand.py) and
+`when` (conditional checker tasks, see conditions.py) and `reuse` (the decision to continue a
+dependency's worker, see pool.py; recorded, never executed). A
+version 2 file is expanded into plain version 1 tasks by wfgraph.expand and then validated with
+the version 1 rules, so ids, dependencies, ownership and the launch cap are checked on the
+expanded tasks. A version 1 file refuses those keys. Roles (ROLES) include the specialist roles scout, verifier, security-reviewer and integration.
 The read-only ones (READ_ONLY_ROLES: scout, planner, reviewer, verifier, security-reviewer)
 cannot own `files`; their report paths go under `outputs`.
 Initial status can be pending, done, failed or blocked: `running` is runtime state only.
@@ -28,7 +33,8 @@ from pathlib import Path
 
 from . import providers
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSIONS = (1, 2)
+SCHEMA_VERSION = 2  # the latest
 PROVIDERS = tuple(providers.PROVIDERS)
 ROLES = ("planner", "implementer", "reviewer", "reconciler", "docs", "auditor", "scout",
          "verifier", "security-reviewer", "integration")
@@ -51,6 +57,7 @@ MAX_DEPTH = 32  # the schema nests about 4 levels; deeper input is refused befor
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")  # used with fullmatch: `$` accepts "a\n"
 TASK_KEYS = {"id", "objective", "role", "provider", "model", "effort", "depends_on", "files",
              "docs", "outputs", "acceptance", "validation", "budget", "retry", "status", "risk"}
+V2_TASK_KEYS = {"fan_out", "when", "reuse"}  # only in a version 2 file
 TOP_KEYS = {"version", "name", "max_launches", "tasks"}
 BUDGET_KEYS = {"max_minutes", "max_tokens"}
 
@@ -170,9 +177,11 @@ def planned_launches(data: dict) -> int:
     return sum(task_attempts(t) for t in tasks if isinstance(t, dict))
 
 
-def _check_task(t: dict, where: str, errors: list[str]) -> None:
-    for key in sorted(set(t) - TASK_KEYS):
-        errors.append(f"{where}: unknown field {key!r}")
+def _check_task(t: dict, where: str, errors: list[str], task_keys=TASK_KEYS,
+                v2_hint: bool = False) -> None:
+    for key in sorted(set(t) - task_keys):
+        hint = ' (needs "version": 2)' if v2_hint and key in V2_TASK_KEYS else ""
+        errors.append(f"{where}: unknown field {key!r}{hint}")
     if not isinstance(t.get("objective"), str) or not t["objective"].strip():
         errors.append(f"{where}: objective must be a non-empty string")
     for key, allowed in (("role", ROLES), ("effort", EFFORTS), ("status", INITIAL_STATUSES)):
@@ -262,15 +271,27 @@ def _find_cycle(deps: dict[str, list[str]]) -> list[str] | None:
 
 
 def validate(data, max_launches: int | None = None) -> list[str]:
-    """Return every problem found (empty list = valid). `max_launches` overrides the file's."""
+    """Return every problem found (empty list = valid). `max_launches` overrides the file's.
+    Version 2 is expanded first; the version 1 rules then run on the expanded tasks."""
+    if isinstance(data, dict) and _int(data.get("version")) and data["version"] == 2:
+        from . import expand  # lazy: expand imports this module
+        problems = expand.check(data)
+        if problems:
+            return problems
+        return _validate_core(expand.expand(data), max_launches, TASK_KEYS | V2_TASK_KEYS)
+    return _validate_core(data, max_launches, TASK_KEYS, v2_hint=True)
+
+
+def _validate_core(data, max_launches: int | None, task_keys,
+                   v2_hint: bool = False) -> list[str]:
     errors: list[str] = []
     if not isinstance(data, dict):
         return ["workflow must be a JSON object"]
     for key in sorted(set(data) - TOP_KEYS):
         errors.append(f"unknown top-level field {key!r}")
     version = data.get("version")
-    if not (_int(version) and version == SCHEMA_VERSION):
-        errors.append(f"version must be {SCHEMA_VERSION}, got {data.get('version')!r}")
+    if not (_int(version) and version in SCHEMA_VERSIONS):
+        errors.append(f"version must be 1 or 2, got {data.get('version')!r}")
     if "name" in data and not isinstance(data["name"], str):
         errors.append("name must be a string")
     cap = max_launches if max_launches is not None else data.get("max_launches",
@@ -304,7 +325,7 @@ def validate(data, max_launches: int | None = None) -> list[str]:
             seen.add(tid)
             if _strs(t.get("depends_on", [])):
                 deps.setdefault(tid, list(t.get("depends_on", [])))
-        _check_task(t, where, errors)
+        _check_task(t, where, errors, task_keys, v2_hint and version == 1)
 
     status = {t["id"]: t.get("status", "pending") for t in tasks
               if isinstance(t, dict) and isinstance(t.get("id"), str)}

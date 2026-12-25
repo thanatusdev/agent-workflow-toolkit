@@ -115,6 +115,10 @@ echo; echo "### Workflow graph: validate, then a mock run (no agent is launched)
 cp "$(dirname "$0")/workflow.example.json" "$T/workflow.json"
 (cd "$T" && run workflow validate workflow.json && run workflow run workflow.json --mock && run workflow run workflow.json --mock --fail plan && run workflow plan workflow.json)
 
+echo; echo "### Workflow version 2: fan-out shards, a skipped and a run conditional check (no agent is launched)"
+cp "$(dirname "$0")/workflow.v2.example.json" "$T/workflow-v2.json"
+(cd "$T" && run workflow validate workflow-v2.json && run workflow run workflow-v2.json --mock && run workflow plan workflow-v2.json)
+
 echo; echo "### Report: launch counts only; tokens and cost are not measured"
 run report --home "$H"
 
