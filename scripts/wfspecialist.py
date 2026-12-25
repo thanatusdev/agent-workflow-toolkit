@@ -84,7 +84,7 @@ def _spec_errors(spec, path: str, nested: bool) -> list[str]:
     return [f"{path}: spec must be a string, list or object"]
 
 
-def _problems(c: dict, body: str, where: str) -> list[str]:
+def _problems(c: dict, body: str, where: str, custom: bool = False) -> list[str]:
     errs: list[str] = []
     unknown = sorted(set(c) - set(KEYS))
     missing = [k for k in KEYS if k not in c]
@@ -131,7 +131,7 @@ def _problems(c: dict, body: str, where: str) -> list[str]:
     if (not isinstance(done, list) or not done
             or not all(isinstance(s, str) and s.strip() for s in done)):
         errs.append(f"{where}: done_when: must be a non-empty list of non-empty strings")
-    if isinstance(name, str) and c["permissions"] in PERMISSIONS:
+    if isinstance(name, str) and c["permissions"] in PERMISSIONS and not custom:
         if (c["permissions"] == "read-only") != (name in READ_ONLY):
             errs.append(f"{where}: permissions: {name!r} must be "
                         f"{'read-only' if name in READ_ONLY else 'write'}")
@@ -148,9 +148,10 @@ def _problems(c: dict, body: str, where: str) -> list[str]:
     return errs
 
 
-def validate(contract: dict, body: str, where: str) -> None:
-    """Raise SpecialistError naming the file and key path of the first problem."""
-    errs = _problems(contract, body, where)
+def validate(contract: dict, body: str, where: str, custom: bool = False) -> None:
+    """Raise SpecialistError naming the file and key path of the first problem. A `custom` (not
+    built-in) role may declare either permission; a built-in name keeps its class."""
+    errs = _problems(contract, body, where, custom)
     if errs:
         raise SpecialistError("; ".join(errs[:5]))
 

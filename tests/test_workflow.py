@@ -6416,6 +6416,23 @@ class BudgetCommandTests(Base):
         self.assertIn("nothing was launched", out)
         self.assertEqual(self.launches(), 0)
 
+    def test_a_template_max_launches_never_raises_the_profile_limit(self):
+        d = self.repo / ".agent-workflow" / "workflows"
+        d.mkdir(parents=True)
+        for n in (6, 7):
+            data = wf_data(*[wf_task(f"t{i}", provider="codex") for i in range(n)])
+            data["max_launches"] = 1000
+            (d / f"t{n}.json").write_text(json.dumps(data))
+        out6, out7 = self.tmp / "six.json", self.tmp / "seven.json"
+        for n, o in ((6, out6), (7, out7)):
+            self.assertEqual(self.cli("workflow", "templates", "use", f"t{n}", str(o), "--apply")[0], 0)
+        code, out = self.cli("workflow", "plan", str(out6), "--concurrency", "1")
+        self.assertEqual(code, 0, out)
+        code, out = self.run_wf(str(out7), "--concurrency", "1")
+        self.assertEqual(code, wf.REFUSED)
+        self.assertIn("max_launches 6", out)
+        self.assertEqual(self.launches(), 0)
+
     def test_workflow_retries_count_and_stop_at_the_limit(self):
         path = self.wf_file(wf_task("a", provider="codex", retry={"max_attempts": 3}))
         code, out = self.run_wf(path, answers="failed\nfailed\nfailed\n")

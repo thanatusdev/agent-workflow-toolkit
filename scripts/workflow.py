@@ -38,6 +38,7 @@ _dwb = sys.dont_write_bytecode
 sys.dont_write_bytecode = True  # importing the package must not write __pycache__ beside it
 try:
     import wfbudget  # noqa: E402
+    import wfcatalog  # noqa: E402
     import wfcontext  # noqa: E402
     import wfdiscover  # noqa: E402
     import wfhooks  # noqa: E402
@@ -525,10 +526,17 @@ def write_with_backup(changes: list[dict], home: Path, env: dict, command: str) 
             from None
     for c in changes:
         if c["new"] is None and c.get("prune"):
-            try:
-                c["prune"].rmdir()  # only succeeds when nothing else is left in it
-            except OSError:
-                pass
+            d, top = c["path"].parent, c["prune"]
+            if top not in (d, *d.parents):  # not above the file: just that one directory
+                d = top
+            while True:  # from the file's directory up to `prune`, stopping at one still in use
+                try:
+                    d.rmdir()
+                except OSError:
+                    break
+                if d == top:
+                    break
+                d = d.parent
     return bdir
 
 
@@ -1715,18 +1723,44 @@ def cmd_prompt(args, env: dict, home: Path) -> int:
 ROLE_PROMPT_HEAD = "Task <ID>. Read AGENTS.md and the task record, <TASK>. Report with <REPORT>."
 
 
-def _load_role(name: str) -> tuple[dict, str]:
-    """One role file, loaded only when a role is invoked; a problem is a refusal."""
+_CATALOG = {"home": None, "env": None}  # set by main: where the custom roles/templates live
+
+
+def _catalog_layers(kind: str, top: Path | None = None) -> list:
+    """[(source, directory)] lowest precedence first for `roles` or `workflows`: the global
+    directory (absolute config home only), then the project's. The project is the git checkout
+    of the working directory unless `top` says otherwise."""
+    home, env = _CATALOG["home"] or Path.home(), _CATALOG["env"] or os.environ
+    if top is None:  # no subprocess here: a mock run may start none. The nearest .git marks the root
+        here = Path.cwd()
+        top = next((d for d in (here, *here.parents) if (d / ".git").exists()), None)
+    paths = routing_config_paths(top, home, env, name=kind)
+    return [(src, p) for src, p in zip(("global", "project"), paths) if p is not None]
+
+
+def _load_role(name: str, top: Path | None = None) -> tuple[dict, str]:
+    """One role, looked up (project, global, builtin) only when it is invoked; a problem in it
+    is a refusal. A broken file of another name is never read."""
+    r = _find_role(name, top)
+    return r["contract"], r["body"]
+
+
+def _find_role(name: str, top: Path | None = None) -> dict:
     try:
-        return wfspecialist.load(name)
-    except wfspecialist.SpecialistError as exc:
+        return wfcatalog.lookup_role(name, _catalog_layers("roles", top))
+    except wfcatalog.CatalogError as exc:
         raise Refused(str(exc)) from None
 
 
-def _specialist(name: str, schema: bool = True) -> tuple[dict, str]:
+def _specialist_role(role) -> bool:
+    """A task role with a contract: a built-in specialist or a custom role."""
+    return isinstance(role, str) and (role in wfspecialist.BUILTIN or role not in wfgraph.ROLES)
+
+
+def _specialist(name: str, schema: bool = True, top: Path | None = None) -> tuple[dict, str]:
     """(contract, the brief to append to a launch prompt) for one invoked specialist role.
     Loaded before the budget gate, so a broken role file launches and charges nothing."""
-    contract, body = _load_role(name)
+    contract, body = _load_role(name, top)
     return contract, wfspecialist.brief(contract, body, schema)
 
 
@@ -1738,30 +1772,122 @@ def _specialist_note(contract: dict, agent: str) -> str:
         return ""  # an agent outside the table has no flag to name
 
 
+def _scaffold_dir(kind: str, args, home: Path, env: dict) -> tuple[str, Path]:
+    """(layer, directory) a scaffold is written to: the global one with --global, else the
+    project's under --repo (default: the working directory)."""
+    if args.global_:
+        paths = routing_config_paths(None, home, env, name=kind)
+        if paths[0] is None:
+            raise Refused("no global directory: XDG_CONFIG_HOME must be absolute, or HOME/.config")
+        return "global", paths[0]
+    top = git_toplevel(Path(args.repo or ".").expanduser())
+    if not top:
+        raise Refused(f"{_visible(args.repo or '.')} is not inside a git repository; "
+                      "use --global or --repo")
+    return "project", Path(top) / ".agent-workflow" / kind
+
+
+def _highest_missing(path: Path) -> Path | None:
+    """The topmost directory of `path` that does not exist yet (what a restore must remove)."""
+    top = None
+    while not path.exists() and path != path.parent:
+        top, path = path, path.parent
+    return top
+
+
+def _scaffold(kind: str, name: str, new: bytes, args, env: dict, home: Path,
+              command: str) -> int:
+    """Write definition `name` (bytes already validated as discovery would load them) into the
+    layer's directory with its ownership marker, as one backed-up change. A dry run without
+    --apply. Replaces only a file this command wrote and nobody edited since."""
+    source, d = _scaffold_dir(kind, args, home, env)
+    if source == "project":  # the repository must not redirect the write through a symlink
+        for p in (d.parent, d):
+            if p.is_symlink():
+                raise Refused(f"{_visible(str(p))} is a symlink; a project directory may not be")
+    fname = f"{name}{wfcatalog.SUFFIX[kind]}"
+    path, mpath = d / fname, d / wfcatalog.MARKER
+    old, mode = _installed_file(path)
+    owned = wfcatalog.read_marker(d)
+    if old == new:
+        print(f"{_visible(str(path))} is already up to date")
+        return OK
+    if old is not None and owned.get(fname) != wfcatalog.sha256(old):
+        raise Refused(f"{_visible(str(path))} exists and was not created by aw, or was edited "
+                      "since; move it away or edit it by hand")
+    if old is None and d.is_dir():
+        count = sum(1 for e in os.scandir(d) if not e.name.startswith("."))
+        if count >= wfcatalog.MAX_ENTRIES:
+            raise Refused(f"{_visible(str(d))} already holds {count} entries; discovery refuses "
+                          f"more than {wfcatalog.MAX_ENTRIES}, so remove one first")
+    old_marker, marker_mode = _installed_file(mpath)
+    files = {**owned, fname: wfcatalog.sha256(new)}
+    mark = wfcatalog.render_marker(TOOLKIT_VERSION, files)
+    print(f"would {'replace' if old is not None else 'create'}: {_visible(str(path))}")
+    if not args.apply:
+        print("Dry run: nothing written. Add --apply.")
+        return CHANGES
+    prune = _highest_missing(d)
+    umode = 0o666 & ~current_umask()
+    changes = [{"name": kind, "path": path, "old": old, "new": new,
+                "mode": mode if mode is not None else umode, "prune": prune},
+               {"name": f"{kind}-marker", "path": mpath, "old": old_marker, "new": mark,
+                "mode": marker_mode if marker_mode is not None else umode, "prune": prune}]
+    bdir = write_with_backup(changes, home, env, command)
+    print(f"backup: {bdir.name} (undo with: restore {bdir.name} --apply)")
+    return OK
+
+
+def _cmd_roles_new(args, env: dict, home: Path) -> int:
+    if len(args.rest) != 1:
+        raise Refused("usage: aw roles new NAME [--from ROLE] [--global] [--repo PATH] [--apply]")
+    name = wfcatalog.check_name(args.rest[0], "role name")
+    layers = _catalog_layers("roles", _scaffold_top(args))
+    base = wfcatalog.find_role(args.from_role or name, layers)
+    if base is None:
+        raise Refused(f"{name} is not an existing role: give --from ROLE to start from one")
+    source, _ = _scaffold_dir("roles", args, home, env)
+    new = wfcatalog.render_role({**base["contract"], "name": name}, base["body"])
+    # validated exactly as discovery would load it (schema, reserved names, narrowing)
+    wfcatalog.find_role(name, layers, override=(source, new.decode("utf-8")))
+    return _scaffold("roles", name, new, args, env, home, f"roles new {name}")
+
+
+def _scaffold_top(args) -> Path | None:
+    top = git_toplevel(Path(args.repo or ".").expanduser())
+    return Path(top) if top else None
+
+
 def cmd_roles(args, env: dict, home: Path) -> int:
-    """Specialist roles (#64): list, show, or check a result payload. Read-only."""
+    """Specialist roles (#64) and custom roles (#68): list, show, check a result payload, or
+    scaffold a custom role (`new`, a dry run without --apply)."""
     act = args.action or "list"
     if act == "list":
         if args.rest:
             raise Refused("usage: aw roles [list | show ROLE [--agent P] | check ROLE FILE|- "
-                          "[--strict]]")
-        for name in wfspecialist.BUILTIN:
-            c, _ = _load_role(name)
-            print(f"{name}: {c['purpose']} (permissions: {c['permissions']}; "
-                  f"model role: {c['model_role']})")
+                          "[--strict] | new NAME [--from ROLE] [--global] [--apply]]")
+        for r in wfcatalog.list_roles(_catalog_layers("roles")):
+            c = r["contract"]
+            print(f"{c['name']}: {c['purpose']} (permissions: {c['permissions']}; "
+                  f"model role: {c['model_role']}; from: {r['source']})")
+            for src, path in r["shadows"]:
+                print(f"  shadows {src}: {_visible(str(path))}")
         return OK
+    if act == "new":
+        return _cmd_roles_new(args, env, home)
     if act not in ("show", "check"):
-        raise Refused(f"unknown roles action '{act}'; choose list, show or check")
+        raise Refused(f"unknown roles action '{act}'; choose list, show, check or new")
     want = 1 if act == "show" else 2
     if len(args.rest) != want:
         raise Refused("usage: aw roles show ROLE [--agent P]" if act == "show" else
                       "usage: aw roles check ROLE FILE|- [--strict]")
     name = args.rest[0]
-    if name not in wfspecialist.BUILTIN:
-        raise Refused(f"unknown role '{name}'; choose from {', '.join(wfspecialist.BUILTIN)}")
-    contract, body = _load_role(name)
+    role = _find_role(name)
+    contract, body = role["contract"], role["body"]
     if act == "show":
         print(json.dumps(contract, indent=2))
+        print("source: builtin" if role["source"] == "builtin"
+              else f"source: {role['source']}, {_visible(str(role['path']))}")
         layers, _ = _routing_layers(_cwd_top(), home, env)
         r = _role_route(contract["model_role"], None, layers, args.agent, None, None)
         print(f"route: role {r['role']}, preset {r['preset']}, agent {r['agent']}, "
@@ -2194,9 +2320,9 @@ ROUTING_MAX_BYTES = 64 * 1024
 def routing_config_paths(top: Path | None, home: Path, env: dict,
                          name: str = "routing.json") -> list[Path | None]:
     """routing.json (or another config `name`) files, lowest precedence first: global, then the
-    project's (if any). For hooks.json and adapters.json the global entry is None unless it is
+    project's (if any). For hooks.json, adapters.json, roles and workflows the global entry is None unless it is
     absolute (see below), so a relative HOME never makes a checkout supply it."""
-    if name in ("hooks.json", "adapters.json"):
+    if name in ("hooks.json", "adapters.json", "roles", "workflows"):
         # as hooks/context_guard.py global_policy_path: an absolute XDG_CONFIG_HOME, else an
         # absolute HOME/.config, else no global file; a relative one (or ~) would resolve
         # inside whatever checkout is current, and a repository must never supply hooks
@@ -4625,7 +4751,7 @@ def cmd_start(args, env: dict, home: Path) -> int:
                       f"overridden: {', '.join(r['overridden']) or 'none'}")
     elif args.role is not None:
         if args.role in wfspecialist.BUILTIN and not implicit_role:
-            contract, brief_text = _specialist(args.role)
+            contract, brief_text = _specialist(args.role, top=top)
             route_role, budget_role = contract["model_role"], contract["budget_role"]
         else:
             route_role, budget_role = args.role, ROLE_BUDGET.get(args.role, "implementer")
@@ -7675,7 +7801,8 @@ def _load_workflow(args) -> dict:
         raise Refused(f"cannot expand {_plain(args.file)}: {exc}")
     try:
         data = wfgraph.load(path)
-        errors = wfgraph.validate(data, args.max_launches)
+        errors = wfgraph.validate(data, args.max_launches, custom=wfcatalog.read_only_flags(
+            wfcatalog.custom_roles(data, _catalog_layers("roles"))))
     except wfgraph.WorkflowError as exc:
         errors = exc.errors
     if errors:
@@ -7694,6 +7821,21 @@ ROLE_KINDS = {"planner": "plan", "implementer": "feature", "reviewer": "review",
               "reconciler": "feature", "scout": "docs", "verifier": "review",
               "security-reviewer": "review", "integration": "feature"}
 LAUNCH_TIMEOUT_SECONDS = 120
+
+
+def _role_kind(role) -> str:
+    """The route kind for a task role; a custom role follows its contract's budget role."""
+    if role in ROLE_KINDS or not _specialist_role(role):
+        return ROLE_KINDS.get(role, "feature")
+    return {"planner": "plan", "reviewer": "review"}.get(
+        _load_role(role)[0]["budget_role"], "feature")
+
+
+def _task_budget_role(role) -> str:
+    """The ledger role of a task role; a custom role's comes from its contract."""
+    if not _specialist_role(role):
+        return TASK_BUDGET_ROLES.get(role, "implementer")
+    return _load_role(role)[0]["budget_role"]
 DOCTOR_SCHEMA_VERSION = 1  # bump when a key of `doctor --json` changes meaning or goes away
 
 
@@ -7723,7 +7865,7 @@ def _task_prompt(t: dict, by_id: dict | None = None, worktree: str | None = None
              if by_id and d in by_id and by_id[d].get("outputs")]
     if given:
         lines.append("Outputs of your dependencies: " + "; ".join(given))
-    if t.get("role") in wfspecialist.BUILTIN:
+    if _specialist_role(t.get("role")):
         lines.append("\n" + _specialist(t["role"])[1])  # the role brief goes last (#64)
     return "\n".join(lines)
 
@@ -7734,7 +7876,7 @@ def _task_launch(t: dict, worktree: str | None, ctx: dict | None = None,
                  prior_agent: str | None = None) -> dict:
     """What to launch for one task: the route for its role, with the task's own choices over it.
     Effort reaches orca only where the route says it does; otherwise it is dropped and noted."""
-    kind = ROLE_KINDS.get(t.get("role"), "feature")
+    kind = _role_kind(t.get("role"))
     r = resolve_route(kind, t.get("provider"), t.get("model"), t.get("effort"))
     selector = worktree or f"name:{worktree_name(t['id'])}"
     if continuation and prior_agent in wfgraph.providers.PROVIDERS and not t.get("provider"):
@@ -7754,13 +7896,13 @@ def _task_launch(t: dict, worktree: str | None, ctx: dict | None = None,
         if r["effort"]:
             notes.append("effort " + status.replace("not passed, ", "not passed: "))
     prompt = _task_prompt(t, by_id, worktree, where)
-    if t.get("role") in wfspecialist.READ_ONLY:
+    if _specialist_role(t.get("role")):
         note = _specialist_note(_specialist(t["role"])[0], r["agent"])
         if note:
             notes.append(note)
     cmd = _launch_cmd(selector, r["agent"], r["model"], effort, prompt, json_out=True)
     return {"id": t["id"], "agent": r["agent"], "cmd": cmd, "notes": notes,
-            "role": TASK_BUDGET_ROLES.get(t.get("role"), "implementer"),
+            "role": _task_budget_role(t.get("role")),
             # the model orca was told to use for a task that pins one; none when it was dropped
             "pinned_model": r["model"] if t.get("model") else None}
 
@@ -8299,13 +8441,13 @@ def _priority(data: dict, mode: str) -> dict | None:
     before everything else (1). None in other modes, which keeps plain ID order."""
     if mode not in ("reserve", "protective"):
         return None
-    return {t["id"]: 0 if TASK_BUDGET_ROLES.get(t.get("role"), "implementer") in wfbudget.CHECKERS
+    return {t["id"]: 0 if _task_budget_role(t.get("role")) in wfbudget.CHECKERS
             else 1 for t in data["tasks"]}
 
 
 def _reuse_route(t: dict, agent: str | None = None) -> tuple:
     """(agent, model, effort) a task would run with: what must match for a prompt cache to carry."""
-    r = resolve_route(ROLE_KINDS.get(t.get("role"), "feature"), t.get("provider"), t.get("model"),
+    r = resolve_route(_role_kind(t.get("role")), t.get("provider"), t.get("model"),
                       t.get("effort"))
     return (agent or r["agent"], r["model"], r["effort"])
 
@@ -9423,12 +9565,71 @@ def cmd_status(args, env: dict, home: Path) -> int:
                      if not t.get("removed")) else CHANGES
 
 
+STARTER_TEMPLATE = {"version": 1, "max_launches": 3, "tasks": [
+    {"id": "build", "objective": "Describe the work here", "role": "implementer",
+     "files": ["src/example.py"], "acceptance": ["Say how to tell it is done"]}]}
+
+
+def cmd_templates(args, env: dict, home: Path) -> int:
+    """Workflow templates (#68): list, show, new (scaffold), use (install as a workflow file)."""
+    act = args.action or "list"
+    usage = "usage: aw workflow templates [list | show NAME | new NAME [--from FILE] | use NAME OUT]"
+    top = _scaffold_top(args) if act == "new" else None  # new validates against its target repo
+    rl, tl = _catalog_layers("roles", top), _catalog_layers("workflows", top)
+    want = {"list": 0, "show": 1, "new": 1, "use": 2}
+    if act not in want or len(args.rest) != want[act]:
+        raise Refused(usage)
+    if act == "list":
+        for t in wfcatalog.list_templates(tl, rl):
+            exp = wfgraph.expand.expand(t["data"])
+            print(f"{t['name']}: {len(exp['tasks'])} tasks, {wfgraph.planned_launches(exp)} "
+                  f"planned launches (from: {t['source']})")
+            for src, path in t["shadows"]:
+                print(f"  shadows {src}: {_visible(str(path))}")
+        return OK
+    name = wfcatalog.check_name(args.rest[0], "template name")
+    if act == "show":
+        t = wfcatalog.lookup_template(name, tl, rl)
+        print(f"source: {t['source']}, {_visible(str(t['path']))}")
+        print(json.dumps(t["data"], indent=2))
+        return OK
+    if act == "use":
+        text = wfcatalog.lookup_template(name, tl, rl)["text"].encode("utf-8")
+        out = Path(args.rest[1]).expanduser()
+        old, _ = _installed_file(out)  # no symlink, regular file, no extra hard links
+        if old == text:
+            print(f"{_visible(str(out))} is already up to date")
+            return OK
+        if old is not None:
+            raise Refused(f"{_visible(str(out))} already exists; choose another path")
+        print(f"would create: {_visible(str(out))} (template {name})")
+        if not args.apply:
+            print("Dry run: nothing written. Add --apply.")
+            return CHANGES
+        change = {"name": "workflow", "path": out, "old": None, "new": text,
+                  "mode": 0o666 & ~current_umask(), "prune": _highest_missing(out.parent)}
+        bdir = write_with_backup([change], home, env, f"workflow templates use {name}")
+        print(f"backup: {bdir.name} (undo with: restore {bdir.name} --apply)")
+        return OK
+    if args.from_file:
+        text = wfcatalog.read_definition(Path(args.from_file).expanduser(),
+                                         wfcatalog.TEMPLATE_MAX_BYTES)
+        if text is None:
+            raise Refused(f"{_visible(args.from_file)}: no such file")
+    else:
+        text = json.dumps(STARTER_TEMPLATE, indent=2) + "\n"
+    source, _ = _scaffold_dir("workflows", args, home, env)
+    wfcatalog.find_template(name, tl, rl, override=(source, text))  # as discovery would load it
+    return _scaffold("workflows", name, text.encode("utf-8"), args, env, home,
+                     f"workflow templates new {name}")
+
+
 def cmd_workflow(args, env: dict, home: Path) -> int:
     if hasattr(sys.stdout, "reconfigure") and getattr(sys.stdout, "errors", "") == "strict":
         # a name the terminal cannot encode must not crash; only this command, and only when
         # the caller set no policy of its own
         sys.stdout.reconfigure(errors="backslashreplace")
-    return {"validate": cmd_validate, "run": cmd_run, "plan": cmd_plan,
+    return {"validate": cmd_validate, "run": cmd_run, "plan": cmd_plan, "templates": cmd_templates,
             "status": cmd_status, "resume": cmd_resume,
             "pause": lambda a, e, h: cmd_control(a, e, h, "pause"),
             "cancel": lambda a, e, h: cmd_control(a, e, h, "cancel")}[args.wf_cmd](args, env, home)
@@ -9513,12 +9714,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("task_id")
     p.add_argument("--home", help=argparse.SUPPRESS)
 
-    p = sub.add_parser("roles", help="list the specialist roles, show one (contract, route, "
-                                     "permissions, brief), or check a result payload")
-    p.add_argument("action", nargs="?", help="list (default), show or check")
-    p.add_argument("rest", nargs="*", help="show: ROLE; check: ROLE FILE|-")
+    def scaffold_args(p, from_help, dest):
+        p.add_argument("--from", dest=dest, metavar="SRC", help=from_help)
+        p.add_argument("--global", dest="global_", action="store_true",
+                       help="new: write the user's global directory (default: the repository's "
+                            ".agent-workflow/)")
+        p.add_argument("--repo", metavar="PATH", help="new: the repository (default: this one)")
+        p.add_argument("--apply", action="store_true", help="new: write it (default: dry run)")
+
+    p = sub.add_parser("roles", help="list the specialist and custom roles, show one (contract, "
+                                     "route, permissions, brief), check a result payload, or "
+                                     "scaffold a custom role (new)")
+    p.add_argument("action", nargs="?", help="list (default), show, check or new")
+    p.add_argument("rest", nargs="*", help="show: ROLE; check: ROLE FILE|-; new: NAME")
     p.add_argument("--agent", help="show: only this provider's permission line")
     p.add_argument("--strict", action="store_true", help="check: refuse (exit 2) an invalid payload")
+    scaffold_args(p, "new: start from this role's definition (default: NAME's own)", "from_role")
     p.add_argument("--home", help=argparse.SUPPRESS)
 
     p = sub.add_parser("route", help="print the recommended agent, model and effort for a task "
@@ -9898,6 +10109,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-launches", type=int, metavar="N",
                    help=f"cap on planned launches (default: the file's, else "
                         f"{wfgraph.DEFAULT_MAX_LAUNCHES})")
+    p = common(wfsub.add_parser("templates", help="list, show, scaffold (new) or install (use) "
+                                "workflow templates; custom ones live in "
+                                ".agent-workflow/workflows/"), targets=False)
+    p.add_argument("action", nargs="?", help="list (default), show NAME, new NAME, use NAME OUT")
+    p.add_argument("rest", nargs="*", help="show/new: NAME; use: NAME OUT")
+    scaffold_args(p, "new: copy this validated workflow file (default: a one-task starter)",
+                  "from_file")
     p = common(wfsub.add_parser("status", help="show the stored state of a workflow's last "
                                                "applied run; writes nothing"), targets=False)
     p.add_argument("file", help="workflow JSON file")
@@ -9991,6 +10209,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
     home = Path(args.home).expanduser() if args.home else Path(env.get("HOME") or Path.home())
     if args.cmd == "plan-global":
         args.apply = False
+    _CATALOG.update(home=home, env=env)
     try:
         if args.cmd in ("plan-global", "install-global"):
             return cmd_global_change(args, env, home, "install")
@@ -10012,7 +10231,7 @@ def main(argv: list[str] | None = None, env: dict | None = None) -> int:
                    "prompt-cache": cmd_prompt_cache,
                    "workflow": cmd_workflow}[args.cmd]
         return handler(args, env, home)
-    except Refused as exc:
+    except (Refused, wfcatalog.CatalogError) as exc:
         print(f"Refused: {exc}")
         return REFUSED
 
