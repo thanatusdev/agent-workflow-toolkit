@@ -276,8 +276,8 @@ def ts(day, hour=12):
     return datetime.datetime(y, mo, d, hour, tzinfo=datetime.timezone.utc).timestamp()
 
 
-class ReportViewTests(Base):
-    """`aw report` with a metrics flag (issue #62, Part 2): events plus ledger launches."""
+class ReportFixture(Base):
+    """Events and a ledger shared by the report tests."""
 
     def setUp(self):
         super().setUp()
@@ -317,6 +317,10 @@ class ReportViewTests(Base):
         code, out = self.rep(*a, "--json")
         self.assertEqual(code, 0, out)
         return json.loads(out)["rows"]
+
+
+class ReportViewTests(ReportFixture):
+    """`aw report` with a metrics flag (issue #62, Part 2): events plus ledger launches."""
 
     def test_weekly_sums_and_peak(self):
         rows = {(r["key"]["week"], r["key"]["provider"]): r for r in self.rows("--weekly", "--since", "2026-12-01")}
@@ -433,6 +437,138 @@ class ReportViewTests(Base):
         code, out = self.rep()
         self.assertNotIn("issue-1", out)
         self.assertNotIn("proj", out)
+
+
+class ExportTests(ReportFixture):
+    """Rollup, week-over-week trend and JSON/CSV export of `aw report` (issue #70)."""
+
+    def data(self, *a):
+        code, out = self.rep(*a, "--json")
+        self.assertEqual(code, 0, out)
+        return json.loads(out)
+
+    def csv_rows(self, *a):
+        import csv
+        import io
+        code, out = self.rep(*a, "--format", "csv")
+        self.assertEqual(code, 0, out)
+        return list(csv.reader(io.StringIO(out)))
+
+    def test_rollup_sums_projects_per_provider(self):
+        d = self.data("--by", "project")
+        roll = {r["key"]["provider"]: r for r in d["rollup"]}
+        self.assertEqual(set(roll), {"claude", "codex", "other"})
+        c = roll["claude"]
+        self.assertEqual(c["raw_tokens"], {"value": 307, "observed": 3})
+        self.assertEqual(c["peak_context"], {"value": 80, "observed": 2})
+        self.assertEqual([x["unit"] for x in c["billable"]], ["eur", "usd"])
+        self.assertEqual(roll["codex"]["raw_tokens"], {"value": 40, "observed": 1})
+        self.assertIsNone(roll["codex"]["billable"])  # nothing summed across providers
+        self.assertNotIn("rollup", self.data("--by", "task"))
+        text = self.rep("--by", "project")[1]
+        self.assertIn("All projects (per provider):", text)
+
+    def test_trend_previous_iso_week_and_null_when_missing(self):
+        rows = {(r["key"]["week"], r["key"]["provider"]): r["trend"]
+                for r in self.data("--trend", "--since", "2026-12-01")["rows"]}
+        w51 = rows[("2026-W51", "claude")]
+        self.assertEqual(w51["raw_tokens"], {"baseline": 300, "enhanced": 7, "delta": -293})
+        self.assertIsNone(w51["requests"]["delta"])  # measured in W50 only: not 0
+        self.assertIsNone(rows[("2026-W50", "claude")]["raw_tokens"]["delta"])
+        self.assertIsNone(rows[("2026-W51", "codex")]["raw_tokens"]["delta"])
+        text = self.rep("--trend", "--since", "2026-12-01")[1]
+        self.assertIn("vs previous week: ", text)
+        self.assertIn("raw_tokens -293", text)
+        self.assertIn("requests not measured", text)
+
+    def test_trend_crosses_a_year_and_skips_gap_weeks(self):
+        import wfreport
+        evs = [good(source=None, at=ts("2025-12-24"), raw_tokens=10),  # 2025-W52
+               good(source=None, at=ts("2026-01-01"), raw_tokens=25),  # 2026-W01
+               good(source=None, at=ts("2026-01-15"), raw_tokens=40)]  # 2026-W03, W02 is a gap
+        evs = [{k: v for k, v in e.items() if k != "source"} for e in evs]
+        keys = ["week", "provider"]
+        rows = wfreport.aggregate(evs, [], ["week"], {}, None, None)
+        t = {r["key"]["week"]: x for r, x in zip(rows, wfreport.trend(rows, keys))}
+        self.assertEqual(t["2026-W01"]["raw_tokens"]["delta"], 15)
+        self.assertIsNone(t["2026-W03"]["raw_tokens"]["delta"])
+        self.assertIsNone(t["2025-W52"]["raw_tokens"]["delta"])
+
+    def test_json_export_round_trips_with_rollup_and_trend(self):
+        a = self.data("--by", "project", "--trend", "--since", "2026-12-01")
+        code, out = self.rep("--by", "project", "--trend", "--since", "2026-12-01",
+                             "--format", "json")
+        self.assertEqual(json.loads(out), a)
+        self.assertEqual(a["by"], ["week", "project", "provider"])
+        self.assertTrue(all("trend" in r for r in a["rows"] + a["rollup"]))
+        self.assertEqual(a["version"], 1)
+
+    def test_csv_header_and_rows_parse_with_csv_module(self):
+        rows = self.csv_rows("--by", "project")
+        head = rows[0]
+        self.assertEqual(head[:5], ["project", "provider", "project_name", "events", "launches"])
+        self.assertIn("billable[usd]", head)
+        self.assertTrue(all(len(r) == len(head) for r in rows))
+        self.assertEqual(len(rows) - 1, len(self.data("--by", "project")["rows"])
+                         + len(self.data("--by", "project")["rollup"]))
+        self.assertIn("all", [r[0] for r in rows[1:]])
+        self.assertFalse(any(h.endswith("_wow_delta") for h in head))
+        trend = self.csv_rows("--trend", "--since", "2026-12-01")
+        self.assertIn("raw_tokens_wow_delta", trend[0])
+
+    def test_csv_missing_metric_is_not_measured(self):
+        rows = self.csv_rows("--by", "model", "--provider", "codex")
+        head, row = rows[0], rows[1]
+        self.assertEqual(row[head.index("requests")], "not measured")
+        self.assertEqual(row[head.index("requests_observed")], "0")
+        self.assertEqual(row[head.index("raw_tokens")], "40")
+
+    def test_csv_formula_cells_are_prefixed(self):
+        import wfreport
+        evs = [{k: v for k, v in good(project_name="-1+1", billable_unit="-x", billable=-2,
+                                      at=ts("2026-12-15")).items() if k != "source"}]
+        rows = wfreport.aggregate(evs, [], ["project"], {}, None, None)
+        out = wfreport.metrics_csv(rows, ["project"], None, None)
+        head, row = out[0], out[1]
+        self.assertEqual(row[head.index("project_name")], "'-1+1")
+        self.assertIn("billable[-x]", head)
+        self.assertEqual(row[head.index("billable[-x]")], -2)  # a number stays a number
+        # control characters never reach a cell
+        cell = wfreport._cell("a\x1b[31mb")
+        self.assertNotIn("\x1b", cell)
+
+    def test_export_has_no_paths_prompts_or_secrets(self):
+        for a in (("--by", "project", "--trend"), ("--by", "task", "--format", "csv"),
+                  ("--by", "project", "--format", "json"), ("--weekly",)):
+            code, out = self.rep(*a)
+            self.assertEqual(code, 0, out)
+            for bad in ("/secret", "place", SECRET, "\x1b"):
+                self.assertNotIn(bad, out)
+
+    def test_refusals_do_not_quote_input(self):
+        import contextlib
+        import io
+        for a in (("--format", SECRET), ("--trend", "--daily"), ("--json", "--format", "csv"),
+                  ("--compare", "a", "b", "--trend")):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                try:
+                    code, out = self.rep(*a)
+                except SystemExit as exc:
+                    code, out = exc.code, ""
+            self.assertEqual(code, 2, a)
+            self.assertNotIn(SECRET, out + err.getvalue())
+
+    def test_transcript_duration_not_added_to_workflow_duration(self):
+        import wfreport
+        run = {k: v for k, v in good(duration_s=100).items() if k != "source"}
+        transcript = good(duration_s=90, at=ts("2026-12-15"))
+        other = good(task="issue-9", duration_s=7, at=ts("2026-12-15"))  # no run event
+        (a,) = wfreport.aggregate([run, transcript], [], ["task"], {}, None, None)
+        self.assertEqual(a["duration_s"], {"value": 100, "observed": 1})
+        self.assertEqual(a["events"], 2)
+        (b,) = wfreport.aggregate([other], [], ["task"], {}, None, None)
+        self.assertEqual(b["duration_s"], {"value": 7, "observed": 1})
 
 
 class AggregateTests(unittest.TestCase):

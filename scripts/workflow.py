@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import csv
 import threading
 import copy
 import datetime as dt
@@ -4422,7 +4423,9 @@ def _report_metrics(args, env: dict, home: Path, ledgers: list) -> int:
     for k in keys:
         if k not in wfmetrics.GROUP_KEYS:
             raise Refused(f"--by key must be one of {', '.join(wfmetrics.GROUP_KEYS)}")
-    lead = "day" if args.daily else "week" if args.weekly else None
+    lead = "day" if args.daily else "week" if args.weekly or args.trend else None
+    if args.trend and args.daily:
+        raise Refused("--trend cannot be combined with --daily")
     if lead and lead not in keys:
         keys.insert(0, lead)
     if len(set(keys)) != len(keys):
@@ -4447,6 +4450,9 @@ def _report_metrics(args, env: dict, home: Path, ledgers: list) -> int:
         if not ok or wfmetrics._secret(v):
             raise Refused(f"--{k} does not match its pattern or known values")
         filters[k] = v
+    fmt = args.format or ("json" if args.json else "text")
+    if args.json and fmt != "json":
+        raise Refused("--json cannot be combined with another --format")
     since = _report_date("--since", args.since) if args.since else None
     until = _report_date("--until", args.until) if args.until else None
     today = dt.datetime.now(dt.timezone.utc).date()
@@ -4463,10 +4469,24 @@ def _report_metrics(args, env: dict, home: Path, ledgers: list) -> int:
     launches = wfreport.ledger_launches(ledgers, worktree_name)
     rows = wfreport.aggregate(events, launches, keys, filters, since, until)
     period = {"since": since, "until": until}
-    if args.json:
-        print(json.dumps(wfreport.metrics_json(rows, keys, period), indent=2, sort_keys=True))
+    rollup = None
+    if "project" in keys:  # all projects together, still per provider
+        rkeys = [k for k in keys if k != "project"]
+        rollup = wfreport.aggregate(events, launches, rkeys, filters, since, until)
+    tr = rtr = None
+    if args.trend:
+        tr = wfreport.trend(rows, keys + (["provider"] if "provider" not in keys else []))
+        if rollup is not None:
+            rtr = wfreport.trend(rollup, rkeys + (["provider"] if "provider" not in rkeys else []))
+    if fmt == "json":
+        print(json.dumps(wfreport.metrics_json(rows, keys, period, rollup, tr, rtr),
+                         indent=2, sort_keys=True))
+    elif fmt == "csv":
+        csv.writer(sys.stdout, lineterminator="\n").writerows(
+            wfreport.metrics_csv(rows, keys, rollup, tr, rtr))
     else:
-        print("\n".join(_visible(x) for x in wfreport.render_metrics(rows, keys, period)))
+        print("\n".join(_visible(x) for x in wfreport.render_metrics(rows, keys, period, rollup,
+                                                                      tr, rtr)))
     return OK
 
 
@@ -4522,9 +4542,10 @@ def _load_json(path: str, what: str = "file"):
 
 def _report_compare(args) -> int:
     """`report --compare BASE ENH`: two benchmark artifacts side by side. Reads two files only."""
-    if args.daily or args.weekly or any(getattr(args, k) is not None for k in REPORT_METRICS_FLAGS):
-        raise Refused("--compare cannot be combined with --daily, --weekly, --by, a filter, "
-                      "--since or --until")
+    if args.daily or args.weekly or args.trend or args.format or any(
+            getattr(args, k) is not None for k in REPORT_METRICS_FLAGS):
+        raise Refused("--compare cannot be combined with --daily, --weekly, --trend, --format, "
+                      "--by, a filter, --since or --until")
     try:
         cmp = wfbench.compare(_load_json(args.compare[0], "baseline artifact"),
                               _load_json(args.compare[1], "enhanced artifact"))
@@ -4586,7 +4607,7 @@ def cmd_report(args, env: dict, home: Path) -> int:
             doc = None
         docs.append(doc)
         named.append((f.name, doc))
-    if args.daily or args.weekly or args.json or any(
+    if args.daily or args.weekly or args.json or args.trend or args.format or any(
             getattr(args, k) is not None for k in REPORT_METRICS_FLAGS):
         return _report_metrics(args, env, home, named)
     print("\n".join(wfreport.render(wfreport.summarize(docs))))
@@ -10096,6 +10117,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--since", help="first UTC day, YYYY-MM-DD")
     p.add_argument("--until", help="last UTC day, YYYY-MM-DD (inclusive)")
     p.add_argument("--json", action="store_true", help="the metrics view as JSON")
+    p.add_argument("--format", choices=("text", "json", "csv"), help="the metrics view as text "
+                   "(default), JSON or CSV; --json is the same as --format json")
+    p.add_argument("--trend", action="store_true", help="week-over-week deltas (implies --weekly)")
     p.add_argument("--compare", nargs=2, metavar=("BASE", "ENH"), help="compare two benchmark "
                    "artifacts (from aw bench) per provider; reads the two files only")
     p = common(sub.add_parser("bench", allow_abbrev=False, help="benchmark suite: print the mock "

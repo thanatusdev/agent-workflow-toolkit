@@ -449,8 +449,7 @@ def _flat(e: dict, provider: str) -> dict:
 
 
 def _pair(b, e) -> dict:
-    d = e - b if b is not None and e is not None else None
-    return {"baseline": b, "enhanced": e, "delta": None if d is None else wfreport._num(d)}
+    return wfreport.pair(b, e)
 
 
 def _table(base: dict, enh: dict, provider: str) -> dict:

@@ -125,6 +125,8 @@ run report --home "$H"
 echo; echo "### Local metrics: record one event (fake numbers), then a per-model view"
 run metrics --task 42 --provider codex --model gpt-demo --input-tokens 1200 --output-tokens 300 --raw-tokens 1500 --billable 0.4 --billable-unit usd --home "$H" --apply
 run report --by model --home "$H"
+run report --by project --format csv --home "$H"
+run report --trend --home "$H"
 echo; echo "### Benchmark: two mock artifacts (nothing is launched), then the comparison"
 S="$(dirname "$0")/../benchmarks/suite.json"
 python3 "$TOOL" bench "$S" --arm single --mock > "$T/single.json"
