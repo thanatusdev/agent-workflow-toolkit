@@ -1,0 +1,82 @@
+[
+  {
+    "id": "aw-status",
+    "label": "aw: task status",
+    "action": "terminal-command",
+    "command": "aw status",
+    "appendEnter": true,
+    "scope": {
+      "type": "global"
+    }
+  },
+  {
+    "id": "aw-sessions",
+    "label": "aw: sessions",
+    "action": "terminal-command",
+    "command": "aw sessions",
+    "appendEnter": true,
+    "scope": {
+      "type": "global"
+    }
+  },
+  {
+    "id": "aw-route",
+    "label": "aw: route",
+    "action": "terminal-command",
+    "command": "aw route",
+    "appendEnter": true,
+    "scope": {
+      "type": "global"
+    }
+  },
+  {
+    "id": "aw-usage",
+    "label": "aw: budgets",
+    "action": "terminal-command",
+    "command": "aw usage",
+    "appendEnter": true,
+    "scope": {
+      "type": "global"
+    }
+  },
+  {
+    "id": "aw-report-weekly",
+    "label": "aw: weekly report",
+    "action": "terminal-command",
+    "command": "aw report --weekly",
+    "appendEnter": true,
+    "scope": {
+      "type": "global"
+    }
+  },
+  {
+    "id": "aw-workflow-plan",
+    "label": "aw: workflow plan (type FILE)",
+    "action": "terminal-command",
+    "command": "aw workflow plan",
+    "appendEnter": false,
+    "scope": {
+      "type": "global"
+    }
+  },
+  {
+    "id": "aw-workflow-run",
+    "label": "aw: workflow run, dry run (type FILE)",
+    "action": "terminal-command",
+    "command": "aw workflow run",
+    "appendEnter": false,
+    "scope": {
+      "type": "global"
+    }
+  },
+  {
+    "id": "aw-workflow-resume",
+    "label": "aw: workflow resume, dry run (type FILE)",
+    "action": "terminal-command",
+    "command": "aw workflow resume",
+    "appendEnter": false,
+    "scope": {
+      "type": "global"
+    }
+  }
+]

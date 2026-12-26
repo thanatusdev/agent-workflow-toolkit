@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import math
 import re
 
 import wfmetrics
@@ -144,13 +145,36 @@ def dedupe(events: list) -> list:
             if "source" not in ev or last[(ev["source"], ev.get("model"), _day(ev.get("at")))] == i]
 
 
+def _real(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and x == x
+
+
+def _covered(ev: dict, run: dict) -> bool:
+    """A transcript event (`at` is its first call) whose duration overlaps a run event's span."""
+    at, d = ev.get("at"), ev.get("duration_s")
+    if "source" not in ev or not _real(d) or not _real(at):
+        return False
+    return any(a <= at + d and at <= b
+               for a, b in run.get((ev.get("task"), ev.get("provider"), ev.get("project")), ()))
+
+
 def aggregate(events: list, launches: list, by: list, filters: dict, since: str | None,
               until: str | None) -> list:
     """Rows keyed by `by` (provider is always a key, so nothing is summed across providers).
     `since`/`until` are UTC `YYYY-MM-DD`, inclusive. A source-tagged event (Part 3) counts only
-    as the last line for its (source, model, day)."""
+    as the last line for its (source, model, day), and adds no duration_s where a workflow run
+    event of the same task, provider and project overlapping in time has one."""
     by = list(by) + (["provider"] if "provider" not in by else [])
-    items = [(ev, True) for ev in dedupe(events)]
+    evs = dedupe(events)
+    # a transcript event spans the same work as a run event of the same (task, provider, project)
+    # whose time overlaps it: keep its duration unless one does not, so time is never counted twice
+    run = {}
+    for e in evs:
+        d, at = e.get("duration_s"), e.get("at")
+        if "source" not in e and _real(d) and _real(at):  # a run event's `at` is its end
+            run.setdefault((e.get("task"), e.get("provider"), e.get("project")), []).append((at - d, at))
+    items = [({k: v for k, v in ev.items() if k != "duration_s"}
+              if _covered(ev, run) else ev, True) for ev in evs]
     items += [(la, False) for la in launches]
     names, groups = {}, {}
     for it, is_event in items:
@@ -228,44 +252,70 @@ def _period_text(period: dict) -> str:
     return f"; {period.get('since') or 'start'} to {period.get('until') or 'now'}"
 
 
-def render_metrics(rows: list, by: list, period: dict) -> list:
+def _row_lines(r: dict) -> list:
+    out = []
+    title = ", ".join(f"{k} {v}" for k, v in r["key"].items())
+    if r.get("project_name"):
+        title += f" ({r['project_name']})"
+    n = r["events"]
+    out.append(f"  {title}")
+    out.append(f"    events: {n}")
+    out.append("    launches: " + (_fmt(r["launches"]) if r["launches"]
+                                   else wfmetrics.NOT_MEASURED + " (aw sees only its own launches)"))
+    out.append("    " + _line("raw processed tokens", r["raw_tokens"], n))
+    parts = (("input", "input_tokens"), ("cached input", "cached_input_tokens"),
+             ("cache creation", "cache_creation_tokens"), ("output", "output_tokens"),
+             ("reasoning", "reasoning_tokens"))
+    out.append("    input / cached input / cache creation / output / reasoning: " + " / ".join(
+        wfmetrics.NOT_MEASURED if r[k] is None else _fmt(r[k]["value"]) + (
+            f" ({r[k]['observed']} of {n})" if r[k]["observed"] < n else "")
+        for _, k in parts))
+    for label, k in (("peak context", "peak_context"), ("requests", "requests"),
+                     ("duration (s)", "duration_s"), ("rework", "rework")):
+        out.append("    " + _line(label, r[k], n))
+    v = r["validation"]
+    out.append("    validation: " + (wfmetrics.NOT_MEASURED if v is None
+                                     else f"{v['pass']} pass, {v['fail']} fail"))
+    for label, k in (("billable", "billable"), ("usage delta (advisory)", "usage")):
+        if r[k] is None:
+            out.append(f"    {label}: {wfmetrics.NOT_MEASURED}")
+        for d in r[k] or []:
+            out.append(f"    {label}: {_fmt(d['value'])} {d['unit']}{_cov(d, n)}")
+    return out
+
+
+def _signed(x) -> str:
+    return wfmetrics.NOT_MEASURED if x is None else ("+" if x > 0 else "") + _fmt(x)
+
+
+def _trend_line(t: dict) -> str:
+    return "    vs previous week: " + ", ".join(f"{k} {_signed(v['delta'])}" for k, v in t.items())
+
+
+def _block(rows: list, trend) -> list:
+    out = []
+    for i, r in enumerate(rows):
+        out += _row_lines(r)
+        if trend is not None:
+            out.append(_trend_line(trend[i]))
+    return out
+
+
+def render_metrics(rows: list, by: list, period: dict, rollup=None, trend=None,
+                   rollup_trend=None) -> list:
     keys = list(by) + (["provider"] if "provider" not in by else [])
     out = [f"Metrics by {', '.join(keys)} (UTC; local store and launch ledgers; per provider, "
            f"never summed across providers{_period_text(period)}):"]
     if not rows:
         return out + ["  no events recorded"]
-    for r in rows:
-        title = ", ".join(f"{k} {v}" for k, v in r["key"].items())
-        if r.get("project_name"):
-            title += f" ({r['project_name']})"
-        n = r["events"]
-        out.append(f"  {title}")
-        out.append(f"    events: {n}")
-        out.append("    launches: " + (_fmt(r["launches"]) if r["launches"]
-                                       else wfmetrics.NOT_MEASURED + " (aw sees only its own launches)"))
-        out.append("    " + _line("raw processed tokens", r["raw_tokens"], n))
-        parts = (("input", "input_tokens"), ("cached input", "cached_input_tokens"),
-                 ("cache creation", "cache_creation_tokens"), ("output", "output_tokens"),
-                 ("reasoning", "reasoning_tokens"))
-        out.append("    input / cached input / cache creation / output / reasoning: " + " / ".join(
-            wfmetrics.NOT_MEASURED if r[k] is None else _fmt(r[k]["value"]) + (
-                f" ({r[k]['observed']} of {n})" if r[k]["observed"] < n else "")
-            for _, k in parts))
-        for label, k in (("peak context", "peak_context"), ("requests", "requests"),
-                         ("duration (s)", "duration_s"), ("rework", "rework")):
-            out.append("    " + _line(label, r[k], n))
-        v = r["validation"]
-        out.append("    validation: " + (wfmetrics.NOT_MEASURED if v is None
-                                         else f"{v['pass']} pass, {v['fail']} fail"))
-        for label, k in (("billable", "billable"), ("usage delta (advisory)", "usage")):
-            if r[k] is None:
-                out.append(f"    {label}: {wfmetrics.NOT_MEASURED}")
-            for d in r[k] or []:
-                out.append(f"    {label}: {_fmt(d['value'])} {d['unit']}{_cov(d, n)}")
+    out += _block(rows, trend)
+    if rollup is not None:
+        out += ["All projects (per provider):"] + _block(rollup, rollup_trend)
     return out
 
 
-def metrics_json(rows: list, by: list, period: dict) -> dict:
+def metrics_json(rows: list, by: list, period: dict, rollup=None, trend=None,
+                 rollup_trend=None) -> dict:
     def clean(x):
         if isinstance(x, float):
             return _num(x)
@@ -274,5 +324,116 @@ def metrics_json(rows: list, by: list, period: dict) -> dict:
         if isinstance(x, list):
             return [clean(v) for v in x]
         return x
+
+    def with_trend(rs, ts):
+        return rs if ts is None else [dict(r, trend=t) for r, t in zip(rs, ts)]
     keys = list(by) + (["provider"] if "provider" not in by else [])
-    return {"version": 1, "by": keys, "period": dict(period or {}), "rows": clean(rows)}
+    out = {"version": 1, "by": keys, "period": dict(period or {}),
+           "rows": clean(with_trend(rows, trend))}
+    if rollup is not None:
+        out["rollup"] = clean(with_trend(rollup, rollup_trend))
+    return out
+
+
+def pair(prev, cur) -> dict:
+    """`{baseline, enhanced, delta}`; the delta is null unless both sides are measured."""
+    d = cur - prev if prev is not None and cur is not None else None
+    if isinstance(d, float):
+        d = 0 if math.isclose(cur, prev, rel_tol=1e-14, abs_tol=0.0) else d  # only rounding noise
+    return {"baseline": prev, "enhanced": cur, "delta": None if d is None else _num(d)}
+
+
+def _values(r: dict) -> dict:
+    """The comparable numbers of a row, `None` where not measured."""
+    out = {"events": r["events"], "launches": r["launches"]}
+    for k in (*SUM_COUNTS, "duration_s", "peak_context"):
+        out[k] = r[k]["value"] if r[k] else None
+    v = r["validation"]
+    out["validation_pass"], out["validation_fail"] = (v["pass"], v["fail"]) if v else (None, None)
+    for k in ("billable", "usage"):
+        for d in r[k] or []:
+            out[f"{k}[{d['unit']}]"] = d["value"]
+    return out
+
+
+_FIXED_DELTAS = ("events", "launches", *SUM_COUNTS, "duration_s", "peak_context",
+                 "validation_pass", "validation_fail")
+
+
+def trend(rows: list, keys: list) -> list:
+    """Per row, `pair(previous ISO week, this week)` for each metric: the row with the same other
+    keys and the calendar week before (never just the previous row). A missing side is None."""
+    index = {tuple(r["key"].get(k) for k in keys): r for r in rows}
+    out = []
+    for r in rows:
+        k0 = r["key"]
+        prev = None
+        try:
+            if "day" in k0:  # the same weekday a week before (its week follows from the day)
+                d = datetime.date.fromisoformat(k0["day"]) - datetime.timedelta(days=7)
+            else:
+                m = re.fullmatch(r"(\d{4})-W(\d{2})", k0.get("week", ""))
+                d = m and datetime.date.fromisocalendar(int(m[1]), int(m[2]), 1) - \
+                    datetime.timedelta(days=7)
+        except ValueError:
+            d = None
+        if d:
+            iso = d.isocalendar()
+            shifted = {"day": d.isoformat(), "week": f"{iso[0]}-W{iso[1]:02d}"}
+            prev = index.get(tuple(shifted.get(k, k0.get(k)) for k in keys))
+        cur_v = _values(r)
+        prev_v = _values(prev) if prev else {}
+        out.append({k: pair(prev_v.get(k), cur_v.get(k))
+                    for k in sorted({*cur_v, *prev_v})})
+    return out
+
+
+_NUM_COLS = (*SUM_COUNTS, "duration_s", "peak_context")
+
+
+def _cell(x):
+    """A CSV cell: numbers stay numbers; a string is printable ASCII and never starts like a
+    formula (`= + - @`, tab, return), which spreadsheets would run."""
+    if x is None:
+        return wfmetrics.NOT_MEASURED
+    if isinstance(x, str):
+        x = "".join(c if " " <= c <= "~" else f"\\x{ord(c):02x}" for c in x)
+        return "'" + x if x[:1] in ("=", "+", "-", "@") else x
+    return _num(x) if isinstance(x, float) else x
+
+
+def metrics_csv(rows: list, by: list, rollup=None, trend=None, rollup_trend=None) -> list:
+    """Header plus one list per row (and per rollup row, with project `all`). One row per
+    provider and unit group, never merged. A missing metric is `not measured`, its count 0."""
+    keys = list(by) + (["provider"] if "provider" not in by else [])
+    all_rows = [(r, t) for r, t in zip(rows, trend or [None] * len(rows))]
+    if rollup is not None:
+        all_rows += [(r, t) for r, t in zip(rollup, rollup_trend or [None] * len(rollup))]
+    units = sorted({f"{k}[{d['unit']}]" for r, _ in all_rows for k in ("billable", "usage")
+                    for d in r[k] or []})
+    wow = sorted({*_FIXED_DELTAS, *(m for _, t in all_rows if t for m in t)})
+    header = [*keys, "project_name", "events", "launches"]
+    for c in _NUM_COLS:
+        header += [c, c + "_observed"]
+    header += ["validation_pass", "validation_fail"]
+    for u in units:
+        header += [u, u + "_observed"]
+    if trend is not None:
+        header += [m + "_wow_delta" for m in wow]
+    out = [[_cell(h) for h in header]]
+    for i, (r, t) in enumerate(all_rows):
+        key = dict(r["key"])
+        if rollup is not None and i >= len(rows):
+            key["project"] = "all"
+        line = [key.get(k) for k in keys] + [r.get("project_name") or "", r["events"], r["launches"]]
+        for c in _NUM_COLS:
+            line += [r[c]["value"], r[c]["observed"]] if r[c] else [None, 0]
+        v = r["validation"]
+        line += [v["pass"], v["fail"]] if v else [None, None]
+        per = {f"{k}[{d['unit']}]": d for k in ("billable", "usage") for d in r[k] or []}
+        for u in units:
+            line += [per[u]["value"], per[u]["observed"]] if u in per else [None, 0]
+        if trend is not None:
+            line += [t[m]["delta"] if t and m in t else None for m in wow]
+        out.append([_cell(x) for x in line])
+    return out
