@@ -561,14 +561,51 @@ class ExportTests(ReportFixture):
 
     def test_transcript_duration_not_added_to_workflow_duration(self):
         import wfreport
-        run = {k: v for k, v in good(duration_s=100).items() if k != "source"}
-        transcript = good(duration_s=90, at=ts("2026-12-15"))
-        other = good(task="issue-9", duration_s=7, at=ts("2026-12-15"))  # no run event
+        t0 = ts("2026-12-15")
+        run = {k: v for k, v in good(duration_s=100, at=t0 + 60).items() if k != "source"}
+        transcript = good(duration_s=90, at=t0)  # starts at t0: overlaps the run (t0-40 .. t0+60)
+        other = good(task="issue-9", duration_s=7, at=t0)  # no run event
         (a,) = wfreport.aggregate([run, transcript], [], ["task"], {}, None, None)
         self.assertEqual(a["duration_s"], {"value": 100, "observed": 1})
         self.assertEqual(a["events"], 2)
         (b,) = wfreport.aggregate([other], [], ["task"], {}, None, None)
         self.assertEqual(b["duration_s"], {"value": 7, "observed": 1})
+
+    def test_duration_dedupe_needs_same_project_and_overlap(self):
+        import wfreport
+        a = ts("2026-12-08")  # week 50
+        b = ts("2026-12-15")  # week 51
+        run = {k: v for k, v in good(duration_s=100, at=a + 100, project="aaaaaaaa").items()
+               if k != "source"}
+        for other in (good(duration_s=90, at=b, project="bbbbbbbb"),   # other project
+                      good(duration_s=90, at=b, project="aaaaaaaa")):  # same project, other date
+            rows = wfreport.aggregate([run, other], [], ["week", "project"], {}, None, None)
+            self.assertEqual(sorted(r["duration_s"]["value"] for r in rows), [90, 100])
+            (roll,) = wfreport.aggregate([run, other], [], ["task"], {}, None, None)
+            self.assertEqual(roll["duration_s"]["value"], 190)
+        overlap = good(duration_s=90, at=a + 30, project="aaaaaaaa")
+        (r,) = wfreport.aggregate([run, overlap], [], ["task"], {}, None, None)
+        self.assertEqual(r["duration_s"]["value"], 100)  # counted once
+
+    def test_trend_by_day_compares_the_same_weekday_a_week_before(self):
+        import wfreport
+        evs = [{k: v for k, v in good(at=ts(d), raw_tokens=n).items() if k != "source"}
+               for d, n in (("2026-12-07", 10), ("2026-12-14", 25))]
+        rows = wfreport.aggregate(evs, [], ["day"], {}, None, None)
+        t = wfreport.trend(rows, ["day", "provider"])
+        self.assertEqual(t[1]["raw_tokens"]["delta"], 15)
+        self.assertIsNone(t[0]["raw_tokens"]["delta"])
+
+    def test_csv_trend_header_holds_delta_columns_without_rows(self):
+        import wfreport
+        (head,) = wfreport.metrics_csv([], ["week"], None, [])
+        self.assertIn("raw_tokens_wow_delta", head)
+        self.assertIn("duration_s_wow_delta", head)
+
+    def test_equal_float_totals_have_a_zero_delta(self):
+        import wfreport
+        self.assertEqual(wfreport.pair(0.1 + 0.2, 0.3)["delta"], 0)
+        self.assertEqual(wfreport.pair(0.3, 0.1 + 0.2)["delta"], 0)
 
 
 class AggregateTests(unittest.TestCase):

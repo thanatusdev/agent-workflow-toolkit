@@ -144,20 +144,36 @@ def dedupe(events: list) -> list:
             if "source" not in ev or last[(ev["source"], ev.get("model"), _day(ev.get("at")))] == i]
 
 
+def _real(x) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and x == x
+
+
+def _covered(ev: dict, run: dict) -> bool:
+    """A transcript event (`at` is its first call) whose duration overlaps a run event's span."""
+    at, d = ev.get("at"), ev.get("duration_s")
+    if "source" not in ev or not _real(d) or not _real(at):
+        return False
+    return any(a <= at + d and at <= b
+               for a, b in run.get((ev.get("task"), ev.get("provider"), ev.get("project")), ()))
+
+
 def aggregate(events: list, launches: list, by: list, filters: dict, since: str | None,
               until: str | None) -> list:
     """Rows keyed by `by` (provider is always a key, so nothing is summed across providers).
     `since`/`until` are UTC `YYYY-MM-DD`, inclusive. A source-tagged event (Part 3) counts only
     as the last line for its (source, model, day), and adds no duration_s where a workflow run
-    event of the same task and provider has one."""
+    event of the same task, provider and project overlapping in time has one."""
     by = list(by) + (["provider"] if "provider" not in by else [])
     evs = dedupe(events)
-    # a transcript event spans the same work as the workflow run event of its (task, provider):
-    # keep its duration only when no run event recorded one, so time is never counted twice
-    run = {(e.get("task"), e.get("provider")) for e in evs if "source" not in e and "duration_s" in e}
+    # a transcript event spans the same work as a run event of the same (task, provider, project)
+    # whose time overlaps it: keep its duration unless one does not, so time is never counted twice
+    run = {}
+    for e in evs:
+        d, at = e.get("duration_s"), e.get("at")
+        if "source" not in e and _real(d) and _real(at):  # a run event's `at` is its end
+            run.setdefault((e.get("task"), e.get("provider"), e.get("project")), []).append((at - d, at))
     items = [({k: v for k, v in ev.items() if k != "duration_s"}
-              if "source" in ev and (ev.get("task"), ev.get("provider")) in run else ev, True)
-             for ev in evs]
+              if _covered(ev, run) else ev, True) for ev in evs]
     items += [(la, False) for la in launches]
     names, groups = {}, {}
     for it, is_event in items:
@@ -321,6 +337,8 @@ def metrics_json(rows: list, by: list, period: dict, rollup=None, trend=None,
 def pair(prev, cur) -> dict:
     """`{baseline, enhanced, delta}`; the delta is null unless both sides are measured."""
     d = cur - prev if prev is not None and cur is not None else None
+    if isinstance(d, float):
+        d = 0 if _num(cur) == _num(prev) else d
     return {"baseline": prev, "enhanced": cur, "delta": None if d is None else _num(d)}
 
 
@@ -337,6 +355,10 @@ def _values(r: dict) -> dict:
     return out
 
 
+_FIXED_DELTAS = ("events", "launches", *SUM_COUNTS, "duration_s", "peak_context",
+                 "validation_pass", "validation_fail")
+
+
 def trend(rows: list, keys: list) -> list:
     """Per row, `pair(previous ISO week, this week)` for each metric: the row with the same other
     keys and the calendar week before (never just the previous row). A missing side is None."""
@@ -346,7 +368,14 @@ def trend(rows: list, keys: list) -> list:
         week = r["key"].get("week", "")
         m = re.fullmatch(r"(\d{4})-W(\d{2})", week)
         prev = None
-        if m:
+        if "day" in r["key"] and "week" not in r["key"]:  # the same weekday a week before
+            try:
+                dd = datetime.date.fromisoformat(r["key"]["day"]) - datetime.timedelta(days=7)
+                prev = index.get(tuple(dd.isoformat() if k == "day" else r["key"].get(k)
+                                       for k in keys))
+            except ValueError:
+                pass
+        elif m:
             try:
                 d = datetime.date.fromisocalendar(int(m[1]), int(m[2]), 1) - datetime.timedelta(days=7)
             except ValueError:
@@ -386,7 +415,7 @@ def metrics_csv(rows: list, by: list, rollup=None, trend=None, rollup_trend=None
         all_rows += [(r, t) for r, t in zip(rollup, rollup_trend or [None] * len(rollup))]
     units = sorted({f"{k}[{d['unit']}]" for r, _ in all_rows for k in ("billable", "usage")
                     for d in r[k] or []})
-    wow = sorted({m for _, t in all_rows if t for m in t})
+    wow = sorted({*_FIXED_DELTAS, *(m for _, t in all_rows if t for m in t)})
     header = [*keys, "project_name", "events", "launches"]
     for c in _NUM_COLS:
         header += [c, c + "_observed"]
