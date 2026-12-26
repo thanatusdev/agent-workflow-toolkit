@@ -596,6 +596,21 @@ class ExportTests(ReportFixture):
         self.assertEqual(t[1]["raw_tokens"]["delta"], 15)
         self.assertIsNone(t[0]["raw_tokens"]["delta"])
 
+    def test_trend_by_day_through_the_cli(self):
+        evs = [{"v": 1, "at": ts(d), "task": "issue-5", "provider": "claude", "project": "01234567",
+                "raw_tokens": n} for d, n in (("2026-12-07", 10), ("2026-12-14", 25))]
+        wfmstore.append(self.state, evs, NOW + 10 ** 9)
+        code, out = self.rep("--by", "day", "--trend", "--provider", "claude", "--task", "issue-5",
+                             "--project", "01234567", "--format", "json")
+        self.assertEqual(code, 0, out)
+        (row,) = [r for r in json.loads(out)["rows"] if r["key"]["day"] == "2026-12-14"]
+        self.assertEqual(row["trend"]["raw_tokens"]["delta"], 15)
+
+    def test_delta_zeroes_only_rounding_noise(self):
+        import wfreport
+        self.assertAlmostEqual(wfreport.pair(100000000.0, 100000000.01)["delta"], 0.01, places=6)
+        self.assertEqual(wfreport.pair(0.1 + 0.2, 0.3)["delta"], 0)
+
     def test_csv_trend_header_holds_delta_columns_without_rows(self):
         import wfreport
         (head,) = wfreport.metrics_csv([], ["week"], None, [])

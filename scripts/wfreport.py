@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime
 import decimal
+import math
 import re
 
 import wfmetrics
@@ -338,7 +339,7 @@ def pair(prev, cur) -> dict:
     """`{baseline, enhanced, delta}`; the delta is null unless both sides are measured."""
     d = cur - prev if prev is not None and cur is not None else None
     if isinstance(d, float):
-        d = 0 if _num(cur) == _num(prev) else d
+        d = 0 if math.isclose(cur, prev, rel_tol=1e-14, abs_tol=0.0) else d  # only rounding noise
     return {"baseline": prev, "enhanced": cur, "delta": None if d is None else _num(d)}
 
 
@@ -365,26 +366,21 @@ def trend(rows: list, keys: list) -> list:
     index = {tuple(r["key"].get(k) for k in keys): r for r in rows}
     out = []
     for r in rows:
-        week = r["key"].get("week", "")
-        m = re.fullmatch(r"(\d{4})-W(\d{2})", week)
+        k0 = r["key"]
         prev = None
-        if "day" in r["key"] and "week" not in r["key"]:  # the same weekday a week before
-            try:
-                dd = datetime.date.fromisoformat(r["key"]["day"]) - datetime.timedelta(days=7)
-                prev = index.get(tuple(dd.isoformat() if k == "day" else r["key"].get(k)
-                                       for k in keys))
-            except ValueError:
-                pass
-        elif m:
-            try:
-                d = datetime.date.fromisocalendar(int(m[1]), int(m[2]), 1) - datetime.timedelta(days=7)
-            except ValueError:
-                d = None
-            if d:
-                iso = d.isocalendar()
-                pk = tuple(f"{iso[0]}-W{iso[1]:02d}" if k == "week" else r["key"].get(k)
-                           for k in keys)
-                prev = index.get(pk)
+        try:
+            if "day" in k0:  # the same weekday a week before (its week follows from the day)
+                d = datetime.date.fromisoformat(k0["day"]) - datetime.timedelta(days=7)
+            else:
+                m = re.fullmatch(r"(\d{4})-W(\d{2})", k0.get("week", ""))
+                d = m and datetime.date.fromisocalendar(int(m[1]), int(m[2]), 1) - \
+                    datetime.timedelta(days=7)
+        except ValueError:
+            d = None
+        if d:
+            iso = d.isocalendar()
+            shifted = {"day": d.isoformat(), "week": f"{iso[0]}-W{iso[1]:02d}"}
+            prev = index.get(tuple(shifted.get(k, k0.get(k)) for k in keys))
         cur_v = _values(r)
         prev_v = _values(prev) if prev else {}
         out.append({k: pair(prev_v.get(k), cur_v.get(k))
