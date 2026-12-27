@@ -3,7 +3,7 @@
   "default": {
     "warn": 120000,
     "compact": 145000,
-    "handoff": 160000,
+    "handoff": 145000,
     "step": 25000
   }
 }
