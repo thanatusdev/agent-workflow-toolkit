@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "default": {
+    "warn": 80000,
+    "compact": 100000,
+    "handoff": 120000,
+    "step": 25000
+  }
+}
