@@ -1,9 +1,9 @@
 {
   "version": 1,
   "default": {
-    "warn": 80000,
-    "compact": 100000,
-    "handoff": 120000,
+    "warn": 120000,
+    "compact": 145000,
+    "handoff": 160000,
     "step": 25000
   }
 }
